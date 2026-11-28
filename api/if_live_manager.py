@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 import base64
 import hashlib
@@ -7,6 +8,7 @@ import secrets
 import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from enum import IntEnum
 from typing import Any, Optional, Dict, List
 
@@ -327,8 +329,8 @@ def _build_if_schedule(raw: dict) -> IFSchedule:
         flight_type=raw["flightType"],
         origin_icao=raw["originIcao"],
         destination_icao=raw["destinationIcao"],
-        scheduled_departure_utc=raw["scheduledDepartureUtc"],
-        scheduled_arrival_utc=raw["scheduledArrivalUtc"],
+        scheduled_departure_utc=raw.get("scheduledDepartureUtc") or "",
+        scheduled_arrival_utc=raw.get("scheduledArrivalUtc") or "",
         is_timeless=raw.get("isTimeless", False),
         actual_departure_utc=raw.get("actualDepartureUtc"),
         actual_arrival_utc=raw.get("actualArrivalUtc"),
@@ -422,31 +424,60 @@ class IFLiveClient:
             raise RuntimeError("Use 'async with IFLiveClient(...)' or call .open() first")
         return self._session
 
+    @staticmethod
+    def _parse_retry_after(response: aiohttp.ClientResponse, body: Any) -> float:
+        """Determine delay in seconds from Retry-After header or error body."""
+        header_val = response.headers.get("Retry-After")
+        if header_val:
+            raw_header = header_val.strip()
+            try:
+                return max(1.0, float(raw_header) + 0.5)
+            except ValueError:
+                try:
+                    retry_dt = parsedate_to_datetime(raw_header)
+                    if retry_dt.tzinfo is None:
+                        retry_dt = retry_dt.replace(tzinfo=timezone.utc)
+                    delta = (retry_dt - datetime.now(timezone.utc)).total_seconds()
+                    return max(1.0, delta + 0.5)
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+        if isinstance(body, dict):
+            res_str = str(body.get("result", ""))
+            m = re.search(r"(\d+)\s*second", res_str)
+            if m:
+                return max(1.0, float(m.group(1)) + 1.0)
+        return 5.0
+
     async def _request(self, method: str, url: str, **kwargs) -> Any:
         full_url = f"{self.base_url}{url}"
         max_retries = 3
         for attempt in range(max_retries):
             async with self._http.request(method, full_url, **kwargs) as response:
-                body = await response.json(content_type=None)
+                raw_text = await response.text()
+                try:
+                    body = json.loads(raw_text) if raw_text else None
+                except (ValueError, TypeError):
+                    body = None
+
                 if response.status == 200:
-                    return _parse_if_response(body)
+                    if isinstance(body, dict):
+                        return _parse_if_response(body)
+                    raise IFLiveError(200, -1, raw_text[:300])
 
                 if response.status == 429 and attempt < max_retries - 1:
-                    retry_seconds = 5.0
-                    if isinstance(body, dict):
-                        res_str = str(body.get("result", ""))
-                        import re
-                        m = re.search(r"(\d+)\s*second", res_str)
-                        if m:
-                            retry_seconds = float(m.group(1)) + 1.0
+                    retry_seconds = self._parse_retry_after(response, body)
                     log.warning("IF API rate limited on %s, waiting %.1fs before retry...", url, retry_seconds)
                     await asyncio.sleep(retry_seconds)
                     continue
 
                 exc_cls = _STATUS_ERROR_MAP.get(response.status, IFLiveError)
                 error_code = body.get("errorCode", response.status) if isinstance(body, dict) else response.status
-                detail = body.get("error", body.get("detail", str(body))) if isinstance(body, dict) else str(body)
-                raise exc_cls(response.status, error_code, detail)
+                if isinstance(body, dict):
+                    detail = body.get("error") or body.get("detail") or body.get("result") or str(body)
+                else:
+                    detail = raw_text[:300] or response.reason or f"HTTP {response.status}"
+                raise exc_cls(response.status, error_code, str(detail))
 
     async def list_organizations(self) -> list[IFOrganization]:
         result = await self._request("GET", "/live/organizations")
@@ -526,6 +557,7 @@ class IFLiveManager:
         self.api_base_url = os.getenv("IF_API_BASE_URL", "https://api.infiniteflight.com/public/v3").rstrip("/")
         self.scopes = os.getenv("IF_SCOPES", DEFAULT_SCOPES)
         self._auth_session: aiohttp.ClientSession | None = None
+        self._token_lock = asyncio.Lock()
 
     async def _get_auth_session(self) -> aiohttp.ClientSession:
         if self._auth_session is None or self._auth_session.closed:
@@ -575,7 +607,12 @@ class IFLiveManager:
             body["client_secret"] = self.client_secret
         return await self._token_request(body)
 
-    def build_authorize_url(self, state: str | None = None, code_challenge: str | None = None) -> tuple[str, str, str]:
+    def build_authorize_url(
+        self,
+        state: str | None = None,
+        code_challenge: str | None = None,
+        force_consent: bool = False,
+    ) -> tuple[str, str, str]:
         code_verifier = generate_code_verifier()
         challenge = code_challenge or generate_code_challenge(code_verifier)
         state = state or secrets.token_urlsafe(32)
@@ -588,11 +625,13 @@ class IFLiveManager:
             "code_challenge": challenge,
             "code_challenge_method": "S256",
         }
+        if force_consent:
+            params["prompt"] = "consent"
         url = f"{self.auth_base_url}/connect/authorize?{urllib.parse.urlencode(params)}"
         return url, state, code_verifier
 
-    async def begin_authorization(self, pilot_id: int) -> str:
-        url, state, verifier = self.build_authorize_url()
+    async def begin_authorization(self, pilot_id: int, force_consent: bool = False) -> str:
+        url, state, verifier = self.build_authorize_url(force_consent=force_consent)
         await self.bot.if_live_tokens_model.set_pending(pilot_id, state, verifier)
         return url
 
@@ -625,23 +664,30 @@ class IFLiveManager:
         return token_data
 
         
+    @staticmethod
+    def _is_token_expiring(expires_at: Any) -> bool:
+        if not expires_at:
+            return False
+        if isinstance(expires_at, str):
+            expires_at = datetime.fromisoformat(expires_at)
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        return expires_at < datetime.now(timezone.utc) + timedelta(seconds=60)
+
     async def get_client(self, pilot_id: int) -> IFLiveClient:
         token_row = await self.bot.if_live_tokens_model.get_by_pilot_id(1)
 
         if token_row is None or not token_row.get("refresh_token"):
             raise IFLiveAuthError(401, 0, "No stored token for this pilot")
 
-        expires_at = token_row.get("expires_at")
-        if expires_at:
-            if isinstance(expires_at, str):
-                expires_at = datetime.fromisoformat(expires_at)
-
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=timezone.utc)
-
-            if expires_at < datetime.now(timezone.utc) + timedelta(seconds=60):
-                await self._refresh_token(token_row)
+        if self._is_token_expiring(token_row.get("expires_at")):
+            async with self._token_lock:
                 token_row = await self.bot.if_live_tokens_model.get_by_pilot_id(1)
+                if token_row is None or not token_row.get("refresh_token"):
+                    raise IFLiveAuthError(401, 0, "No stored token for this pilot")
+                if self._is_token_expiring(token_row.get("expires_at")):
+                    await self._refresh_token(token_row)
+                    token_row = await self.bot.if_live_tokens_model.get_by_pilot_id(1)
 
                 if token_row is None or not token_row.get("access_token"):
                     raise IFLiveAuthError(401, 0, "Token refresh failed")

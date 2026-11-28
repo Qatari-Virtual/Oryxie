@@ -37,6 +37,7 @@ from api.if_live_manager import (
     IFAircraftPosition,
     IFLiveAuthError,
     IFLiveForbiddenError,
+    IFLiveRateLimitError,
     ScheduledFlightStatus,
 )
 
@@ -460,6 +461,7 @@ class LiveFleetService:
         self._fleet_list_fetched_at: float = 0.0
 
         self._v3_positions: Dict[str, IFAircraftPosition] = {}
+        self._v3_position_timestamps: Dict[str, float] = {}
         self._v3_positions_fetched_at: float = 0.0
 
         self._schedules: List[Any] = []
@@ -467,6 +469,7 @@ class LiveFleetService:
 
         self._org_members: Optional[List[Any]] = None
         self._org_members_fetched_at: float = 0.0
+        self._members_forbidden_until: float = 0.0
 
         self._v2_sessions: List[Dict[str, Any]] = []
         self._v2_sessions_fetched_at: float = 0.0
@@ -515,10 +518,13 @@ class LiveFleetService:
     def invalidate_cache(self) -> None:
         """Clear all cached data to force a fresh fetch on next call."""
         self._fleet_list_fetched_at = 0.0
+        self._v3_positions.clear()
+        self._v3_position_timestamps.clear()
         self._v3_positions_fetched_at = 0.0
         self._schedules_fetched_at = 0.0
         self._org_members = None
         self._org_members_fetched_at = 0.0
+        self._members_forbidden_until = 0.0
         self._v2_sessions_fetched_at = 0.0
         self._v2_flights_fetched_at = 0.0
         self._v2_routes_fetched_at.clear()
@@ -541,17 +547,51 @@ class LiveFleetService:
         if not force and self._v3_positions and (now - self._v3_positions_fetched_at < TTL_AIRCRAFT_POSITIONS):
             return self._v3_positions
 
-        async def _fetch_one(ac_id: str):
-            try:
-                self.api_call_counts["v3_positions"] += 1
-                return ac_id, await client.get_aircraft_position(ac_id)
-            except Exception as e:
-                log.debug("Could not fetch v3 position for %s: %s", ac_id, e)
-                return ac_id, None
+        # Discard any stale entries past the 1-hour IF API ceiling.
+        for stale_id in [
+            aid for aid, ts in self._v3_position_timestamps.items()
+            if now - ts >= MAX_CACHE_EXPIRY_SECONDS
+        ]:
+            self._v3_positions.pop(stale_id, None)
+            self._v3_position_timestamps.pop(stale_id, None)
 
-        results = await asyncio.gather(*(_fetch_one(str(ac.id)) for ac in fleet))
-        self._v3_positions = {aid: pos for aid, pos in results if pos is not None}
-        self._v3_positions_fetched_at = now
+        sem = asyncio.Semaphore(4)
+        rate_limited = False
+
+        async def _fetch_one(ac_id: str):
+            nonlocal rate_limited
+            if rate_limited:
+                return ac_id, None
+            async with sem:
+                if rate_limited:
+                    return ac_id, None
+                try:
+                    self.api_call_counts["v3_positions"] += 1
+                    return ac_id, await client.get_aircraft_position(ac_id)
+                except IFLiveRateLimitError as e:
+                    rate_limited = True
+                    log.warning("Rate limited fetching v3 position for %s (%s); preserving <1h cached positions.", ac_id, e)
+                    return ac_id, None
+                except Exception as e:
+                    log.debug("Could not fetch v3 position for %s: %s", ac_id, e)
+                    return ac_id, None
+
+        fleet_ids = [str(ac.id) for ac in fleet]
+        results = await asyncio.gather(*(_fetch_one(aid) for aid in fleet_ids))
+        fetch_now = time.monotonic()
+
+        merged: Dict[str, IFAircraftPosition] = {}
+        for aid, pos in results:
+            if pos is not None:
+                merged[aid] = pos
+                self._v3_position_timestamps[aid] = fetch_now
+            elif aid in self._v3_positions:
+                prev_ts = self._v3_position_timestamps.get(aid, 0.0)
+                if fetch_now - prev_ts < MAX_CACHE_EXPIRY_SECONDS:
+                    merged[aid] = self._v3_positions[aid]
+
+        self._v3_positions = merged
+        self._v3_positions_fetched_at = fetch_now
         return self._v3_positions
 
     async def _get_organization_schedules(self, client, org_id: str, force: bool = False) -> List[Any]:
@@ -665,6 +705,7 @@ class LiveFleetService:
         """Store refreshed org members in the 15-minute RAM cache and log summary."""
         self._org_members = members if isinstance(members, list) else []
         self._org_members_fetched_at = time.monotonic()
+        self._members_forbidden_until = 0.0
         by_uid, _, lifts_count = self._index_org_members(self._org_members)
         log.info(
             "[LIFTS-CACHE] Refreshed org %s members (%s): total_members=%d, members_with_active_lifts=%d, ttl=%.0fs",
@@ -809,6 +850,8 @@ class LiveFleetService:
 
     async def _get_organization_members_unlocked(self, client, org_id: str, force: bool = False) -> List[Any]:
         now = time.monotonic()
+        if not force and now < self._members_forbidden_until:
+            return []
         cached, age = self._get_cached_org_members_locked(now, force=force)
         if cached is not None:
             return self._org_members
@@ -825,6 +868,8 @@ class LiveFleetService:
                 return self._org_members
             except Exception as e:
                 log.warning("Could not fetch organization members: %s", e)
+                if isinstance(e, IFLiveForbiddenError):
+                    self._members_forbidden_until = time.monotonic() + TTL_ORGANIZATION_MEMBERS
                 if (
                     isinstance(e, (IFLiveAuthError, IFLiveForbiddenError))
                     or age is None
