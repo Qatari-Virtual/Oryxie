@@ -215,9 +215,12 @@ class FleetPirepModal(discord.ui.Modal, title="Fleet Flight Details"):
                     )
 
             if result.get('lift_lookup_warning'):
+                warning_val = f"Could not verify org lifts (`{result['lift_lookup_warning']}`); defaulted to 1.5x."
+                if "live:members.read" in str(result['lift_lookup_warning']) or "403" in str(result['lift_lookup_warning']):
+                    warning_val += "\nRe-authorize the bot's IF Live OAuth token (`pilot_id = 1`) with `live:members.read`."
                 embed.add_field(
                     name="⚠️ Lift Lookup Notice",
-                    value=f"Could not verify org lifts (`{result['lift_lookup_warning']}`); defaulted to 1.5x.",
+                    value=warning_val,
                     inline=False
                 )
 
@@ -261,8 +264,14 @@ class FleetPirepCog(commands.Cog):
                 return self.fleet_frames or load_fleet_frames()
 
             try:
-                async with await manager.get_client(TOKEN_OWNER_ID) as client:
-                    fleet = await client.list_organization_aircraft(ORG_ID)
+                cached_fleet_service = getattr(manager, "fleet_service", None)
+                cached_list = getattr(cached_fleet_service, "_fleet_list", None) if cached_fleet_service else None
+                cached_at = getattr(cached_fleet_service, "_fleet_list_fetched_at", 0.0) if cached_fleet_service else 0.0
+                if isinstance(cached_list, list) and cached_list and (time.monotonic() - cached_at < FLEET_CACHE_SECONDS):
+                    fleet = cached_list
+                else:
+                    async with await manager.get_client(TOKEN_OWNER_ID) as client:
+                        fleet = await client.list_organization_aircraft(ORG_ID)
 
                 fleet_service = getattr(self.bot, "fleet_service", None)
                 fleet_db_map = (
@@ -279,7 +288,7 @@ class FleetPirepCog(commands.Cog):
                     reg = str(_get(ac, "registration", "") or "").strip()
                     if not reg:
                         continue
-                    if_id = str(_get(ac, "aircraft_id", "") or "").strip()
+                    if_id = str(_get(ac, "content_aircraft_id", "") or _get(ac, "aircraft_id", "") or "").strip()
                     db_row = fleet_db_map.get(if_id) or {}
 
                     icao = (
@@ -308,9 +317,21 @@ class FleetPirepCog(commands.Cog):
 
             return self.fleet_frames
 
+    async def _get_live_fleet_frames_fast(self, timeout_seconds: float = 1.5) -> Dict[str, dict]:
+        """Return fresh fleet frames without exceeding Discord's 3-second interaction deadline."""
+        if self.fleet_frames and (time.monotonic() - self._fleet_at < FLEET_CACHE_SECONDS):
+            return self.fleet_frames
+        try:
+            return await asyncio.wait_for(self._get_live_fleet_frames(), timeout=timeout_seconds)
+        except Exception as exc:
+            logger.warning("Timed out or failed refreshing fleet frames within %.1fs; using cached/fallback list: %s", timeout_seconds, exc)
+            if not self.fleet_frames:
+                self.fleet_frames = load_fleet_frames()
+            return self.fleet_frames
+
     async def frame_autocomplete(self, interaction: discord.Interaction, current: str) -> List[app_commands.Choice[str]]:
         """Autocomplete for fleet frames with full data from IF Live + DB."""
-        frames_map = await self._get_live_fleet_frames()
+        frames_map = await self._get_live_fleet_frames_fast(timeout_seconds=2.0)
         frames = list(frames_map.keys())
 
         # Filter by frame name, ICAO, or livery
@@ -350,7 +371,7 @@ class FleetPirepCog(commands.Cog):
         pilot_2: discord.Member = None
     ):
         """File a fleet PIREP with optional dual pilot split and automatic org lift multipliers."""
-        frames_map = await self._get_live_fleet_frames()
+        frames_map = await self._get_live_fleet_frames_fast(timeout_seconds=1.5)
 
         # Match frame case-insensitively
         matched_key = next(

@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from api.if_live_manager import (
+    IFLiveError,
     IFLiveNotFoundError,
     IFScheduleRequest,
     PersistentFlightCrewMemberRole,
@@ -404,8 +405,23 @@ class ChristmasService:
         if manager is None or not org_id:
             return [], "Infinite Flight Live is not configured or unavailable."
 
-        snapshot = await manager.get_live_fleet(org_id)
-        fleet_list = list(getattr(snapshot, "fleet_list", None) or snapshot or [])
+        try:
+            snapshot = await manager.get_live_fleet(org_id)
+        except IFLiveError as exc:
+            log.warning("IF Live error loading dispatchable frames: %s", exc)
+            return [], f"Infinite Flight Live API error: {exc}"
+        except Exception as exc:
+            log.exception("Unexpected error loading dispatchable frames")
+            return [], f"Could not load Infinite Flight Live fleet: {exc}"
+
+        if isinstance(snapshot, (list, tuple, set)):
+            fleet_list = list(snapshot)
+        elif isinstance(getattr(snapshot, "aircraft_by_id", None), dict) and snapshot.aircraft_by_id:
+            # Prefer LiveAircraftState items (contain positions, parked flags, and schedules).
+            fleet_list = list(snapshot.aircraft_by_id.values())
+        else:
+            fleet_list = list(getattr(snapshot, "fleet_list", None) or [])
+
         fleet_service = getattr(self.bot, "fleet_service", None)
         if fleet_service is not None and fleet_list:
             await fleet_service.enrich_fleet(fleet_list)
@@ -459,10 +475,17 @@ class ChristmasService:
             if not ok or not canonical_icao:
                 continue
 
+            org_ac_id = str(_get(ac, "id") or _get(ac, "aircraft_id") or "")
+            content_ac_id = str(_get(ac, "content_aircraft_id") or "")
+            if not content_ac_id:
+                raw_ac_id = str(_get(ac, "aircraft_id") or "")
+                if raw_ac_id and raw_ac_id != org_ac_id:
+                    content_ac_id = raw_ac_id
+
             eligible_frames.append(
                 {
-                    "if_org_aircraft_id": str(_get(ac, "aircraft_id") or _get(ac, "id") or ""),
-                    "content_aircraft_id": str(_get(ac, "content_aircraft_id") or ""),
+                    "if_org_aircraft_id": org_ac_id,
+                    "content_aircraft_id": content_ac_id,
                     "registration": reg,
                     "icao": canonical_icao,
                     "model": model_name or canonical_icao,

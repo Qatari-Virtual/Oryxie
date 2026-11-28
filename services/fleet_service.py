@@ -21,8 +21,12 @@ class FleetService:
     @staticmethod
     def _aircraft_id(aircraft):
         if isinstance(aircraft, dict):
-            return aircraft.get("aircraft_id") or aircraft.get("aircraftId")
-        return getattr(aircraft, "aircraft_id", None)
+            return (
+                aircraft.get("content_aircraft_id")
+                or aircraft.get("aircraft_id")
+                or aircraft.get("aircraftId")
+            )
+        return getattr(aircraft, "content_aircraft_id", None) or getattr(aircraft, "aircraft_id", None)
 
     async def _get_aircraft_by_if_id(self):
         if time.monotonic() < self._cache_expires_at:

@@ -1028,117 +1028,145 @@ class ChristmasOperationsCog(commands.Cog):
             log.exception("Unhandled error in ChristmasOperationsCog sync_loop")
 
     async def handle_dispatch_click(self, interaction: discord.Interaction) -> None:
-        pilot, error = await self.bot.christmas_service.resolve_pilot_by_discord_id(interaction.user.id)
-        if error or not pilot:
-            await interaction.followup.send(f"❌ {error}", ephemeral=True)
-            return
+        try:
+            pilot, error = await self.bot.christmas_service.resolve_pilot_by_discord_id(interaction.user.id)
+            if error or not pilot:
+                await interaction.followup.send(f"❌ {error}", ephemeral=True)
+                return
 
-        max_dispatches = int(self.bot.christmas_service.load_config().get("max_active_dispatches_per_pilot") or 2)
-        active_count = await self.bot.christmas_model.count_active_dispatches_for_pilot(int(pilot["id"]))
-        if active_count >= max_dispatches:
+            max_dispatches = int(self.bot.christmas_service.load_config().get("max_active_dispatches_per_pilot") or 2)
+            active_count = await self.bot.christmas_model.count_active_dispatches_for_pilot(int(pilot["id"]))
+            if active_count >= max_dispatches:
+                await interaction.followup.send(
+                    f"⛔ You already have **{active_count}/{max_dispatches}** active Christmas dispatches.",
+                    ephemeral=True,
+                )
+                return
+
+            frames, f_err = await self.bot.christmas_service.get_dispatchable_frames_at_hub()
+            if f_err:
+                await interaction.followup.send(f"❌ {f_err}", ephemeral=True)
+                return
+            if not frames:
+                await interaction.followup.send(
+                    "No eligible Qatar Airways passenger frames are currently parked & uncrewed at `OTHH`.",
+                    ephemeral=True,
+                )
+                return
+
+            embed = discord.Embed(
+                title="✈️ Step 1: Select Available Aircraft at OTHH",
+                description=f"Found **{len(frames)}** eligible Qatar Airways passenger frame(s) parked at `OTHH`.",
+                color=0x8A1538,
+            )
+            view = FrameSelectView(self, pilot, interaction.user.id, frames)
+            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        except Exception as exc:
+            log.exception("Failed handling Christmas dispatch button for Discord user %s", interaction.user.id)
             await interaction.followup.send(
-                f"⛔ You already have **{active_count}/{max_dispatches}** active Christmas dispatches.",
+                f"❌ Could not load Christmas dispatch right now: {exc}",
                 ephemeral=True,
             )
-            return
-
-        frames, f_err = await self.bot.christmas_service.get_dispatchable_frames_at_hub()
-        if f_err:
-            await interaction.followup.send(f"❌ {f_err}", ephemeral=True)
-            return
-        if not frames:
-            await interaction.followup.send(
-                "No eligible Qatar Airways passenger frames are currently parked & uncrewed at `OTHH`.",
-                ephemeral=True,
-            )
-            return
-
-        embed = discord.Embed(
-            title="✈️ Step 1: Select Available Aircraft at OTHH",
-            description=f"Found **{len(frames)}** eligible Qatar Airways passenger frame(s) parked at `OTHH`.",
-            color=0x8A1538,
-        )
-        view = FrameSelectView(self, pilot, interaction.user.id, frames)
-        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
     async def handle_claim_open_click(self, interaction: discord.Interaction) -> None:
-        pilot, error = await self.bot.christmas_service.resolve_pilot_by_discord_id(interaction.user.id)
-        if error or not pilot:
-            await interaction.followup.send(f"❌ {error}", ephemeral=True)
-            return
+        try:
+            pilot, error = await self.bot.christmas_service.resolve_pilot_by_discord_id(interaction.user.id)
+            if error or not pilot:
+                await interaction.followup.send(f"❌ {error}", ephemeral=True)
+                return
 
-        max_dispatches = int(self.bot.christmas_service.load_config().get("max_active_dispatches_per_pilot") or 2)
-        active_count = await self.bot.christmas_model.count_active_dispatches_for_pilot(int(pilot["id"]))
-        if active_count >= max_dispatches:
+            max_dispatches = int(self.bot.christmas_service.load_config().get("max_active_dispatches_per_pilot") or 2)
+            active_count = await self.bot.christmas_model.count_active_dispatches_for_pilot(int(pilot["id"]))
+            if active_count >= max_dispatches:
+                await interaction.followup.send(
+                    f"⛔ You already have **{active_count}/{max_dispatches}** active Christmas dispatches.",
+                    ephemeral=True,
+                )
+                return
+
+            open_legs = await self.bot.christmas_model.get_open_return_legs()
+            if not open_legs:
+                await interaction.followup.send("There are currently no open return legs awaiting a pilot.", ephemeral=True)
+                return
+
+            view = OpenReturnSelectView(self, pilot, interaction.user.id, open_legs)
+            embed = discord.Embed(
+                title="🔄 Claim an Open Christmas Return Leg",
+                description="Select an open Leg 2 return flight to `OTHH` below:",
+                color=0x1F6FEB,
+            )
+            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        except Exception as exc:
+            log.exception("Failed handling Christmas claim-open button for Discord user %s", interaction.user.id)
             await interaction.followup.send(
-                f"⛔ You already have **{active_count}/{max_dispatches}** active Christmas dispatches.",
+                f"❌ Could not load open return legs right now: {exc}",
                 ephemeral=True,
             )
-            return
-
-        open_legs = await self.bot.christmas_model.get_open_return_legs()
-        if not open_legs:
-            await interaction.followup.send("There are currently no open return legs awaiting a pilot.", ephemeral=True)
-            return
-
-        view = OpenReturnSelectView(self, pilot, interaction.user.id, open_legs)
-        embed = discord.Embed(
-            title="🔄 Claim an Open Christmas Return Leg",
-            description="Select an open Leg 2 return flight to `OTHH` below:",
-            color=0x1F6FEB,
-        )
-        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
     async def handle_my_tickets_click(self, interaction: discord.Interaction) -> None:
-        pilot, error = await self.bot.christmas_service.resolve_pilot_by_discord_id(interaction.user.id)
-        if error or not pilot:
-            await interaction.followup.send(f"❌ {error}", ephemeral=True)
-            return
+        try:
+            pilot, error = await self.bot.christmas_service.resolve_pilot_by_discord_id(interaction.user.id)
+            if error or not pilot:
+                await interaction.followup.send(f"❌ {error}", ephemeral=True)
+                return
 
-        info = await self.bot.christmas_service.get_pilot_ticket_summary(int(pilot["id"]))
-        lb_lines = [
-            f"`#{i}` **{r['callsign']}** — {int(r['total_balance']):,} Tickets"
-            for i, r in enumerate(info["top_holders"], 1)
-        ] or ["No Tickets earned yet."]
-        recent_lines = [
-            f"• `{int(r['amount']):+}` — {r['reason']}"
-            for r in info["recent"]
-        ] or ["No Ticket transactions yet."]
+            info = await self.bot.christmas_service.get_pilot_ticket_summary(int(pilot["id"]))
+            lb_lines = [
+                f"`#{i}` **{r['callsign']}** — {int(r['total_balance']):,} Tickets"
+                for i, r in enumerate(info["top_holders"], 1)
+            ] or ["No Tickets earned yet."]
+            recent_lines = [
+                f"• `{int(r['amount']):+}` — {r['reason']}"
+                for r in info["recent"]
+            ] or ["No Ticket transactions yet."]
 
-        embed = discord.Embed(
-            title=f"🎟️ ChristmasTickets · {pilot.get('callsign')}",
-            description=f"**Current Balance:** **{info['balance']:,} ChristmasTickets**",
-            color=0x8A1538,
-        )
-        embed.add_field(name="🏆 Leaderboard (Top 10)", value="\n".join(lb_lines), inline=False)
-        embed.add_field(name="🧾 Your Recent Activity", value="\n".join(recent_lines), inline=False)
-        await interaction.followup.send(embed=embed, ephemeral=True)
+            embed = discord.Embed(
+                title=f"🎟️ ChristmasTickets · {pilot.get('callsign')}",
+                description=f"**Current Balance:** **{info['balance']:,} ChristmasTickets**",
+                color=0x8A1538,
+            )
+            embed.add_field(name="🏆 Leaderboard (Top 10)", value="\n".join(lb_lines), inline=False)
+            embed.add_field(name="🧾 Your Recent Activity", value="\n".join(recent_lines), inline=False)
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        except Exception as exc:
+            log.exception("Failed handling Christmas my-tickets button for Discord user %s", interaction.user.id)
+            await interaction.followup.send(
+                f"❌ Could not load ChristmasTickets right now: {exc}",
+                ephemeral=True,
+            )
 
     async def handle_my_dispatches_click(self, interaction: discord.Interaction) -> None:
-        pilot, error = await self.bot.christmas_service.resolve_pilot_by_discord_id(interaction.user.id)
-        if error or not pilot:
-            await interaction.followup.send(f"❌ {error}", ephemeral=True)
-            return
+        try:
+            pilot, error = await self.bot.christmas_service.resolve_pilot_by_discord_id(interaction.user.id)
+            if error or not pilot:
+                await interaction.followup.send(f"❌ {error}", ephemeral=True)
+                return
 
-        legs = await self.bot.christmas_model.get_active_dispatches_for_pilot(int(pilot["id"]))
-        if not legs:
-            await interaction.followup.send("You have no active Christmas dispatches.", ephemeral=True)
-            return
+            legs = await self.bot.christmas_model.get_active_dispatches_for_pilot(int(pilot["id"]))
+            if not legs:
+                await interaction.followup.send("You have no active Christmas dispatches.", ephemeral=True)
+                return
 
-        lines = []
-        for leg in legs[:15]:
-            pirep_label = f"PIREP #{leg['pirep_id']}" if leg.get("pirep_id") else "Not filed (`/cpsc`)"
-            lines.append(
-                f"• **{leg['dispatch_code']} L{leg['leg_number']}** (`{leg['registration']}`) — "
-                f"`{leg['origin_icao']} → {leg['destination_icao']}` · "
-                f"**{int(leg.get('allocated_pax') or 0):,} PAX** · {leg['status']} · {pirep_label}"
+            lines = []
+            for leg in legs[:15]:
+                pirep_label = f"PIREP #{leg['pirep_id']}" if leg.get("pirep_id") else "Not filed (`/cpsc`)"
+                lines.append(
+                    f"• **{leg['dispatch_code']} L{leg['leg_number']}** (`{leg['registration']}`) — "
+                    f"`{leg['origin_icao']} → {leg['destination_icao']}` · "
+                    f"**{int(leg.get('allocated_pax') or 0):,} PAX** · {leg['status']} · {pirep_label}"
+                )
+            embed = discord.Embed(
+                title=f"📋 Active Christmas Dispatches · {pilot.get('callsign')}",
+                description="\n".join(lines),
+                color=0x8A1538,
             )
-        embed = discord.Embed(
-            title=f"📋 Active Christmas Dispatches · {pilot.get('callsign')}",
-            description="\n".join(lines),
-            color=0x8A1538,
-        )
-        await interaction.followup.send(embed=embed, ephemeral=True)
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        except Exception as exc:
+            log.exception("Failed handling Christmas my-dispatches button for Discord user %s", interaction.user.id)
+            await interaction.followup.send(
+                f"❌ Could not load active Christmas dispatches right now: {exc}",
+                ephemeral=True,
+            )
 
     async def _open_cpsc_confirm(
         self,
