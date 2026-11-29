@@ -237,10 +237,10 @@ time, and does not schedule a reminder.
 
 ### Database and Discord setup
 
-The MySQL account must be able to create the events tables and add new claim
-recovery columns on startup. If it cannot, apply
-[`database/events_mysql_schema.sql`](./database/events_mysql_schema.sql) with a
-database account that has `CREATE TABLE` and `ALTER TABLE` permissions.
+Events tables are managed manually by the database administrator. Create and
+update the required tables and columns before deploying the bot; at startup,
+the Events subsystem checks that the required schema exists and reports missing
+tables or columns. The bot does not create or alter Events tables.
 
 The bot needs View Channel, Send Messages, Read Message History, Embed Links,
 Create Public Threads, and Send Messages in Threads in the announcement channel.

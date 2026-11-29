@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock
 from database.events_model import EventsModel
 from services.events.activity_service import (
     ACTIVITY_CHECK_DM,
-    TEST_COORDINATOR_ID,
     CoordinatorActivityService,
 )
 from services.events.config import EventsConfig
@@ -17,6 +16,7 @@ UTC = timezone.utc
 CHECK_MONDAY = datetime(2026, 11, 30, 0, 0, tzinfo=UTC)
 WEEK_START = date(2026, 11, 23)
 PUBLISHED_AT = datetime(2026, 11, 22, 16, 0, tzinfo=UTC)
+TEST_RECIPIENT_ID = 30
 
 
 def _config(**overrides):
@@ -37,6 +37,7 @@ def _config(**overrides):
         "activity_check_role_one_id": 71,
         "activity_check_role_two_id": 72,
         "activity_check_guild_id": 1,
+        "activity_check_test_coordinator_id": TEST_RECIPIENT_ID,
     }
     values.update(overrides)
     return EventsConfig(**values)
@@ -1070,7 +1071,10 @@ class EventCoordinatorActivityTests(unittest.IsolatedAsyncioTestCase):
         await service.run_test_startup()
 
         user.send.assert_awaited_once_with(ACTIVITY_CHECK_DM)
-        check = model.checks[(str(TEST_COORDINATOR_ID), "TEST", 1)]
+        check = model.checks[(str(TEST_RECIPIENT_ID), "TEST", 1)]
+        self.assertNotEqual(
+            config.activity_check_test_coordinator_id, config.owner_user_id
+        )
         self.assertEqual(check["dm_delivery_status"], "sent")
         self.assertEqual(check["timeout_notification_status"], "sent")
         initial = channel.send.await_args
@@ -1100,7 +1104,7 @@ class EventCoordinatorActivityTests(unittest.IsolatedAsyncioTestCase):
         await service.run_test_startup()
 
         user.send.assert_awaited_once_with(ACTIVITY_CHECK_DM)
-        await model.prepare_test_activity_check(TEST_COORDINATOR_ID, "run-2")
+        await model.prepare_test_activity_check(TEST_RECIPIENT_ID, "run-2")
         await service.deliver_pending_dms(is_test=True)
         self.assertEqual(user.send.await_count, 2)
 
@@ -1112,6 +1116,16 @@ class EventCoordinatorActivityTests(unittest.IsolatedAsyncioTestCase):
         )
         service = CoordinatorActivityService(SimpleNamespace(), ActivityModel(), test_config)
         self.assertTrue(service._configuration_ready())
+
+        missing_test_recipient = CoordinatorActivityService(
+            SimpleNamespace(),
+            ActivityModel(),
+            _config(
+                activity_check_test_mode=True,
+                activity_check_test_coordinator_id=0,
+            ),
+        )
+        self.assertFalse(missing_test_recipient._configuration_ready())
 
         production_service = CoordinatorActivityService(
             SimpleNamespace(),

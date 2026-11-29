@@ -65,6 +65,7 @@ class EventsConfig:
     activity_check_role_two_id: int = 0
     activity_check_guild_id: int = 0
     activity_check_test_mode: bool = False
+    activity_check_test_coordinator_id: int = 0
     activity_check_test_reset_token: str = ""
     activity_check_test_clock_offset_seconds: int = 0
 
@@ -80,34 +81,20 @@ class EventsConfig:
         return cls(
             sheet_id=os.getenv(
                 "EVENTS_GOOGLE_SHEET_ID",
-                "1WwJ6rJmQkx9rEhxProxuU88yATikaUtAd0ZcvUPmrKg",
+                "",
             ).strip(),
             service_account_file=os.getenv(
                 "EVENTS_GOOGLE_SERVICE_ACCOUNT_FILE", ""
             ).strip(),
-            announcement_channel_id=_configured_id(
-                "EVENT_ANNOUNCEMENT_CHANNEL_ID", 1284917915371704512
-            ),
-            coordinator_role_id=_configured_id(
-                "EVENT_COORDINATOR_ROLE_ID", 1131089636379349083
-            ),
-            leader_role_id=_configured_id(
-                "EVENT_LEADER_ROLE_ID", 1284917410872164363
-            ),
-            staff_role_id=_configured_id(
-                "EVENT_STAFF_ROLE_ID", 1124059944568762498
-            ),
-            executive_role_id=_configured_id(
-                "EVENT_EXECUTIVE_ROLE_ID", 1124056294920298559
-            ),
-            manager_role_id=_configured_id(
-                "EVENT_MANAGER_ROLE_ID", 1150341890361786378
-            ),
-            owner_user_id=_configured_id(
-                "EVENT_OWNER_USER_ID", 1277609750191800334
-            ),
+            announcement_channel_id=_configured_id("EVENT_ANNOUNCEMENT_CHANNEL_ID"),
+            coordinator_role_id=_configured_id("EVENT_COORDINATOR_ROLE_ID"),
+            leader_role_id=_configured_id("EVENT_LEADER_ROLE_ID"),
+            staff_role_id=_configured_id("EVENT_STAFF_ROLE_ID"),
+            executive_role_id=_configured_id("EVENT_EXECUTIVE_ROLE_ID"),
+            manager_role_id=_configured_id("EVENT_MANAGER_ROLE_ID"),
+            owner_user_id=_configured_id("EVENT_OWNER_USER_ID"),
             marketing_manager_user_id=_configured_id(
-                "EVENT_MARKETING_MANAGER_USER_ID", 1118570701700477050
+                "EVENT_MARKETING_MANAGER_USER_ID"
             ),
             column_map={
                 field: _column_index(field)
@@ -137,6 +124,9 @@ class EventsConfig:
             ),
             activity_check_test_mode=_configured_bool(
                 "EVENT_ACTIVITY_CHECK_TEST_MODE"
+            ),
+            activity_check_test_coordinator_id=_configured_id(
+                "EVENT_ACTIVITY_CHECK_TEST_COORDINATOR_ID"
             ),
             activity_check_test_reset_token=os.getenv(
                 "EVENT_ACTIVITY_CHECK_TEST_RESET_TOKEN", ""

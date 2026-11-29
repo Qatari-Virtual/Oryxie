@@ -21,7 +21,6 @@ If there was a reason you couldn't meet this requirement, please explain below.
 Thank you,
 Qatari Virtual Events Team"""
 
-TEST_COORDINATOR_ID = 1277609750191800334
 TEST_WEEK_ID = "TEST"
 _SEVEN_DAYS = timedelta(days=7)
 
@@ -236,6 +235,8 @@ class CoordinatorActivityService:
                 )
                 if not value
             )
+        elif not self.config.activity_check_test_coordinator_id:
+            missing.append("EVENT_ACTIVITY_CHECK_TEST_COORDINATOR_ID")
         if missing:
             logger.error(
                 "Coordinator activity checks are disabled until configured: %s.",
@@ -250,7 +251,7 @@ class CoordinatorActivityService:
         if not self._configuration_ready():
             return
         await self.model.prepare_test_activity_check(
-            TEST_COORDINATOR_ID,
+            self.config.activity_check_test_coordinator_id,
             self.config.activity_check_test_reset_token,
         )
         await self.deliver_pending_dms(is_test=True)
