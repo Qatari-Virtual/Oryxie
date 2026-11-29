@@ -107,9 +107,27 @@ class DatabaseManager:
         """Executes a SELECT query and returns the first row."""
         return await self._execute_query(query, args, fetch_type='one')
 
+    async def fetch_one_or_raise(self, query: str, args: tuple = None):
+        """Fetches one row and propagates database errors to the caller."""
+        return await self._execute_query(
+            query,
+            args,
+            fetch_type='one',
+            raise_errors=True,
+        )
+
     async def fetch_all(self, query: str, args: tuple = None):
         """Executes a SELECT query and returns all rows."""
         return await self._execute_query(query, args, fetch_type='all')
+
+    async def fetch_all_or_raise(self, query: str, args: tuple = None):
+        """Fetches all rows and propagates database errors to the caller."""
+        return await self._execute_query(
+            query,
+            args,
+            fetch_type='all',
+            raise_errors=True,
+        )
 
     async def execute(self, query: str, args: tuple = None):
         """Executes an INSERT, UPDATE, or DELETE query and returns row count."""

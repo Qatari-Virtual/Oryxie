@@ -1,3 +1,4 @@
+
 # Python
 __pycache__/
 *.py[cod]
@@ -5,14 +6,22 @@ __pycache__/
 dist/
 build/
 
-# Virtualenv
+# Virtual environments
 venv/
-.env/
 .venv/
 
-# dotenv file
+# Environment variables and secrets
 .env
-.env.production
+.env.*
+!.env.example
+credentials/
+.secrets/
+google-service-account.json
+
+# Local databases
+*.sqlite
+*.sqlite3
+*.db
 
 # IDEs
 .vscode/
@@ -22,13 +31,11 @@ venv/
 .DS_Store
 Thumbs.db
 
-# Logs or dumps
+# Logs and temporary files
 *.log
-*.sqlite
-*.db
-
-# Others
 *.bak
 *.tmp
-run_bot.bat
 
+# Other
+run_bot.bat
+node_modules/

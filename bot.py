@@ -26,6 +26,7 @@ from database.stopped_flight_model import StoppedFlightModel
 from database.reengagement_model import ReengagementModel
 from database.checkride_model import CheckrideModel
 from database.christmas_model import ChristmasModel
+from database.events_model import EventsModel
 try:
     from services.ai_service import AIService
 except ImportError:
@@ -41,6 +42,7 @@ from services.pirep_filing_service import PirepFilingService
 from services.fleet_service import FleetService
 from services.boarding_pass_service import BoardingPassService
 from services.christmas_service import ChristmasService
+from services.events.event_service import EventsService
 
 load_dotenv()
 
@@ -68,6 +70,8 @@ class MyBot(commands.Bot):
         self.reengagement_model: ReengagementModel = None
         self.checkride_model: CheckrideModel = None
         self.christmas_model: ChristmasModel = None
+        self.events_model: EventsModel = None
+        self.events_service: EventsService = None
         self.flightdata: FlightData = None
         # VA Data Models
         self.rank_model: RankModel = None
@@ -112,6 +116,8 @@ class MyBot(commands.Bot):
         self.reengagement_model = ReengagementModel(self.db_manager)
         self.checkride_model = CheckrideModel(self.db_manager)
         self.christmas_model = ChristmasModel(self.db_manager)
+        self.events_model = EventsModel(self.db_manager)
+        self.events_service = EventsService(self, self.events_model)
         
         # Initialize VA Data Models
         self.rank_model = RankModel(self.db_manager)
@@ -214,6 +220,10 @@ class MyBot(commands.Bot):
             "cogs.activity_check",
             "cogs.checkride_tracker",
             "cogs.christmas_operations",
+            "cogs.events_announcement",
+            "cogs.event_activity_checks",
+            "cogs.event_claims",
+            "cogs.event_management",
         )
         loaded_extensions = []
         for extension in extensions:
@@ -289,6 +299,9 @@ class MyBot(commands.Bot):
         print("Bot disconnected. Cleaning up resources...")
         if self.db_manager:
             await self.db_manager.close()
+
+        if self.events_service:
+            await self.events_service.close()
         
         if self.if_api_manager:
             await self.if_api_manager.close()
