@@ -6,6 +6,7 @@ cryptography
 pandas
 haversine
 google-generativeai
+google-auth[requests]>=2.23.0
 fpdf2
 PyPDF2
 openai

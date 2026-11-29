@@ -1,0 +1,1523 @@
+import asyncio
+import logging
+import hashlib
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Dict, Iterable, Optional
+
+import discord
+
+from api.google_sheets_events import GoogleSheetsEventsClient
+from services.events.config import EventsConfig
+from services.events.parser import (
+    Event,
+    build_announcement,
+    event_departure_datetime,
+    event_time_options,
+    monday_of_week,
+    parse_sheet_tabs,
+    thread_title,
+    utc_now,
+    week_identifier,
+)
+
+logger = logging.getLogger(__name__)
+_DELETED_REPLACEMENT_IN_PROGRESS = (
+    "deleted_announcement_replacement_in_progress"
+)
+_THREAD_REFERENCE_PREFIX = "Weekly discussion: "
+
+
+class SavedAnnouncementLookupError(RuntimeError):
+    """Raised when a published announcement cannot be safely verified."""
+
+
+class SavedAnnouncementNotFoundError(SavedAnnouncementLookupError):
+    """Raised only when Discord confirms the saved announcement is deleted."""
+
+
+class EventsService:
+    """Coordinates event snapshots, weekly Discord posts, and reminders."""
+
+    def __init__(self, bot, events_model, config: Optional[EventsConfig] = None):
+        self.bot = bot
+        self.model = events_model
+        self.config = config or EventsConfig.from_env()
+        self.sheets = GoogleSheetsEventsClient(
+            self.config.sheet_id,
+            self.config.service_account_file,
+        )
+        self._thread_notification_locks: dict[str, asyncio.Lock] = {}
+        self._claim_delivery_locks: dict[int, asyncio.Lock] = {}
+        self._announcement_lead_locks: dict[str, asyncio.Lock] = {}
+
+    async def initialize(self) -> None:
+        await self.model.ensure_tables()
+        await self.model.recover_interrupted_blank_schedule_reminders()
+        await self.model.recover_stale_publications()
+        await self.model.recover_stale_threads()
+        await self.model.recover_interrupted_reminders()
+        await self.model.recover_interrupted_claim_notifications()
+        for publication in await self.model.weeks_missing_threads():
+            await self.ensure_week_thread(publication)
+
+    async def close(self) -> None:
+        await self.sheets.close()
+
+    async def fetch_week_events(self, week_start: date) -> tuple[list[Event], datetime]:
+        tabs = await self.sheets.fetch_week_tabs(week_start)
+        events = parse_sheet_tabs(tabs, week_start, self.config.column_map)
+        return events, utc_now()
+
+    async def send_blank_schedule_reminder_if_due(
+        self, now: Optional[datetime] = None
+    ) -> bool:
+        now = _as_utc(now or utc_now())
+        week_start = monday_of_week(now.date()) + timedelta(days=7)
+        reminder_at = datetime.combine(
+            week_start - timedelta(days=2),
+            time(16, 0),
+            tzinfo=timezone.utc,
+        )
+        announcement_at = datetime.combine(
+            week_start - timedelta(days=1),
+            time(16, 0),
+            tzinfo=timezone.utc,
+        )
+        if now < reminder_at or now >= announcement_at:
+            return False
+
+        role_ids = tuple(
+            dict.fromkeys(
+                role_id
+                for role_id in (
+                    self.config.activity_check_role_one_id,
+                    self.config.activity_check_role_two_id,
+                )
+                if role_id
+            )
+        )
+        if len(role_ids) != 2:
+            missing = []
+            if not self.config.activity_check_role_one_id:
+                missing.append("EVENT_ACTIVITY_CHECK_NOTIFY_ROLE_ONE_ID (CMO)")
+            if not self.config.activity_check_role_two_id:
+                missing.append(
+                    "EVENT_ACTIVITY_CHECK_NOTIFY_ROLE_TWO_ID (Marketing Manager)"
+                )
+            if not missing:
+                missing.append(
+                    "distinct CMO and Marketing Manager notification role IDs"
+                )
+            logger.error(
+                "Blank-schedule reminders require configured role IDs: %s.",
+                ", ".join(missing),
+            )
+            return False
+
+        week_id = week_identifier(week_start)
+        lease_token = await self.model.try_begin_blank_schedule_reminder(
+            week_id, week_start, now
+        )
+        if not lease_token:
+            return False
+
+        try:
+            events, _ = await self.fetch_week_events(week_start)
+        except Exception as exc:
+            await self.model.mark_blank_schedule_reminder_pending(
+                week_id, lease_token, str(exc)
+            )
+            logger.exception(
+                "Could not check the Google Sheets schedule for %s; it will be retried.",
+                week_id,
+            )
+            return False
+
+        if events:
+            await self.model.mark_blank_schedule_reminder_not_needed(
+                week_id, lease_token
+            )
+            return False
+
+        channel = await self._announcement_channel()
+        if channel is None:
+            await self.model.mark_blank_schedule_reminder_pending(
+                week_id, lease_token, "The configured announcement channel is unavailable."
+            )
+            logger.error(
+                "Cannot send the blank-schedule reminder for %s: "
+                "the announcement channel is unavailable.",
+                week_id,
+            )
+            return False
+
+        if not await self.model.try_start_blank_schedule_reminder_delivery(
+            week_id, lease_token
+        ):
+            return False
+
+        announcement_timestamp = int(announcement_at.timestamp())
+        content = (
+            "🚨 **WEEKLY EVENTS SCHEDULE REMINDER** 🚨\n\n"
+            f"<@&{role_ids[0]}> <@&{role_ids[1]}>\n\n"
+            "The event schedule for the upcoming week is currently blank!\n\n"
+            "Could the CMO and Marketing Manager please fill in the Google "
+            "Sheets before the weekly announcement?\n\n"
+            f"📢 **Automatic announcement:** "
+            f"<t:{announcement_timestamp}:F>\n\n"
+            f"⏳ **Time remaining:** <t:{announcement_timestamp}:R>\n\n"
+            "Thank you!"
+        )
+        allowed_mentions = discord.AllowedMentions(
+            roles=[discord.Object(id=role_id) for role_id in role_ids],
+            users=False,
+            everyone=False,
+            replied_user=False,
+        )
+        try:
+            message = await channel.send(
+                content,
+                allowed_mentions=allowed_mentions,
+            )
+            marked_sent = await self.model.mark_blank_schedule_reminder_sent(
+                week_id, lease_token, message.id
+            )
+            if not marked_sent:
+                raise RuntimeError(
+                    "The blank-schedule reminder was sent but its state "
+                    "could not be recorded."
+                )
+        except Exception as exc:
+            await self.model.mark_blank_schedule_reminder_unknown(
+                week_id, lease_token, str(exc)
+            )
+            logger.exception(
+                "Delivery of the blank-schedule reminder for %s is uncertain; "
+                "it will not be retried automatically.",
+                week_id,
+            )
+            return False
+        return True
+
+    async def publish_automatic(
+        self, week_start: date, *, allow_cached_on_sheet_error: bool = True
+    ) -> bool:
+        week_id = week_identifier(week_start)
+        existing = await self.model.get_week(week_id)
+        if existing and existing.get("status") == "published":
+            await self.ensure_week_thread(existing)
+            return False
+
+        channel = await self._announcement_channel()
+        if channel is None:
+            await self.model.ensure_week(
+                week_id, week_start, self.config.announcement_channel_id
+            )
+            await self.model.mark_publication_failed(
+                week_id, "Configured announcement channel could not be fetched."
+            )
+            raise RuntimeError("The configured event announcement channel was not found.")
+
+        if existing and existing.get("status") == "publishing":
+            recovered = await self._recover_existing_announcement(
+                channel, week_start, week_id
+            )
+            if recovered:
+                await self.ensure_week_thread(recovered)
+                return False
+            await self.model.recover_stale_publications()
+            existing = await self.model.get_week(week_id)
+            if existing and existing.get("status") == "publishing":
+                return False
+
+        if not await self.model.try_begin_publication(
+            week_id, week_start, self.config.announcement_channel_id
+        ):
+            return False
+
+        try:
+            try:
+                events, synced_at = await self.fetch_week_events(week_start)
+            except Exception:
+                if not allow_cached_on_sheet_error:
+                    raise
+                publication = await self.model.get_week(week_id)
+                if not publication or not publication.get("google_sync_at"):
+                    raise
+                cached_rows = await self.model.get_week_events(week_id)
+                events = [_event_from_record(row) for row in cached_rows]
+                synced_at = _as_utc(publication["google_sync_at"])
+                logger.warning(
+                    "Using the last successful event snapshot for %s because "
+                    "Google Sheets is unavailable.",
+                    week_id,
+                )
+            await self.model.save_week_events(
+                week_id, [event.to_record() for event in events], synced_at
+            )
+            recovered = await self._recover_existing_announcement(
+                channel, week_start, week_id, synced_at, len(events)
+            )
+            if recovered:
+                await self.ensure_week_thread(recovered)
+                return True
+
+            content = build_announcement(
+                events,
+                week_start,
+                self.config.coordinator_role_id,
+                self.config.leader_role_id,
+            )
+            allowed_mentions = self._announcement_mentions()
+            message = await channel.send(
+                content,
+                allowed_mentions=allowed_mentions,
+            )
+            published_at = utc_now()
+            await self.model.mark_published(
+                week_id,
+                self.config.announcement_channel_id,
+                message.id,
+                published_at,
+                coordinator_pinged=bool(self.config.coordinator_role_id),
+                leader_pinged=bool(self.config.leader_role_id),
+                google_sync_at=synced_at,
+                event_count=len(events),
+            )
+            publication = await self.model.get_week(week_id)
+            await self.ensure_week_thread(publication, message=message)
+            return True
+        except Exception as exc:
+            await self.model.mark_publication_failed(week_id, str(exc))
+            logger.exception("Could not publish weekly events for %s.", week_id)
+            raise
+
+    async def force_send(
+        self,
+        week_start: date,
+        actor_id: int,
+        *,
+        republish: bool = False,
+        replace_deleted: bool = False,
+    ) -> str:
+        week_id = week_identifier(week_start)
+        existing = await self.model.get_week(week_id)
+        if (
+            existing
+            and existing.get("status") == "publishing"
+            and replace_deleted
+            and existing.get("last_error") == _DELETED_REPLACEMENT_IN_PROGRESS
+        ):
+            channel = await self._verified_announcement_channel(existing)
+            try:
+                await self._fetch_announcement_message(channel, existing)
+            except SavedAnnouncementNotFoundError:
+                recovered = await self._recover_existing_announcement(
+                    channel,
+                    week_start,
+                    week_id,
+                    existing.get("google_sync_at"),
+                    existing.get("event_count", 0),
+                )
+                if recovered:
+                    await self.ensure_week_thread(recovered)
+                    return "replacement_recovered"
+            return "publication_in_progress"
+
+        if existing and existing.get("status") == "published":
+            if not republish and not replace_deleted:
+                return "already_published"
+            await self.model.add_force_send_audit(
+                week_id,
+                actor_id,
+                "replace_deleted_attempt"
+                if replace_deleted and not republish
+                else "republish",
+                utc_now(),
+            )
+            channel = await self._verified_announcement_channel(existing)
+            try:
+                message = await self._fetch_announcement_message(
+                    channel, existing
+                )
+            except SavedAnnouncementNotFoundError:
+                if not replace_deleted:
+                    raise
+                events, synced_at = await self.fetch_week_events(week_start)
+                content = build_announcement(
+                    events,
+                    week_start,
+                    self.config.coordinator_role_id,
+                    self.config.leader_role_id,
+                )
+                if not await self.model.try_begin_deleted_announcement_replacement(
+                    week_id,
+                    self.config.announcement_channel_id,
+                    int(existing["message_id"]),
+                ):
+                    return "publication_in_progress"
+                recovered = await self._recover_existing_announcement(
+                    channel, week_start, week_id, synced_at, len(events)
+                )
+                if recovered:
+                    publication = recovered
+                else:
+                    message = await channel.send(
+                        content,
+                        allowed_mentions=self._announcement_mentions(),
+                    )
+                    await self.model.mark_published(
+                        week_id,
+                        self.config.announcement_channel_id,
+                        message.id,
+                        utc_now(),
+                        coordinator_pinged=bool(
+                            self.config.coordinator_role_id
+                        ),
+                        leader_pinged=bool(self.config.leader_role_id),
+                        google_sync_at=synced_at,
+                        event_count=len(events),
+                    )
+                    publication = await self.model.get_week(week_id)
+                await self.model.save_week_events(
+                    week_id, [event.to_record() for event in events], synced_at
+                )
+                await self.reconcile_claims_after_republish(week_id, events)
+                await self.model.update_published_snapshot(
+                    week_id, synced_at, len(events)
+                )
+                await self.ensure_week_thread(
+                    publication,
+                    message=message if not recovered else None,
+                )
+                return "replacement_recovered" if recovered else "replaced_deleted"
+
+            if not republish:
+                return "already_published"
+            events, synced_at = await self.fetch_week_events(week_start)
+            content = build_announcement(
+                events,
+                week_start,
+                self.config.coordinator_role_id,
+                self.config.leader_role_id,
+            )
+            await message.edit(
+                content=content,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            synced_at = utc_now()
+            await self.model.save_week_events(
+                week_id, [event.to_record() for event in events], synced_at
+            )
+            await self.reconcile_claims_after_republish(week_id, events)
+            await self.model.update_published_snapshot(week_id, synced_at, len(events))
+            await self.ensure_week_thread(existing, message=message)
+            return "republished"
+
+        if existing and existing.get("status") == "publishing":
+            return "publication_in_progress"
+
+        await self.model.add_force_send_audit(
+            week_id, actor_id, "force_send", utc_now()
+        )
+        sent = await self.publish_automatic(
+            week_start, allow_cached_on_sheet_error=False
+        )
+        return "published" if sent else "already_published"
+
+    async def ensure_week_thread(
+        self, publication: Optional[Dict], message=None
+    ) -> Optional[discord.Thread]:
+        if not publication or publication.get("status") != "published":
+            return None
+        saved_thread_id = publication.get("thread_id")
+        if saved_thread_id:
+            cached = self.bot.get_channel(int(saved_thread_id))
+            if cached:
+                await self._append_thread_reference(publication, cached, message)
+                return cached
+            try:
+                thread = await self.bot.fetch_channel(int(saved_thread_id))
+            except discord.NotFound:
+                logger.warning(
+                    "Saved weekly event thread %s no longer exists.",
+                    saved_thread_id,
+                )
+                cleared = await self.model.clear_missing_thread(
+                    publication["week_id"], int(saved_thread_id)
+                )
+                if not cleared:
+                    refreshed = await self.model.get_week(publication["week_id"])
+                    if refreshed and refreshed.get("thread_id"):
+                        return await self.ensure_week_thread(
+                            refreshed, message=message
+                        )
+                    if refreshed:
+                        publication = refreshed
+                publication = {
+                    **publication,
+                    "thread_id": None,
+                    "thread_status": "failed",
+                }
+            else:
+                await self._append_thread_reference(publication, thread, message)
+                return thread
+
+        if message is None:
+            channel = await self._announcement_channel()
+            if channel is None or not publication.get("message_id"):
+                return None
+            try:
+                message = await channel.fetch_message(int(publication["message_id"]))
+            except discord.NotFound:
+                logger.error(
+                    "Saved weekly event message %s no longer exists.",
+                    publication.get("message_id"),
+                )
+                return None
+        existing_thread = getattr(message, "thread", None)
+        if existing_thread is not None:
+            thread = existing_thread
+        else:
+            if not await self.model.try_begin_thread(publication["week_id"]):
+                refreshed = await self.model.get_week(publication["week_id"])
+                if refreshed and refreshed.get("thread_id"):
+                    return await self.ensure_week_thread(
+                        refreshed, message=message
+                    )
+                return None
+            week_start = publication["week_start"]
+            if isinstance(week_start, datetime):
+                week_start = week_start.date()
+            try:
+                thread = await message.create_thread(name=thread_title(week_start))
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                await self.model.set_thread_error(
+                    publication["week_id"], str(exc)
+                )
+                logger.exception(
+                    "Could not create weekly event thread for %s.",
+                    publication["week_id"],
+                )
+                return None
+        await self.model.set_thread(publication["week_id"], thread.id)
+        await self._append_thread_reference(publication, thread, message)
+        return thread
+
+    async def _append_thread_reference(
+        self, publication: Dict, thread: discord.Thread, message=None
+    ) -> None:
+        if message is None:
+            channel = await self._announcement_channel()
+            if channel is None or not publication.get("message_id"):
+                raise RuntimeError(
+                    "The weekly announcement could not be retrieved to link its thread."
+                )
+            try:
+                message = await channel.fetch_message(
+                    int(publication["message_id"])
+                )
+            except discord.NotFound as exc:
+                raise RuntimeError(
+                    "The weekly announcement could not be found to link its thread."
+                ) from exc
+
+        reference = f"{_THREAD_REFERENCE_PREFIX}<#{thread.id}>"
+        lines = (message.content or "").splitlines()
+        reference_lines = [
+            line for line in lines if line.startswith(_THREAD_REFERENCE_PREFIX)
+        ]
+        if reference_lines == [reference]:
+            return
+
+        content_lines = [
+            line for line in lines if not line.startswith(_THREAD_REFERENCE_PREFIX)
+        ]
+        content = "\n".join(content_lines).rstrip()
+        if content:
+            content += "\n\n"
+        content += reference
+        await message.edit(
+            content=content,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def repair_missing_threads(self) -> None:
+        await self.model.recover_stale_threads()
+        for publication in await self.model.weeks_missing_threads():
+            await self.ensure_week_thread(publication)
+
+    async def send_claim_notification(self, claim: Dict) -> None:
+        thread_id = str(claim["thread_id"])
+        lock = self._thread_notification_locks.setdefault(
+            thread_id, asyncio.Lock()
+        )
+        async with lock:
+            await self._send_claim_notification_locked(claim)
+
+    async def _send_claim_notification_locked(self, claim: Dict) -> None:
+        claim_id = claim["id"]
+        if not await self.model.try_start_claim_notification(claim_id):
+            return
+        try:
+            thread = await self._fetch_thread(claim["thread_id"])
+            if thread is None:
+                raise RuntimeError("The saved weekly event thread could not be fetched.")
+            mention_content, embed, allowed_mentions = (
+                self._claim_notification_parts(claim)
+            )
+            saved_mention = await self._fetch_saved_message(
+                thread,
+                claim.get("notification_mention_message_id"),
+                lambda message: self._claim_mention_matches(
+                    message, mention_content, claim
+                ),
+                "claim mention",
+            )
+            mention_message = (
+                saved_mention
+                if saved_mention is not None
+                else await self._find_claim_mention(
+                    thread, mention_content, claim
+                )
+            )
+
+            embed_message = None
+            saved_embed_id = claim.get("notification_message_id")
+            if saved_embed_id:
+                if (
+                    mention_message is not None
+                    and str(mention_message.id) == str(saved_embed_id)
+                ):
+                    if not self._claim_embed_matches(mention_message, claim):
+                        raise RuntimeError(
+                            f"Saved claim embed message {saved_embed_id} "
+                            "does not match the expected bot message."
+                        )
+                    embed_message = mention_message
+                else:
+                    embed_message = await self._fetch_saved_message(
+                        thread,
+                        saved_embed_id,
+                        lambda message: self._claim_embed_matches(
+                            message, claim
+                        ),
+                        "claim embed",
+                    )
+            if (
+                embed_message is None
+                and mention_message is not None
+                and self._claim_embed_matches(mention_message, claim)
+            ):
+                embed_message = mention_message
+            if embed_message is None:
+                embed_message = await self._find_claim_notification(thread, claim)
+            if (
+                mention_message is None
+                and embed_message is not None
+                and self._claim_mention_matches(
+                    embed_message, mention_content, claim
+                )
+            ):
+                mention_message = embed_message
+
+            if mention_message is None and embed_message is None:
+                if not await self.model.is_claim_active_for_notification(claim_id):
+                    return
+                combined_message = await thread.send(
+                    content=mention_content,
+                    embed=embed,
+                    allowed_mentions=allowed_mentions,
+                )
+                mention_message = combined_message
+                embed_message = combined_message
+            elif mention_message is None:
+                if not await self.model.is_claim_active_for_notification(claim_id):
+                    return
+                mention_message = await thread.send(
+                    content=mention_content,
+                    allowed_mentions=allowed_mentions,
+                )
+            elif embed_message is None:
+                if not await self.model.is_claim_active_for_notification(claim_id):
+                    return
+                embed_message = await thread.send(
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+
+            await self.model.mark_claim_mention_sent(
+                claim_id, mention_message.id
+            )
+            if not await self.model.is_claim_active_for_notification(claim_id):
+                return
+
+            time_request_message_id = None
+            if not claim.get("selected_time"):
+                time_request, time_request_mentions = (
+                    self._missing_time_request_parts(claim)
+                )
+                saved_request = await self._fetch_saved_message(
+                    thread,
+                    claim.get("notification_time_request_message_id"),
+                    lambda message: message.content == time_request,
+                    "missing-time request",
+                )
+                time_request_message_id = (
+                    saved_request.id
+                    if saved_request is not None
+                    else await self._find_bot_message(thread, time_request)
+                )
+                if time_request_message_id is None:
+                    if not await self.model.is_claim_active_for_notification(
+                        claim_id
+                    ):
+                        return
+                    time_request_message = await thread.send(
+                        content=time_request,
+                        allowed_mentions=time_request_mentions,
+                    )
+                    time_request_message_id = time_request_message.id
+                await self.model.mark_claim_time_request_sent(
+                    claim_id, time_request_message_id
+                )
+            await self.model.mark_claim_notified(
+                claim_id,
+                embed_message.id,
+                time_request_message_id,
+            )
+        except Exception as exc:
+            await self.model.mark_claim_notification_failed(claim_id, str(exc))
+            logger.exception(
+                "Could not post claim notification for claim %s.", claim_id
+            )
+            raise
+
+    async def deliver_pending_claim_notifications(self) -> None:
+        for claim in await self.model.pending_claim_notifications():
+            if not await self.sync_announcement_event_lead(
+                claim["week_id"], str(claim["event_id"])
+            ):
+                logger.warning(
+                    "Could not synchronize the announcement Lead field for "
+                    "pending claim %s.",
+                    claim["id"],
+                )
+            try:
+                await self.send_claim_notification(claim)
+            except Exception:
+                logger.exception(
+                    "A pending claim notification will be retried for claim %s.",
+                    claim["id"],
+                )
+        for claim in await self.model.pending_claim_cancellations():
+            if not await self.sync_announcement_event_lead(
+                claim["week_id"], str(claim["event_id"])
+            ):
+                logger.warning(
+                    "Could not clear the announcement Lead field for "
+                    "cancelled claim %s.",
+                    claim["id"],
+                )
+            try:
+                await self.send_claim_cancellation_notification(claim)
+            except Exception:
+                logger.exception(
+                    "A pending claim cancellation notice will be retried for claim %s.",
+                    claim["id"],
+                )
+
+    async def send_claim_cancellation_notification(self, claim: Dict) -> None:
+        claim_id = claim["id"]
+        if not await self.model.try_start_claim_cancellation(claim_id):
+            return
+        try:
+            thread = await self._fetch_thread(claim["thread_id"])
+            if thread is None:
+                raise RuntimeError("The saved weekly event thread could not be fetched.")
+            content, allowed_mentions = self._claim_cancellation_parts(claim)
+            saved_message = await self._fetch_saved_message(
+                thread,
+                claim.get("cancellation_message_id"),
+                lambda message: message.content == content,
+                "claim cancellation",
+            )
+            message_id = (
+                saved_message.id
+                if saved_message is not None
+                else await self._find_bot_message(thread, content)
+            )
+            if message_id is None:
+                message = await thread.send(
+                    content=content,
+                    allowed_mentions=allowed_mentions,
+                )
+                message_id = message.id
+            await self.model.mark_claim_cancellation_sent(claim_id, message_id)
+        except Exception as exc:
+            await self.model.mark_claim_cancellation_failed(claim_id, str(exc))
+            logger.exception(
+                "Could not post cancellation notice for claim %s.", claim_id
+            )
+            raise
+
+    async def cancel_claim(
+        self,
+        claim_id: int,
+        actor: discord.Member,
+        cancelled_at: datetime,
+    ) -> bool:
+        actor_id = getattr(actor, "id", None)
+        if actor_id is None:
+            return False
+        manager_role_ids = {
+            self.config.executive_role_id,
+            self.config.manager_role_id,
+        } - {0}
+        actor_role_ids = {
+            getattr(role, "id", None)
+            for role in getattr(actor, "roles", ())
+        }
+        allow_any_claim = bool(manager_role_ids & actor_role_ids)
+        lock = self._claim_delivery_locks.setdefault(
+            claim_id, asyncio.Lock()
+        )
+        async with lock:
+            claim = await self.model.get_claim_by_id(claim_id)
+            if (
+                not claim
+                or claim.get("claim_status") != "claimed"
+                or claim.get("active_claim") != 1
+            ):
+                return False
+            if str(claim.get("claimed_by")) != str(actor_id) and not allow_any_claim:
+                return False
+            return await self.model.cancel_claim(
+                claim_id,
+                actor_id,
+                cancelled_at,
+                allow_any_claim=allow_any_claim,
+            )
+
+    async def sync_announcement_event_lead(
+        self, week_id: str, event_id: str
+    ) -> bool:
+        lock = self._announcement_lead_locks.setdefault(
+            week_id, asyncio.Lock()
+        )
+        async with lock:
+            try:
+                publication = await self.model.get_week(week_id)
+                if (
+                    not publication
+                    or publication.get("status") != "published"
+                    or str(publication.get("week_id")) != week_id
+                ):
+                    return False
+                events = await self.model.get_week_events(week_id)
+                target_index = next(
+                    (
+                        index
+                        for index, event in enumerate(events)
+                        if str(event.get("event_id")) == str(event_id)
+                    ),
+                    None,
+                )
+                if target_index is None:
+                    logger.error(
+                        "Could not find event %s in published week %s "
+                        "to update its announcement Lead field.",
+                        event_id,
+                        week_id,
+                    )
+                    return False
+
+                target_event = events[target_index]
+                event_date = target_event["event_date"]
+                if isinstance(event_date, datetime):
+                    event_date = event_date.date()
+                day_events = [
+                    event
+                    for event in events
+                    if _event_record_date(event) == event_date
+                ]
+                day_index = next(
+                    index
+                    for index, event in enumerate(day_events)
+                    if str(event.get("event_id")) == str(event_id)
+                )
+                claim = await self.model.get_claim(week_id, event_id)
+                lead = f"<@{claim['claimed_by']}>" if claim else ""
+
+                week_start = publication["week_start"]
+                if isinstance(week_start, datetime):
+                    week_start = week_start.date()
+                channel = await self._verified_announcement_channel(publication)
+                message = await self._fetch_announcement_message(
+                    channel, publication
+                )
+                content = _replace_announcement_event_lead(
+                    message.content,
+                    week_start,
+                    target_event,
+                    day_index,
+                    lead,
+                )
+                if content is None:
+                    logger.error(
+                        "Could not locate event %s in announcement for %s.",
+                        event_id,
+                        week_id,
+                    )
+                    return False
+                if content == message.content:
+                    return True
+                await message.edit(
+                    content=content,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return True
+            except Exception:
+                logger.exception(
+                    "Could not synchronize the announcement Lead field for "
+                    "event %s in week %s.",
+                    event_id,
+                    week_id,
+                )
+                return False
+
+    async def reconcile_claims_after_republish(
+        self, week_id: str, events: Iterable[Event]
+    ) -> None:
+        events_by_id = {event.event_id: event for event in events}
+        for claim in await self.model.active_week_claims(week_id):
+            event = events_by_id.get(claim["event_id"])
+            if event is None:
+                continue
+            available_times = event_time_options(event.event_time)
+            selected_time = claim.get("selected_time")
+            if selected_time not in available_times:
+                selected_time = available_times[0] if available_times else None
+            await self.model.update_claim_schedule(
+                claim["id"],
+                event.name,
+                event.event_date,
+                selected_time,
+                reminder_time_for(event.event_date, selected_time),
+            )
+            await self.sync_announcement_event_lead(
+                week_id, str(claim["event_id"])
+            )
+
+    async def deliver_due_reminders(self) -> None:
+        now = utc_now()
+        for reminder in await self.model.due_reminders(now):
+            claim_id = reminder["id"]
+            lock = self._claim_delivery_locks.setdefault(
+                claim_id, asyncio.Lock()
+            )
+            async with lock:
+                if not await self.model.try_start_reminder(claim_id, now):
+                    continue
+                try:
+                    thread = await self._fetch_thread(reminder["thread_id"])
+                    if thread is None:
+                        raise RuntimeError(
+                            "The saved weekly event thread could not be fetched."
+                        )
+                    content = self._reminder_content(reminder)
+                    saved_message = await self._fetch_saved_message(
+                        thread,
+                        reminder.get("reminder_message_id"),
+                        lambda message: message.content == content,
+                        "event reminder",
+                    )
+                    existing_message_id = (
+                        saved_message.id
+                        if saved_message is not None
+                        else await self._find_bot_message(thread, content)
+                    )
+                    if existing_message_id is not None:
+                        await self.model.mark_reminder_sent(
+                            claim_id, existing_message_id
+                        )
+                        continue
+                    if not await self.model.is_claim_reminder_active(claim_id):
+                        continue
+                    message = await thread.send(
+                        content,
+                        allowed_mentions=discord.AllowedMentions(
+                            users=[discord.Object(id=int(reminder["claimed_by"]))],
+                            roles=False,
+                            everyone=False,
+                            replied_user=False,
+                        ),
+                    )
+                    await self.model.mark_reminder_sent(claim_id, message.id)
+                except Exception as exc:
+                    await self.model.mark_reminder_failed(claim_id, str(exc))
+                    logger.exception(
+                        "Could not deliver event reminder for claim %s.", claim_id
+                    )
+
+    async def active_schedule(self, week_id: str) -> tuple[Optional[Dict], list[Dict]]:
+        publication = await self.model.get_week(week_id)
+        if not publication or publication.get("status") != "published":
+            return publication, []
+        return publication, await self.model.get_week_events(week_id)
+
+    def _announcement_mentions(self) -> discord.AllowedMentions:
+        role_ids = list(dict.fromkeys(
+            role_id
+            for role_id in (
+                self.config.coordinator_role_id,
+                self.config.leader_role_id,
+            )
+            if role_id
+        ))
+        return discord.AllowedMentions(
+            everyone=False,
+            users=False,
+            roles=[discord.Object(id=role_id) for role_id in role_ids],
+            replied_user=False,
+        )
+
+    def _claim_notification_parts(self, claim: Dict):
+        user_ids = list(
+            dict.fromkeys(
+                user_id
+                for user_id in (
+                    self.config.owner_user_id,
+                    self.config.marketing_manager_user_id,
+                    int(claim["claimed_by"]),
+                )
+                if user_id
+            )
+        )
+        mentions = [f"<@{user_id}>" for user_id in user_ids]
+        content = " ".join(mentions)
+        mention_content = content + _hidden_message_marker(claim["id"])
+        selected_time = claim.get("selected_time")
+        event_date = claim["event_date"]
+        if isinstance(event_date, datetime):
+            event_date = event_date.date()
+        reminder_at = claim.get("reminder_at")
+        if not selected_time:
+            description = (
+                "The departure time is missing. The bot will not schedule a reminder "
+                "until the Event Coordinator confirms a time."
+            )
+        elif reminder_at:
+            description = (
+                "The bot will remind the claimant 1 hour before departure."
+            )
+        else:
+            description = (
+                "The departure time is set, but the one-hour reminder time has passed; "
+                "no reminder will be scheduled."
+            )
+        embed = discord.Embed(
+            title="Event claimed",
+            description=description,
+            color=self.config.embed_colour,
+        )
+        embed.add_field(
+            name="Event name",
+            value=claim["event_name"][:1024],
+            inline=False,
+        )
+        embed.add_field(
+            name="Event date",
+            value=event_date.strftime("%d %B %Y"),
+            inline=True,
+        )
+        if claim.get("route"):
+            embed.add_field(name="Route", value=claim["route"][:1024], inline=True)
+        if claim.get("aircraft"):
+            embed.add_field(
+                name="Aircraft/Livery",
+                value=claim["aircraft"][:1024],
+                inline=True,
+            )
+        embed.add_field(
+            name="Claimant",
+            value=f"<@{claim['claimed_by']}>",
+            inline=True,
+        )
+        if selected_time:
+            embed.add_field(
+                name="Departure time",
+                value=selected_time[:1024],
+                inline=True,
+            )
+        embed.set_footer(text=f"Claim ID: {claim['id']}")
+        allowed_mentions = discord.AllowedMentions(
+            users=[discord.Object(id=user_id) for user_id in user_ids],
+            roles=False,
+            everyone=False,
+            replied_user=False,
+        )
+        return mention_content, embed, allowed_mentions
+
+    def _missing_time_request_parts(self, claim: Dict):
+        event_date = claim["event_date"]
+        if isinstance(event_date, datetime):
+            event_date = event_date.date()
+        coordinator_id = self.config.coordinator_role_id
+        role_mention = f"<@&{coordinator_id}>" if coordinator_id else "Event Coordinator"
+        content = (
+            f"{role_mention} Departure time needed for **{claim['event_name']}** "
+            f"on **{event_date.strftime('%d %B %Y')}**. The Event Time cell is "
+            "blank or has no valid Zulu time in Google Sheets. Please confirm the "
+            f"departure time using `/set_event_time` with claim ID `{claim['id']}`."
+        )
+        content += _hidden_message_marker(claim["id"], "missing-time")
+        allowed_mentions = discord.AllowedMentions(
+            users=False,
+            roles=(
+                [discord.Object(id=coordinator_id)]
+                if coordinator_id
+                else False
+            ),
+            everyone=False,
+            replied_user=False,
+        )
+        return content, allowed_mentions
+
+    def _claim_cancellation_parts(self, claim: Dict):
+        event_date = claim["event_date"]
+        if isinstance(event_date, datetime):
+            event_date = event_date.date()
+        actor_id = int(claim["cancelled_by"])
+        claimant_cancelled = (
+            claim.get("claimed_by") is not None
+            and str(claim["claimed_by"]) == str(actor_id)
+        )
+        coordinator_id = self.config.coordinator_role_id
+        role_mention = (
+            f"<@&{coordinator_id}> "
+            if claimant_cancelled and coordinator_id
+            else ""
+        )
+        content = (
+            f"{role_mention}**Event Claim Cancelled**\n\n"
+            f"<@{actor_id}> cancelled the claim for **{claim['event_name']}** "
+            f"on **{event_date.strftime('%d %B %Y')}**.\n\n"
+            "This event is now available for another staff member to claim."
+        )
+        role_ids = []
+        if claimant_cancelled:
+            if coordinator_id:
+                role_ids.append(coordinator_id)
+            departure = event_departure_datetime(
+                event_date, claim.get("selected_time") or ""
+            )
+            if departure is None:
+                content += "\n\nDeparture time is not set."
+            else:
+                departure_timestamp = int(
+                    departure.astimezone(timezone.utc).timestamp()
+                )
+                content += (
+                    f"\n\nDeparture: <t:{departure_timestamp}:F> "
+                    f"(<t:{departure_timestamp}:R>)"
+                )
+            original_sheet_time = claim.get("original_event_time")
+            if original_sheet_time is None or not str(original_sheet_time).strip():
+                content += (
+                    "\nDeparture time: Can be changed by the Event Coordinator."
+                )
+            else:
+                content += "\nDeparture time: Cannot be changed."
+        content += _hidden_message_marker(claim["id"], "cancellation")
+        allowed_mentions = discord.AllowedMentions(
+            users=[discord.Object(id=actor_id)],
+            roles=[discord.Object(id=role_id) for role_id in role_ids] or False,
+            everyone=False,
+            replied_user=False,
+        )
+        return content, allowed_mentions
+
+    async def _announcement_channel(self):
+        channel_id = self.config.announcement_channel_id
+        channel = self.bot.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(channel_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                logger.exception(
+                    "Could not fetch event announcement channel %s.", channel_id
+                )
+                return None
+        if not hasattr(channel, "send") or not hasattr(channel, "fetch_message"):
+            logger.error("Configured events announcement channel is not a text channel.")
+            return None
+        return channel
+
+    async def _recover_existing_announcement(
+        self,
+        channel,
+        week_start: date,
+        week_id: str,
+        synced_at: Optional[datetime] = None,
+        event_count: int = 0,
+    ) -> Optional[Dict]:
+        expected_heading = build_announcement(
+            [], week_start, 0, 0, include_role_pings=False
+        ).splitlines()[0]
+        async for message in channel.history(limit=100):
+            if message.author.id == self.bot.user.id and message.content.startswith(expected_heading):
+                if synced_at is None:
+                    synced_at = utc_now()
+                await self.model.mark_published(
+                    week_id,
+                    self.config.announcement_channel_id,
+                    message.id,
+                    message.created_at or utc_now(),
+                    coordinator_pinged=any(
+                        role.id == self.config.coordinator_role_id
+                        for role in message.role_mentions
+                    ),
+                    leader_pinged=any(
+                        role.id == self.config.leader_role_id
+                        for role in message.role_mentions
+                    ),
+                    google_sync_at=synced_at,
+                    event_count=event_count,
+                )
+                return await self.model.get_week(week_id)
+        return None
+
+    async def _verified_announcement_channel(self, publication):
+        saved_channel_id = publication.get("channel_id")
+        saved_message_id = publication.get("message_id")
+        if not saved_channel_id or not saved_message_id:
+            raise SavedAnnouncementLookupError(
+                "The saved weekly announcement record is missing its channel or "
+                "message ID; it was not republished to avoid creating a duplicate."
+            )
+        try:
+            saved_channel_id = int(saved_channel_id)
+            saved_message_id = int(saved_message_id)
+            configured_channel_id = int(self.config.announcement_channel_id)
+        except (TypeError, ValueError) as exc:
+            raise SavedAnnouncementLookupError(
+                "The saved weekly announcement record contains an invalid channel "
+                "or message ID; it was not republished."
+            ) from exc
+
+        if saved_channel_id != configured_channel_id:
+            raise SavedAnnouncementLookupError(
+                "The saved weekly announcement channel "
+                f"({saved_channel_id}) does not match the configured announcement "
+                f"channel ({configured_channel_id}); no message was fetched or "
+                "republished."
+            )
+
+        channel = self.bot.get_channel(saved_channel_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(saved_channel_id)
+            except discord.NotFound as exc:
+                raise SavedAnnouncementLookupError(
+                    f"The saved announcement channel {saved_channel_id} was not "
+                    "found; no duplicate was published."
+                ) from exc
+            except discord.Forbidden as exc:
+                raise SavedAnnouncementLookupError(
+                    f"Missing permission to access saved announcement channel "
+                    f"{saved_channel_id}; no duplicate was published."
+                ) from exc
+            except discord.HTTPException as exc:
+                raise SavedAnnouncementLookupError(
+                    f"Discord/API failure while fetching saved announcement "
+                    f"channel {saved_channel_id}; no duplicate was published."
+                ) from exc
+
+        actual_channel_id = getattr(channel, "id", None)
+        try:
+            actual_channel_id = int(actual_channel_id)
+        except (TypeError, ValueError):
+            actual_channel_id = None
+        if actual_channel_id != saved_channel_id:
+            raise SavedAnnouncementLookupError(
+                "Discord returned a channel that does not match the saved weekly "
+                "announcement channel; no duplicate was published."
+            )
+        if not hasattr(channel, "fetch_message"):
+            raise SavedAnnouncementLookupError(
+                f"Saved announcement channel {saved_channel_id} is not a message "
+                "channel; no duplicate was published."
+            )
+        return channel
+
+    async def _fetch_announcement_message(self, channel, publication):
+        try:
+            saved_message_id = int(publication["message_id"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise SavedAnnouncementLookupError(
+                "The saved weekly announcement record has an invalid message ID; "
+                "it was not republished."
+            ) from exc
+
+        try:
+            return await channel.fetch_message(saved_message_id)
+        except discord.NotFound as exc:
+            raise SavedAnnouncementNotFoundError(
+                f"The saved weekly announcement message {saved_message_id} was "
+                f"not found in channel {publication.get('channel_id')}; it was not republished "
+                "to avoid creating a duplicate."
+            ) from exc
+        except discord.Forbidden as exc:
+            raise SavedAnnouncementLookupError(
+                f"Missing permission to access saved weekly announcement message "
+                f"{saved_message_id} in channel {publication.get('channel_id')}; it was not "
+                "republished."
+            ) from exc
+        except discord.HTTPException as exc:
+            raise SavedAnnouncementLookupError(
+                f"Discord/API failure while fetching saved weekly announcement "
+                f"message {saved_message_id} in channel {publication.get('channel_id')}; it was "
+                "not republished."
+            ) from exc
+
+    async def _fetch_thread(self, thread_id: str):
+        try:
+            return await self.bot.fetch_channel(int(thread_id))
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            logger.exception("Could not fetch event thread %s.", thread_id)
+            return None
+
+    async def _find_bot_message(self, channel, content: str) -> Optional[int]:
+        async for message in channel.history(limit=50):
+            if message.author.id == self.bot.user.id and message.content == content:
+                return message.id
+        return None
+
+    async def _fetch_saved_message(
+        self,
+        channel,
+        message_id,
+        matches,
+        message_description: str,
+    ):
+        if not message_id:
+            return None
+        try:
+            message = await channel.fetch_message(int(message_id))
+        except discord.NotFound:
+            return None
+        if (
+            message.author.id != self.bot.user.id
+            or not matches(message)
+        ):
+            raise RuntimeError(
+                f"Saved {message_description} message {message_id} "
+                "does not match the expected bot message."
+            )
+        return message
+
+    def _claim_mention_matches(
+        self, message, content: str, claim: Dict
+    ) -> bool:
+        return message.content == content and (
+            not message.embeds or self._claim_embed_matches(message, claim)
+        )
+
+    async def _find_claim_mention(
+        self, channel, content: str, claim: Dict
+    ) -> Optional[discord.Message]:
+        async for message in channel.history(limit=50):
+            if (
+                message.author.id == self.bot.user.id
+                and self._claim_mention_matches(message, content, claim)
+            ):
+                return message
+        return None
+
+    async def _find_claim_notification(
+        self, channel, claim: Dict
+    ) -> Optional[discord.Message]:
+        async for message in channel.history(limit=50):
+            if self._claim_embed_matches(message, claim):
+                return message
+        return None
+
+    def _claim_embed_matches(self, message, claim: Dict) -> bool:
+        if (
+            message.author.id != self.bot.user.id
+            or not message.embeds
+            or message.embeds[0].title != "Event claimed"
+        ):
+            return False
+        embed = message.embeds[0]
+        if (embed.footer.text or "") == f"Claim ID: {claim['id']}":
+            return True
+
+        event_date = claim["event_date"]
+        if isinstance(event_date, datetime):
+            event_date = event_date.date()
+        selected_time = claim.get("selected_time")
+        legacy_fields = {
+            "Event claimed by": f"<@{claim['claimed_by']}>",
+            "Time chosen": selected_time or "No departure time provided",
+            "Event date": event_date.strftime("%d %B %Y"),
+            "Event name": claim["event_name"],
+        }
+        actual_fields = {field.name: field.value for field in embed.fields}
+        claimed_at = claim.get("claimed_at")
+        created_at = getattr(message, "created_at", None)
+        if not isinstance(claimed_at, datetime) or not isinstance(
+            created_at, datetime
+        ):
+            return False
+        return (
+            _as_utc(created_at) >= _as_utc(claimed_at)
+            and all(
+                actual_fields.get(name) == value
+                for name, value in legacy_fields.items()
+            )
+        )
+    @staticmethod
+    def _reminder_content(reminder: Dict) -> str:
+        selected_time = reminder.get("selected_time")
+        display_time = selected_time or "Unavailable"
+        if selected_time and not selected_time.upper().endswith("Z"):
+            display_time = f"{selected_time}Z"
+        event_date = reminder["event_date"]
+        if isinstance(event_date, datetime):
+            event_date = event_date.date()
+        content = (
+            f"<@{reminder['claimed_by']}>\n\n"
+            "Your event is starting in 1 hour!\n\n"
+            "Please start preparing for your event.\n\n"
+            f"Event: {reminder['event_name']}\n"
+            f"Departure: {display_time}"
+        )
+        return content + _hidden_message_marker(reminder["id"])
+
+
+def reminder_time_for(event_date: date, selected_time: Optional[str]) -> Optional[datetime]:
+    if not selected_time:
+        return None
+    departure = event_departure_datetime(event_date, selected_time)
+    if departure is None:
+        return None
+    reminder_at = departure - timedelta(hours=1)
+    return reminder_at if reminder_at > utc_now() else None
+
+
+def _event_record_date(row: Dict) -> date:
+    event_date = row["event_date"]
+    if isinstance(event_date, datetime):
+        return event_date.date()
+    return event_date
+
+
+def _replace_announcement_event_lead(
+    content: str,
+    week_start: date,
+    event: Dict,
+    event_index: int,
+    lead: str,
+) -> Optional[str]:
+    lines = content.splitlines(keepends=True)
+    event_date = _event_record_date(event)
+    day_headings = {
+        f"**{(week_start + timedelta(days=offset)).strftime('%A %d/%m')}**"
+        for offset in range(7)
+    }
+
+    def line_text(line: str) -> str:
+        return line.rstrip("\r\n").rstrip()
+
+    heading = f"**{event_date.strftime('%A %d/%m')}**"
+    heading_indexes = [
+        index for index, line in enumerate(lines)
+        if line_text(line) in day_headings
+    ]
+    matching_headings = [
+        index for index in heading_indexes
+        if line_text(lines[index]) == heading
+    ]
+    if len(matching_headings) != 1:
+        return None
+
+    section_start = matching_headings[0] + 1
+    section_end = next(
+        (index for index in heading_indexes if index > section_start),
+        len(lines),
+    )
+    lead_indexes = [
+        index
+        for index in range(section_start, section_end)
+        if line_text(lines[index]).startswith("Lead:")
+    ]
+    if event_index >= len(lead_indexes):
+        return None
+
+    line_index = lead_indexes[event_index]
+    block_start = (
+        lead_indexes[event_index - 1] + 1
+        if event_index
+        else section_start
+    )
+    actual_event_lines = [
+        line_text(lines[index])
+        for index in range(block_start, line_index)
+        if line_text(lines[index])
+    ]
+    expected_event_lines = []
+    if event.get("event_name"):
+        expected_event_lines.append(f"> **{event['event_name']}**")
+    if event.get("route"):
+        expected_event_lines.append(f"> {event['route']}")
+    if event.get("aircraft"):
+        expected_event_lines.append(
+            f"> Aircraft/Livery: {event['aircraft']}"
+        )
+    expected_event_lines.append(
+        f"> Time: {event.get('event_time') or ''}".rstrip()
+    )
+    if actual_event_lines != expected_event_lines:
+        return None
+
+    original_line = lines[line_index]
+    line_ending = original_line[len(original_line.rstrip("\r\n")):]
+    lines[line_index] = f"Lead: {lead}{line_ending}"
+    return "".join(lines)
+
+
+def _event_from_record(row: Dict) -> Event:
+    event_date = row["event_date"]
+    if isinstance(event_date, datetime):
+        event_date = event_date.date()
+    return Event(
+        event_id=row["event_id"],
+        row_reference=row["row_reference"],
+        name=row["event_name"],
+        event_date=event_date,
+        route=row.get("route") or "",
+        aircraft=row.get("aircraft") or "",
+        event_time=row.get("event_time") or "",
+        lead=row.get("event_lead") or "",
+        description=row.get("description") or "",
+    )
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _hidden_message_marker(claim_id: int, purpose: str = "claim") -> str:
+    marker_input = (
+        str(claim_id) if purpose == "claim" else f"{purpose}:{claim_id}"
+    )
+    digest = hashlib.sha256(marker_input.encode("ascii")).digest()[:8]
+    return "\u2063" + "".join(
+        chr(0xFE00 + nibble)
+        for byte in digest
+        for nibble in (byte >> 4, byte & 0x0F)
+    )

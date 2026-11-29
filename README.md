@@ -199,6 +199,79 @@ return; another cargo booking is available after the currently assigned legs
 are complete. **Retired** shows A7BFC (777F) and posts a public tribute instead
 of assigning the retired aircraft.
 
+## Weekly Google Sheets Events
+
+The events system is implemented as separate cogs and reads the configured
+Google Sheet only when the weekly announcement is due or an authorised manager
+confirms `/force_send_events`. Spreadsheet edits do not trigger announcement
+updates.
+
+### Google Sheets setup
+
+1. Create a Google Cloud service account and enable the Google Sheets API for
+   its project.
+2. Save its JSON key outside this repository. Do not commit the key or paste it
+   into Discord.
+3. Share the QRV Events spreadsheet with the service account's `client_email`
+   as a Viewer.
+4. Set `EVENTS_GOOGLE_SERVICE_ACCOUNT_FILE` in the bot's local `.env` to the
+   JSON key path. Set `EVENTS_GOOGLE_SHEET_ID` to the ID in the spreadsheet URL.
+5. The bot locates month tabs by names such as `November 2026` and
+   `December 2026`. It supports both a header row containing `Date` and
+   `Event Name`, and the QRV monthly layout where `Event Name`, `Route`,
+   `Aircraft`, `Leader`, and `Event Time` start in column C and the day number
+   is in column B (even if B's header is blank). The date may be a day number
+   within that month tab or a full date. Rows with a blank event name are
+   ignored; blank optional fields do not prevent an event from being included.
+   If required, set `EVENTS_COLUMN_DATE`,
+   `EVENTS_COLUMN_NAME`, `EVENTS_COLUMN_ROUTE`, `EVENTS_COLUMN_AIRCRAFT`,
+   `EVENTS_COLUMN_LEAD`, `EVENTS_COLUMN_TIME`, and
+   `EVENTS_COLUMN_DESCRIPTION` to spreadsheet column letters to override header
+   detection.
+
+The bot reads the start of an event time only when it can identify a Zulu time
+such as `1800Z` or `18:00Z`; it accepts either case for `Z`. A time range such as
+`0900Z - 1900Z` is displayed as written in the announcement and uses `0900Z`
+for the departure reminder. Text such as `leader choice` is not treated as a
+time, and does not schedule a reminder.
+
+### Database and Discord setup
+
+The MySQL account must be able to create the events tables and add new claim
+recovery columns on startup. If it cannot, apply
+[`database/events_mysql_schema.sql`](./database/events_mysql_schema.sql) with a
+database account that has `CREATE TABLE` and `ALTER TABLE` permissions.
+
+The bot needs View Channel, Send Messages, Read Message History, Embed Links,
+Create Public Threads, and Send Messages in Threads in the announcement channel.
+It must also be allowed to mention the configured Coordinator and Leader roles
+and the configured claim-notification users. The IDs are set centrally through
+the `EVENT_*_ID` variables in `.env`; example values are listed in
+[`.env.example`](./.env.example).
+
+Available commands:
+
+- `/claim_event` is restricted to the configured Staff role.
+- `/cancel_event_claim` lets Staff cancel their own active claim; Executive and
+  Manager can cancel any active claim. Cancellation releases the event and
+  stops pending claim notifications and reminders, then posts a recoverable
+  public cancellation notice in the existing weekly thread.
+- If an event has no valid departure time, its claim report asks the Event
+  Coordinator to confirm one. `/set_event_time` is available to the Coordinator,
+  Executive, and Manager; it accepts `HHMMZ` or `HH:MMZ`. An existing time can
+  only be changed by explicitly setting `replace: True`. A valid future
+  departure time schedules the one-hour reminder.
+- `/force_send_events` and `/event_status` are restricted to Executive or
+  Manager. Force-send requires an ephemeral confirmation. If the week is
+  already published, the default is to refuse; `republish: True` explicitly
+  updates the existing message, reuses its thread, and does not repeat role
+  pings.
+
+The automatic job publishes the upcoming Monday-to-Sunday schedule on Sunday at
+16:00 UTC. Publication IDs, event snapshots, claims, reminders, and force-send
+audit records are stored in MySQL. A restart recovery worker catches up a missed
+publication while that schedule remains relevant and resumes pending reminders.
+
 ---
 
 ## Summary

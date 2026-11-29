@@ -1,0 +1,490 @@
+import logging
+import os
+from datetime import date, datetime, timezone
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from services.events.parser import (
+    active_week_start,
+    normalize_zulu_time,
+    utc_now,
+    week_identifier,
+)
+from services.events.event_service import (
+    SavedAnnouncementLookupError,
+    reminder_time_for,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _is_manager(member, config) -> bool:
+    allowed = {config.executive_role_id, config.manager_role_id} - {0}
+    return bool(
+        allowed
+        and getattr(member, "roles", None)
+        and any(role.id in allowed for role in member.roles)
+    )
+
+
+def _has_role(member, role_id: int) -> bool:
+    return bool(
+        role_id
+        and getattr(member, "roles", None)
+        and any(role.id == role_id for role in member.roles)
+    )
+
+
+def _date_range(week_start: date) -> str:
+    week_end = date.fromordinal(week_start.toordinal() + 6)
+    return (
+        f"{week_start.strftime('%d %B %Y')} - "
+        f"{week_end.strftime('%d %B %Y')}"
+    )
+
+
+class ForceSendConfirmation(discord.ui.View):
+    def __init__(
+        self,
+        cog,
+        actor_id: int,
+        week_start: date,
+        republish: bool,
+        replace_deleted: bool = False,
+    ):
+        super().__init__(timeout=120)
+        self.cog = cog
+        self.actor_id = actor_id
+        self.week_start = week_start
+        self.republish = republish
+        self.replace_deleted = replace_deleted
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.actor_id or not _is_manager(
+            interaction.user, self.cog.config
+        ):
+            await interaction.response.send_message(
+                "Only the authorised manager who requested this action can confirm it.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.danger)
+    async def confirm(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if week_identifier(active_week_start(utc_now())) != week_identifier(
+            self.week_start
+        ):
+            await interaction.followup.send(
+                "The weekly schedule changed while you were confirming. "
+                "Please reopen `/force_send_events`.",
+                ephemeral=True,
+            )
+            self.stop()
+            return
+        try:
+            result = await self.cog.service.force_send(
+                self.week_start,
+                self.actor_id,
+                republish=self.republish,
+                replace_deleted=self.replace_deleted,
+            )
+        except SavedAnnouncementLookupError as exc:
+            logger.exception(
+                "Could not safely verify the saved announcement for week %s, "
+                "initiated by %s.",
+                week_identifier(self.week_start),
+                self.actor_id,
+            )
+            await interaction.followup.send(str(exc), ephemeral=True)
+            return
+        except Exception:
+            logger.exception(
+                "Force-send failed for week %s, initiated by %s.",
+                week_identifier(self.week_start),
+                self.actor_id,
+            )
+            await interaction.followup.send(
+                "The force-send failed. Check the bot logs; no success was recorded.",
+                ephemeral=True,
+            )
+            return
+        responses = {
+            "published": "The weekly event announcement and thread were published.",
+            "republished": (
+                "The existing weekly announcement was updated. Its thread was reused "
+                "and the role pings were not repeated."
+            ),
+            "replaced_deleted": (
+                "The deleted weekly announcement was replaced and its existing "
+                "thread was reused where available."
+            ),
+            "replacement_recovered": (
+                "The replacement announcement was already published and has been "
+                "recovered without creating a duplicate."
+            ),
+            "already_published": (
+                "This week's announcement already exists. No duplicate was sent."
+            ),
+            "publication_in_progress": (
+                "A publication for this week is already in progress."
+            ),
+        }
+        await interaction.followup.send(
+            responses.get(result, "The force-send completed."),
+            ephemeral=True,
+        )
+        self.stop()
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        await interaction.response.edit_message(
+            content="Force-send cancelled.", view=None
+        )
+        self.stop()
+
+
+class EventManagementCog(commands.Cog):
+    """Executive/Manager commands for event publication and status."""
+
+    def __init__(self, bot):
+        self.bot = bot
+        self.service = bot.events_service
+        self.model = bot.events_model
+        self.config = self.service.config
+
+    @app_commands.command(
+        name="set_event_time",
+        description="Set or explicitly update the UTC departure time for an active claim.",
+    )
+    @app_commands.describe(
+        claim_id="Claim ID shown in the claim report embed",
+        departure_time="UTC/Zulu time, for example 1800Z or 18:00Z",
+        replace="Explicitly replace an existing departure time",
+    )
+    async def set_event_time(
+        self,
+        interaction: discord.Interaction,
+        claim_id: app_commands.Range[int, 1],
+        departure_time: str,
+        replace: bool = False,
+    ):
+        if not (
+            _is_manager(interaction.user, self.config)
+            or _has_role(interaction.user, self.config.coordinator_role_id)
+        ):
+            await interaction.response.send_message(
+                "Only the Event Coordinator, Executive, or Manager can set an event time.",
+                ephemeral=True,
+            )
+            return
+        normalized_time = normalize_zulu_time(departure_time)
+        if normalized_time is None:
+            await interaction.response.send_message(
+                "Enter a valid UTC/Zulu time in `HHMMZ` or `HH:MMZ` format.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            claim = await self.model.get_claim_by_id(claim_id)
+            if not claim or claim.get("claim_status") != "claimed":
+                await interaction.followup.send(
+                    "That claim is no longer active.",
+                    ephemeral=True,
+                )
+                return
+            if claim.get("selected_time") and not replace:
+                await interaction.followup.send(
+                    "This claim already has a departure time. Set `replace: True` "
+                    "to explicitly update it.",
+                    ephemeral=True,
+                )
+                return
+            event_date = claim["event_date"]
+            if isinstance(event_date, datetime):
+                event_date = event_date.date()
+            reminder_at = reminder_time_for(event_date, normalized_time)
+            updated = await self.model.set_claim_departure_time(
+                claim_id,
+                normalized_time,
+                reminder_at,
+                replace_existing=replace,
+            )
+        except Exception:
+            logger.exception(
+                "Could not set event time for claim %s; initiated by %s.",
+                claim_id,
+                interaction.user.id,
+            )
+            await interaction.followup.send(
+                "The event time could not be saved. Please try again later.",
+                ephemeral=True,
+            )
+            return
+        if not updated:
+            await interaction.followup.send(
+                "The claim changed before the time could be saved. Verify it is still "
+                "active and use `replace: True` only when intentionally changing an "
+                "existing time.",
+                ephemeral=True,
+            )
+            return
+        logger.info(
+            "User %s set event time for claim %s to %s (replace=%s).",
+            interaction.user.id,
+            claim_id,
+            normalized_time,
+            replace,
+        )
+        reminder_status = (
+            "The one-hour reminder is scheduled."
+            if reminder_at
+            else "The one-hour reminder time has passed, so no reminder was scheduled."
+        )
+        await interaction.followup.send(
+            f"Saved departure time **{normalized_time}** for claim `{claim_id}`. "
+            f"{reminder_status}",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="force_send_events",
+        description="Fetch the latest sheet data and publish this week's schedule.",
+    )
+    @app_commands.describe(
+        republish=(
+            "Explicitly confirm updating an existing announcement without role pings"
+        ),
+        replace_deleted=(
+            "Allow a replacement only if Discord confirms the saved announcement "
+            "was deleted"
+        ),
+    )
+    async def force_send_events(
+        self,
+        interaction: discord.Interaction,
+        republish: bool = False,
+        replace_deleted: bool = False,
+    ):
+        if not _is_manager(interaction.user, self.config):
+            await interaction.response.send_message(
+                "Only users with the Executive or Manager role can use this command.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        week_start = active_week_start(utc_now())
+        week_id = week_identifier(week_start)
+        try:
+            publication = await self.model.get_week(week_id)
+        except Exception:
+            logger.exception("Could not look up the event publication.")
+            await interaction.followup.send(
+                "The publication status could not be checked. Please try again later.",
+                ephemeral=True,
+            )
+            return
+        if (
+            publication
+            and publication.get("status") == "published"
+            and not republish
+            and not replace_deleted
+        ):
+            await interaction.followup.send(
+                "This week's announcement already exists. No duplicate was sent. "
+                "To update it, use `republish: True`; to replace it only if it was "
+                "deleted, use `replace_deleted: True`.",
+                ephemeral=True,
+            )
+            return
+        replacement_recovery = bool(
+            replace_deleted
+            and publication
+            and publication.get("status") == "publishing"
+            and publication.get("message_id")
+        )
+        if (
+            publication
+            and publication.get("status") == "publishing"
+            and not replacement_recovery
+        ):
+            await interaction.followup.send(
+                "A publication for this week is already in progress.",
+                ephemeral=True,
+            )
+            return
+        if publication and publication.get("status") == "published":
+            if republish and replace_deleted:
+                action = (
+                    "update the existing announcement or replace it only if Discord "
+                    "confirms it was deleted"
+                )
+            elif republish:
+                action = "update the existing announcement without re-pinging either role"
+            else:
+                action = "replace the announcement only if Discord confirms it was deleted"
+        elif replacement_recovery:
+            action = (
+                "recover the deleted announcement replacement without sending a "
+                "duplicate"
+            )
+        else:
+            action = "publish the weekly announcement and create its thread"
+        view = ForceSendConfirmation(
+            self,
+            interaction.user.id,
+            week_start,
+            republish,
+            replace_deleted,
+        )
+        await interaction.followup.send(
+            f"Confirm that you want to {action} for **{_date_range(week_start)}**. "
+            "The bot will retrieve the latest Google Sheets data.",
+            view=view,
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="event_status",
+        description="View the current week's events publication and reminder status.",
+    )
+    async def event_status(self, interaction: discord.Interaction):
+        if not _is_manager(interaction.user, self.config):
+            await interaction.response.send_message(
+                "Only users with the Executive or Manager role can use this command.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        week_start = active_week_start(utc_now())
+        week_id = week_identifier(week_start)
+        try:
+            publication, events = await self.service.active_schedule(week_id)
+            claims = await self.model.get_week_claims(week_id)
+            reminders = await self.model.count_reminders(week_id)
+        except Exception:
+            logger.exception("Could not load event status from the database.")
+            await interaction.followup.send(
+                "Event status could not be loaded. Please try again later.",
+                ephemeral=True,
+            )
+            return
+        claims_by_event = {
+            str(claim["event_id"]): claim
+            for claim in claims
+        }
+        claimed_count = len(claims_by_event)
+        channel = self.bot.get_channel(self.config.announcement_channel_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(
+                    self.config.announcement_channel_id
+                )
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                logger.exception("Could not verify the events announcement channel.")
+        channel_status = (
+            f"<#{self.config.announcement_channel_id}> "
+            f"({'available' if channel else 'unavailable'})"
+        )
+
+        if publication and publication.get("status") == "published":
+            publication_status = "Published"
+            message_id = publication.get("message_id") or "Not recorded"
+            thread_id = publication.get("thread_id") or "Not created"
+            last_sync = publication.get("google_sync_at")
+            if last_sync:
+                last_sync = _format_utc(last_sync)
+        else:
+            publication_status = (
+                publication.get("status", "Not published")
+                if publication
+                else "Not published"
+            )
+            message_id = "Not published"
+            thread_id = "Not created"
+            last_sync = "Not yet retrieved"
+
+        if not self.config.service_account_file or not os.path.isfile(
+            self.config.service_account_file
+        ):
+            sheets_status = "Not configured (service-account file missing)"
+        elif self.service.sheets.last_error:
+            sheets_status = "Last retrieval failed; check logs"
+        elif publication and publication.get("google_sync_at"):
+            sheets_status = "Last retrieval succeeded"
+        else:
+            sheets_status = "Configured; not yet retrieved"
+
+        embed = discord.Embed(
+            title="Weekly Events Status",
+            description=f"**Week:** {_date_range(week_start)}",
+            color=self.config.embed_colour,
+        )
+        embed.add_field(name="Events", value=str(len(events)), inline=True)
+        embed.add_field(name="Claimed", value=str(claimed_count), inline=True)
+        embed.add_field(
+            name="Unclaimed",
+            value=str(max(0, len(events) - claimed_count)),
+            inline=True,
+        )
+        claim_status_lines = []
+        for event in events:
+            claim = claims_by_event.get(str(event["event_id"]))
+            status = (
+                f"Claimed by <@{claim['claimed_by']}>"
+                if claim
+                else "Unclaimed"
+            )
+            claim_status_lines.append(
+                f"- {event['event_name'][:120]} - {status}"
+            )
+        claim_status = "\n".join(claim_status_lines) or "No events scheduled."
+        if len(claim_status) > 1024:
+            suffix = "\n... Additional events omitted."
+            prefix = claim_status[: 1024 - len(suffix)].rsplit("\n", 1)[0]
+            claim_status = prefix + suffix
+        embed.add_field(
+            name="Claim status",
+            value=claim_status,
+            inline=False,
+        )
+        embed.add_field(name="Publication", value=publication_status, inline=True)
+        embed.add_field(name="Announcement channel", value=channel_status, inline=False)
+        embed.add_field(name="Announcement message ID", value=str(message_id), inline=True)
+        embed.add_field(name="Weekly thread ID", value=str(thread_id), inline=True)
+        embed.add_field(name="Google Sheets", value=sheets_status, inline=False)
+        embed.add_field(name="Last successful sheet retrieval", value=str(last_sync), inline=False)
+        embed.add_field(
+            name="Reminders",
+            value=(
+                f"Pending: {reminders['pending']} | "
+                f"Completed: {reminders['completed']}"
+            ),
+            inline=False,
+        )
+        await interaction.followup.send(
+            embed=embed,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+def _format_utc(value) -> str:
+    if hasattr(value, "astimezone"):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return str(value)
+
+
+async def setup(bot):
+    await bot.add_cog(EventManagementCog(bot))
