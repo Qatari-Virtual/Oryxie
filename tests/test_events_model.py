@@ -360,13 +360,60 @@ class EventsModelTests(unittest.IsolatedAsyncioTestCase):
             "1800Z",
             reminder_at,
             replace_existing=False,
+            expected_selected_time=None,
         )
 
         self.assertTrue(updated)
         query, args = database.operations[-1]
         self.assertIn("selected_time = %s", query)
-        self.assertIn("(selected_time IS NULL OR selected_time = '')", query)
-        self.assertEqual(args, ("1800Z", reminder_at.replace(tzinfo=None), "pending", 12))
+        self.assertIn("selected_time <=> %s", query)
+        self.assertEqual(
+            args,
+            ("1800Z", reminder_at.replace(tzinfo=None), "pending", 12, None),
+        )
+
+    async def test_invalid_legacy_time_update_compares_the_value_read_by_command(self):
+        database = RecordingEventsDatabase()
+        model = EventsModel(database)
+
+        updated = await model.set_claim_departure_time(
+            12,
+            "1900Z",
+            datetime(2026, 11, 26, 18, tzinfo=timezone.utc),
+            replace_existing=False,
+            expected_selected_time="leader choice",
+        )
+
+        self.assertTrue(updated)
+        query, args = database.operations[-1]
+        self.assertIn("selected_time <=> %s", query)
+        self.assertEqual(args[-1], "leader choice")
+        self.assertIn("claim_status = 'claimed'", query)
+        self.assertIn("active_claim = 1", query)
+
+    async def test_setting_time_does_not_create_or_resend_a_second_reminder(self):
+        database = RecordingEventsDatabase()
+        model = EventsModel(database)
+
+        await model.set_claim_departure_time(
+            12,
+            "1900Z",
+            datetime(2026, 11, 26, 18, tzinfo=timezone.utc),
+            replace_existing=True,
+            expected_selected_time="1800Z",
+        )
+
+        self.assertEqual(len(database.operations), 1)
+        query, _ = database.operations[0]
+        self.assertIn(
+            "reminder_at = IF(reminder_status = 'sent', reminder_at, %s)",
+            query,
+        )
+        self.assertIn(
+            "reminder_attempts = IF(reminder_status = 'sent', "
+            "reminder_attempts, 0)",
+            query,
+        )
 
     async def test_explicit_time_update_removes_existing_time_guard(self):
         database = RecordingEventsDatabase()
@@ -377,10 +424,11 @@ class EventsModelTests(unittest.IsolatedAsyncioTestCase):
             "1900Z",
             None,
             replace_existing=True,
+            expected_selected_time="1800Z",
         )
 
         query, _ = database.operations[-1]
-        self.assertNotIn("selected_time IS NULL", query)
+        self.assertNotIn("selected_time <=>", query)
 
     async def test_duplicate_event_claim_is_rejected_by_unique_record(self):
         model = EventsModel(AtomicEventsDatabase())

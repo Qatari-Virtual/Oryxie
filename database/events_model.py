@@ -1183,11 +1183,20 @@ class EventsModel:
         reminder_at: Optional[datetime],
         *,
         replace_existing: bool,
+        expected_selected_time: Optional[str],
     ) -> bool:
         existing_time_guard = (
-            "" if replace_existing else "AND (selected_time IS NULL OR selected_time = '')"
+            "" if replace_existing else "AND selected_time <=> %s"
         )
         reminder_status = "pending" if reminder_at is not None else "not_scheduled"
+        args = [
+            selected_time,
+            _db_datetime(reminder_at),
+            reminder_status,
+            claim_id,
+        ]
+        if not replace_existing:
+            args.append(expected_selected_time)
         changed = await self.db.execute_or_raise(
             f"""
             UPDATE events_weekly_claims
@@ -1206,12 +1215,7 @@ class EventsModel:
               AND reminder_status != 'sending'
               {existing_time_guard}
             """,
-            (
-                selected_time,
-                _db_datetime(reminder_at),
-                reminder_status,
-                claim_id,
-            ),
+            tuple(args),
         )
         return changed == 1
 

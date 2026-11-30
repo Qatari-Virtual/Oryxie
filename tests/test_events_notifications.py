@@ -1,5 +1,6 @@
 import unittest
 import asyncio
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -24,6 +25,8 @@ def _config():
         marketing_manager_user_id=20,
         column_map={},
         embed_colour=0x6A0C2C,
+        claim_notification_user_one_id=10,
+        claim_notification_user_two_id=20,
     )
 
 
@@ -104,9 +107,7 @@ class EventNotificationTests(unittest.IsolatedAsyncioTestCase):
         thread.send.assert_awaited_once()
         notification_call = thread.send.await_args
         mention_content = notification_call.kwargs["content"]
-        self.assertIn("<@10>", mention_content)
-        self.assertIn("<@20>", mention_content)
-        self.assertIn("<@9876>", mention_content)
+        self.assertTrue(mention_content.startswith("<@10> <@20> <@9876>"))
         self.assertNotIn("<@&40>", mention_content)
 
         allowed = notification_call.kwargs["allowed_mentions"].to_dict()
@@ -127,8 +128,23 @@ class EventNotificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("1 hour before", embed.description)
         self.assertIn("content", notification_call.kwargs)
         self.assertIn("embed", notification_call.kwargs)
+        self.assertTrue(
+            notification_call.kwargs["content"].startswith(
+                "<@10> <@20> <@9876>"
+            )
+        )
         model.mark_claim_mention_sent.assert_awaited_once_with(9, 101)
         model.mark_claim_notified.assert_awaited_once_with(9, 101, None)
+
+    async def test_claim_mentions_fail_explicitly_when_required_user_id_is_missing(self):
+        thread = SimpleNamespace()
+        service, _ = _service(thread)
+        service.config = replace(service.config, claim_notification_user_one_id=0)
+
+        with self.assertRaisesRegex(
+            RuntimeError, "EVENT_CLAIM_NOTIFICATION_USER_ONE_ID"
+        ):
+            service._claim_notification_parts(_claim())
 
     async def test_retry_after_existing_mention_still_sends_embed(self):
         thread = SimpleNamespace()
@@ -523,6 +539,40 @@ class EventNotificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Claimant", field_names)
         self.assertIn("will not schedule a reminder", embed.description)
 
+    async def test_claim_departure_time_sync_edits_existing_report_embed(self):
+        thread = SimpleNamespace()
+        service, model = _service(thread)
+        claim = _claim()
+        claim.update(
+            claim_status="claimed",
+            selected_time="1900Z",
+            reminder_at=datetime(2026, 11, 26, 18, tzinfo=timezone.utc),
+            notification_status="sent",
+            notification_message_id="101",
+            active_claim=1,
+        )
+        model.get_claim_by_id = AsyncMock(return_value=claim)
+        old_embed = service._claim_notification_parts(
+            {**claim, "selected_time": "1800Z"}
+        )[1]
+        message = SimpleNamespace(
+            id=101,
+            author=SimpleNamespace(id=999),
+            embeds=[old_embed],
+            edit=AsyncMock(),
+        )
+        thread.fetch_message = AsyncMock(return_value=message)
+
+        updated = await service.sync_claim_departure_time(9)
+
+        self.assertTrue(updated)
+        message.edit.assert_awaited_once()
+        edited_embed = message.edit.await_args.kwargs["embed"]
+        fields = {field.name: field.value for field in edited_embed.fields}
+        self.assertEqual(fields["Departure time"], "1900Z")
+        self.assertEqual(edited_embed.color.value, 0x6A0C2C)
+        model.is_claim_active_for_notification.assert_awaited_once_with(9)
+
     async def test_missing_time_sends_coordinator_request_after_combined_claim(self):
         thread = SimpleNamespace()
         service, model = _service(thread)
@@ -542,12 +592,16 @@ class EventNotificationTests(unittest.IsolatedAsyncioTestCase):
         notification_call, request_call = thread.send.await_args_list
         self.assertNotIn("<@&40>", notification_call.kwargs["content"])
         self.assertIn("embed", notification_call.kwargs)
-        self.assertIn("<@&40>", request_call.kwargs["content"])
+        self.assertTrue(
+            request_call.kwargs["content"].startswith("<@10> <@20> <@30>")
+        )
+        self.assertNotIn("<@&40>", request_call.kwargs["content"])
         self.assertIn("Doha to London", request_call.kwargs["content"])
         self.assertIn("26 November 2026", request_call.kwargs["content"])
         self.assertIn("blank", request_call.kwargs["content"])
         request_allowed = request_call.kwargs["allowed_mentions"].to_dict()
-        self.assertEqual(request_allowed["roles"], [40])
+        self.assertEqual(request_allowed["users"], [10, 20, 30])
+        self.assertNotIn("roles", request_allowed)
         self.assertNotIn("everyone", request_allowed["parse"])
         model.mark_claim_mention_sent.assert_awaited_once_with(9, 101)
         model.mark_claim_time_request_sent.assert_awaited_once_with(9, 102)

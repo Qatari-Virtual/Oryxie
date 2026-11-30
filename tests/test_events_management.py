@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from cogs.event_management import EventManagementCog, ForceSendConfirmation
 from services.events.config import EventsConfig
+from services.events.parser import event_time_options
 
 
 def _config():
@@ -123,6 +124,7 @@ class EventManagementTests(unittest.IsolatedAsyncioTestCase):
         claim = {
             "id": 12,
             "claim_status": "claimed",
+            "active_claim": 1,
             "event_date": date(2026, 11, 26),
             "selected_time": None,
         }
@@ -130,7 +132,10 @@ class EventManagementTests(unittest.IsolatedAsyncioTestCase):
             get_claim_by_id=AsyncMock(return_value=claim),
             set_claim_departure_time=AsyncMock(return_value=True),
         )
-        service = SimpleNamespace(config=config)
+        service = SimpleNamespace(
+            config=config,
+            sync_claim_departure_time=AsyncMock(return_value=True),
+        )
         bot = SimpleNamespace(events_service=service, events_model=model)
         cog = EventManagementCog(bot)
         interaction = SimpleNamespace(
@@ -154,6 +159,7 @@ class EventManagementTests(unittest.IsolatedAsyncioTestCase):
             "1800Z",
             datetime(2026, 11, 26, 17, tzinfo=timezone.utc),
             replace_existing=False,
+            expected_selected_time=None,
         )
         interaction.followup.send.assert_awaited_once()
         self.assertIn(
@@ -166,6 +172,7 @@ class EventManagementTests(unittest.IsolatedAsyncioTestCase):
         claim = {
             "id": 12,
             "claim_status": "claimed",
+            "active_claim": 1,
             "event_date": date(2026, 11, 26),
             "selected_time": "1800Z",
         }
@@ -195,6 +202,126 @@ class EventManagementTests(unittest.IsolatedAsyncioTestCase):
         model.set_claim_departure_time.assert_not_awaited()
         self.assertIn(
             "replace: True",
+            interaction.followup.send.await_args.args[0],
+        )
+
+    async def test_invalid_saved_sheet_time_accepts_time_without_replace(self):
+        self.assertEqual(event_time_options("leader choice"), ())
+        config = _config()
+        claim = {
+            "id": 12,
+            "claim_status": "claimed",
+            "active_claim": 1,
+            "event_date": date(2026, 12, 3),
+            "selected_time": "leader choice",
+        }
+        model = SimpleNamespace(
+            get_claim_by_id=AsyncMock(return_value=claim),
+            set_claim_departure_time=AsyncMock(return_value=True),
+        )
+        service = SimpleNamespace(
+            config=config,
+            sync_claim_departure_time=AsyncMock(return_value=True),
+        )
+        cog = EventManagementCog(
+            SimpleNamespace(events_service=service, events_model=model)
+        )
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=123, roles=[SimpleNamespace(id=40)]),
+            response=SimpleNamespace(defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+
+        await cog.set_event_time.callback(
+            cog, interaction, 12, "19:00Z", False
+        )
+
+        model.set_claim_departure_time.assert_awaited_once_with(
+            12,
+            "1900Z",
+            datetime(2026, 12, 3, 18, tzinfo=timezone.utc),
+            replace_existing=False,
+            expected_selected_time="leader choice",
+        )
+        response = interaction.followup.send.await_args.args[0]
+        self.assertIn("Saved departure time", response)
+        self.assertNotIn("claim changed", response)
+
+    async def test_existing_time_can_be_replaced_and_report_is_synced(self):
+        config = _config()
+        claim = {
+            "id": 12,
+            "claim_status": "claimed",
+            "active_claim": 1,
+            "event_date": date(2026, 12, 3),
+            "selected_time": "1800Z",
+        }
+        model = SimpleNamespace(
+            get_claim_by_id=AsyncMock(return_value=claim),
+            set_claim_departure_time=AsyncMock(return_value=True),
+        )
+        service = SimpleNamespace(
+            config=config,
+            sync_claim_departure_time=AsyncMock(return_value=True),
+        )
+        cog = EventManagementCog(
+            SimpleNamespace(events_service=service, events_model=model)
+        )
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=123, roles=[SimpleNamespace(id=40)]),
+            response=SimpleNamespace(defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+
+        await cog.set_event_time.callback(
+            cog, interaction, 12, "19:00Z", True
+        )
+
+        model.set_claim_departure_time.assert_awaited_once_with(
+            12,
+            "1900Z",
+            datetime(2026, 12, 3, 18, tzinfo=timezone.utc),
+            replace_existing=True,
+            expected_selected_time="1800Z",
+        )
+        service.sync_claim_departure_time.assert_awaited_once_with(12)
+        self.assertIn(
+            "Saved departure time",
+            interaction.followup.send.await_args.args[0],
+        )
+
+    async def test_inactive_claim_cannot_receive_time_update(self):
+        config = _config()
+        claim = {
+            "id": 12,
+            "claim_status": "cancelled",
+            "active_claim": None,
+            "event_date": date(2026, 11, 26),
+            "selected_time": None,
+        }
+        model = SimpleNamespace(
+            get_claim_by_id=AsyncMock(return_value=claim),
+            set_claim_departure_time=AsyncMock(return_value=True),
+        )
+        cog = EventManagementCog(
+            SimpleNamespace(
+                events_service=SimpleNamespace(config=config),
+                events_model=model,
+            )
+        )
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=123, roles=[SimpleNamespace(id=40)]),
+            response=SimpleNamespace(defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+
+        await cog.set_event_time.callback(
+            cog, interaction, 12, "19:00Z", False
+        )
+
+        model.set_claim_departure_time.assert_not_awaited()
+        self.assertIn(
+            "no longer active",
             interaction.followup.send.await_args.args[0],
         )
 

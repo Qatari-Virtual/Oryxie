@@ -17,9 +17,27 @@ log = logging.getLogger(__name__)
 VIEW_TIMEOUT_SECONDS = 300
 
 
-def _progress_bar(pct: float, length: int = 12) -> str:
+def _progress_bar(pct: float, length: int = 12, emojis: Optional[Dict[str, str]] = None) -> str:
     clamped = min(100.0, max(0.0, float(pct)))
     filled = int(round((clamped / 100.0) * length))
+
+    if emojis:
+        keys_6 = ("left_filled", "left_empty", "mid_filled", "mid_empty", "right_filled", "right_empty")
+        if all(k in emojis and emojis[k] for k in keys_6):
+            segs = []
+            for i in range(length):
+                is_filled = i < filled
+                if i == 0:
+                    segs.append(emojis["left_filled"] if is_filled else emojis["left_empty"])
+                elif i == length - 1:
+                    segs.append(emojis["right_filled"] if is_filled else emojis["right_empty"])
+                else:
+                    segs.append(emojis["mid_filled"] if is_filled else emojis["mid_empty"])
+            return "".join(segs)
+
+        if emojis.get("filled") and emojis.get("empty"):
+            return str(emojis["filled"]) * filled + str(emojis["empty"]) * (length - filled)
+
     return "█" * filled + "░" * (length - filled)
 
 
@@ -881,8 +899,9 @@ class ChristmasOperationsCog(commands.Cog):
     def _build_board_embed(self, summary: Dict[str, Any]) -> discord.Embed:
         cfg = self.bot.christmas_service.load_config()
         branding = cfg.get("ui_branding") or {}
-        title = str(branding.get("board_title") or "🎄 QRV CHRISTMAS OPERATIONS 2026")
-        color = _parse_hex_color(branding.get("board_color_hex"), 0x8A1538)
+        title = str(branding.get("board_title") or "⚡ CHRISTMAS OPS 2026 // COMMAND BOARD")
+        color = _parse_hex_color(branding.get("board_color_hex"), 0x5865F2)
+        bar_emojis = branding.get("bar_emojis")
 
         target = int(summary.get("target_pax") or 5000)
         east_collected = int(summary.get("east_collected") or 0)
@@ -895,12 +914,13 @@ class ChristmasOperationsCog(commands.Cog):
 
         overall_pct = (west_delivered / target * 100.0) if target > 0 else 0.0
         east_pct = (east_collected / target * 100.0) if target > 0 else 0.0
+        remaining_pax = max(0, target - west_delivered)
 
         embed = discord.Embed(
             title=title,
             description=(
-                "18-Day Holiday Airlift • **East Collection → Doha (`OTHH`) → West Distribution**\n"
-                "Click **🛫 Dispatch Flight** to book a 2-leg charter from `OTHH`, and file via **`/cpsc`** after landing."
+                "**STATUS:** 🟢 `ACTIVE` • **18-Day Airlift Operations**\n"
+                "Click **🛫 Dispatch Flight** to book a charter leg from `OTHH`, and file via **`/cpsc`** after landing."
             ),
             color=color,
         )
@@ -909,49 +929,74 @@ class ChristmasOperationsCog(commands.Cog):
         if branding.get("board_thumbnail_url"):
             embed.set_thumbnail(url=branding["board_thumbnail_url"])
 
+        # Main Progress Stat Card (Mockup C style)
+        bar_str = _progress_bar(overall_pct, length=12, emojis=bar_emojis)
+        formatted_bar = bar_str if bar_emojis else f"`{bar_str}`"
+
         embed.add_field(
-            name="🎯 Overall Airlift Goal (Delivered West)",
-            value=f"`{_progress_bar(overall_pct)}` **{overall_pct:.1f}%**\n**{west_delivered:,} / {target:,} PAX** delivered to West",
-            inline=False,
-        )
-        embed.add_field(
-            name="🟢 East Collection (→ OTHH)",
+            name="🎯 Mission Progress",
             value=(
-                f"`{_progress_bar(east_pct)}` **{east_pct:.1f}%**\n"
-                f"Collected: **{east_collected:,}** • In Transit: **{east_reserved:,}** • Remaining: **{east_available:,}**"
-            ),
-            inline=False,
-        )
-        embed.add_field(
-            name="🇶🇦 OTHH Hub Transit Pool",
-            value=(
-                f"Available to Dispatch West: **{othh_available:,} PAX**\n"
-                f"Reserved Outbound: **{othh_reserved:,} PAX** • Total at Hub: **{othh_pool:,} PAX**"
-            ),
-            inline=False,
-        )
-        embed.add_field(
-            name="✈️ Live Fleet Activity",
-            value=(
-                f"Active Dispatches: **{summary.get('active_dispatches', 0)}** "
-                f"({summary.get('active_legs', 0)} active legs)\n"
-                f"Open Return Legs: **{summary.get('open_return_legs', 0)}** • "
-                f"Pending PIREPs: **{summary.get('pending_pireps', 0)}**"
+                f"# {overall_pct:.1f}%\n"
+                f"**AIRLIFT COMPLETE**\n"
+                f"{formatted_bar}\n"
+                f"`TARGET: {target:,} PAX` • `DELIVERED: {west_delivered:,}` • `REMAINING: {remaining_pax:,}`"
             ),
             inline=False,
         )
 
+        # 3 Phase Cards
+        embed.add_field(
+            name="🔵 Phase 1: Collection",
+            value=(
+                f"Collected: **{east_collected:,}** ({east_pct:.1f}%)\n"
+                f"In Transit: **{east_reserved:,}**\n"
+                f"Remaining: **{east_available:,}**"
+            ),
+            inline=True,
+        )
+        embed.add_field(
+            name="🟡 Hub: Transit (OTHH)",
+            value=(
+                f"Available: **{othh_available:,} PAX**\n"
+                f"Reserved: **{othh_reserved:,} PAX**\n"
+                f"Total Pool: **{othh_pool:,} PAX**"
+            ),
+            inline=True,
+        )
+        embed.add_field(
+            name="🟢 Phase 2: Delivered West",
+            value=(
+                f"Delivered: **{west_delivered:,} PAX**\n"
+                f"Target: **{target:,} PAX**\n"
+                f"Remaining: **{remaining_pax:,} PAX**"
+            ),
+            inline=True,
+        )
+
+        # Operational Fleet Status
+        embed.add_field(
+            name="✈️ Fleet Operations",
+            value=(
+                f"> 🛫 **{summary.get('active_dispatches', 0)}** Active Dispatches ({summary.get('active_legs', 0)} legs)\n"
+                f"> 🔄 **{summary.get('open_return_legs', 0)}** Open Return Legs • 📋 **{summary.get('pending_pireps', 0)}** Pending PIREPs"
+            ),
+            inline=False,
+        )
+
+        # Top Ticket Holders Squadron Leaderboard
         top_holders = summary.get("top_holders") or []
         if top_holders:
             medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
-            lb_lines = [
-                f"{medals[idx]} **{row['callsign']}** — {int(row['total_balance']):,} Tickets"
-                for idx, row in enumerate(top_holders[:5])
-            ]
-            embed.add_field(name="🎟️ Top Ticket Holders", value="\n".join(lb_lines), inline=False)
+            lb_lines = []
+            for idx, row in enumerate(top_holders[:5]):
+                medal = medals[idx] if idx < len(medals) else f"#{idx+1}"
+                lb_lines.append(
+                    f"`#{idx+1}` {medal} **{row['callsign']}** — `{int(row['total_balance']):,} Tickets`"
+                )
+            embed.add_field(name="🎟️ Squadron Leaderboard", value="\n".join(lb_lines), inline=False)
 
         now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        embed.set_footer(text=f"Updates upon CrewCenter PIREP approval • Last synced {now_utc}")
+        embed.set_footer(text=f"⚡ Auto-synced with CrewCenter PIREPs • Last synced {now_utc}")
         return embed
 
     async def refresh_live_board(self) -> Optional[discord.Message]:
@@ -969,13 +1014,15 @@ class ChristmasOperationsCog(commands.Cog):
                 log.warning("Could not resolve Christmas board channel %s: %s", channel_id, exc)
                 return None
 
-        board_title = str((cfg.get("ui_branding") or {}).get("board_title") or "🎄 QRV CHRISTMAS OPERATIONS 2026")
+        board_title = str((cfg.get("ui_branding") or {}).get("board_title") or "⚡ CHRISTMAS OPS 2026 // COMMAND BOARD")
         if self.board_message is None:
             try:
                 for msg in await channel.pins():
-                    if msg.author == self.bot.user and msg.embeds and msg.embeds[0].title == board_title:
-                        self.board_message = msg
-                        break
+                    if msg.author == self.bot.user and msg.embeds:
+                        t = (msg.embeds[0].title or "").upper()
+                        if t == board_title.upper() or "CHRISTMAS" in t or "COMMAND BOARD" in t:
+                            self.board_message = msg
+                            break
             except Exception as exc:
                 log.warning("Could not scan pins in channel %s: %s", channel_id, exc)
 
