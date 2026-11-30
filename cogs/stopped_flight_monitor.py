@@ -7,6 +7,7 @@ import math
 import os
 import random
 import re
+import traceback
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -25,6 +26,22 @@ from cogs.airline_hubs import hubs_for_registration
 from cogs.dm_logging import DM_LOG_CHANNEL_ID, post_dm_report
 
 log = logging.getLogger(__name__)
+
+
+def _debug_log(message, *args, exc=None):
+    """Emit debug/error logs to both logger (discord.log) and stdout (pm2 logs)."""
+    formatted = message % args if args else str(message)
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    if exc is not None:
+        tb = traceback.format_exc()
+        print(
+            f"[{ts} UTC] [ERROR][stopped_flight_monitor] {formatted} | {type(exc).__name__}: {exc}\n{tb}",
+            flush=True,
+        )
+        log.exception(formatted)
+    else:
+        print(f"[{ts} UTC] [DEBUG][stopped_flight_monitor] {formatted}", flush=True)
+        log.info(formatted)
 
 ORG_ID = os.getenv("IF_ORGANIZATION_ID", "").strip()
 GUILD_ID = int(os.getenv("GUILD_ID", "0") or 0)
@@ -2358,6 +2375,14 @@ class StoppedFlightMonitor(commands.Cog):
         elapsed = _utcnow() - stopped_since
         original_ids = json.loads(row["original_crew_json"] or "[]")
         if elapsed >= timedelta(hours=6) and not row["one_hour_sent"]:
+            executive_ids = None
+            _debug_log(
+                "_process_schedule: 6h threshold reached for schedule=%s (%s) lifecycle=%s elapsed=%s",
+                schedule_id,
+                row.get("registration"),
+                row.get("lifecycle"),
+                elapsed,
+            )
             if row["lifecycle"] == "monitoring":
                 executive_ids = set(
                     await self._executive_crew_ids(original_ids)
@@ -2372,6 +2397,10 @@ class StoppedFlightMonitor(commands.Cog):
                 if not row:
                     return
             if row["lifecycle"] == "available" and not row["one_hour_sent"]:
+                if executive_ids is None:
+                    executive_ids = set(
+                        await self._executive_crew_ids(original_ids)
+                    )
                 if set(original_ids).intersection(executive_ids):
                     await model.update_incident(
                         schedule_id,
@@ -2396,6 +2425,7 @@ class StoppedFlightMonitor(commands.Cog):
                     if row is None:
                         return
         if elapsed >= timedelta(hours=7) and not row["two_hour_sent"] and bool(row.get("one_hour_sent")):
+            _debug_log("_process_schedule: 7h wave 2 triggered for schedule=%s", schedule_id)
             wave_sent = True
             try:
                 wave_sent = await self._send_pilot_wave(model, row, wave=2)
@@ -2421,6 +2451,7 @@ class StoppedFlightMonitor(commands.Cog):
                     expected_lifecycle="available",
                 )
         if elapsed >= timedelta(hours=8) and not row["three_hour_sent"] and bool(row.get("two_hour_sent")):
+            _debug_log("_process_schedule: 8h wave 3 triggered for schedule=%s", schedule_id)
             wave_sent = True
             try:
                 wave_sent = await self._send_pilot_wave(model, row, wave=3)
@@ -2446,6 +2477,7 @@ class StoppedFlightMonitor(commands.Cog):
                     expected_lifecycle="available",
                 )
         if elapsed >= timedelta(hours=9) and not row["four_hour_sent"] and bool(row.get("three_hour_sent")):
+            _debug_log("_process_schedule: 9h staff alert triggered for schedule=%s", schedule_id)
             await self._send_staff_alert(row, elapsed)
             await model.update_incident(
                 schedule_id,
@@ -2601,6 +2633,7 @@ class StoppedFlightMonitor(commands.Cog):
                     )
         except Exception:
             log.exception("Could not unassign crew from stopped flight %s", schedule_id)
+            _debug_log("_unassign_and_alert failed for schedule=%s", schedule_id, exc=Exception("see traceback above"))
             await self._send_dm_recipient_report(
                 row,
                 "6-hour recovery attempt failed",
@@ -3658,6 +3691,7 @@ class StoppedFlightMonitor(commands.Cog):
         return member if fleet_role and fleet_role in member.roles else None
 
     async def claim_stopped_flight(self, interaction, schedule_id):
+        _debug_log("claim_stopped_flight: user=%s schedule=%s", interaction.user.id, schedule_id)
         member = await self._claim_member(interaction)
         if member is None:
             await interaction.response.send_message(
@@ -3745,6 +3779,7 @@ class StoppedFlightMonitor(commands.Cog):
                     raise RuntimeError("Infinite Flight did not confirm the assignment")
         except Exception as exc:
             log.exception("Could not assign stopped-flight recovery schedule %s", schedule_id)
+            _debug_log("claim_stopped_flight failed for schedule=%s", schedule_id, exc=exc)
             await model.release_claim(schedule_id)
             message = (
                 "The flight could not be claimed because it is no longer available. "
