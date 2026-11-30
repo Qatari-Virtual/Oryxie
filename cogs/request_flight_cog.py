@@ -1,4 +1,4 @@
-﻿"""Command to request an Infinite Flight flight assignment from the VA fleet and schedule."""
+"""Command to request an Infinite Flight flight assignment from the VA fleet and schedule."""
 
 import asyncio
 import logging
@@ -26,7 +26,7 @@ TOKEN_OWNER_ID = 1
 
 FLEET_CACHE_SECONDS = 300
 SCHEDULE_CACHE_SECONDS = 60
-MAX_BOOKED_AIRCRAFT = 2
+MAX_BOOKED_AIRCRAFT = 3
 SCHEDULES_PER_SCAN = 3
 VIEW_TIMEOUT_SECONDS = 180
 AIRCRAFT_AIRLINES = {
@@ -59,9 +59,9 @@ AIRLINE_HUBS = {
 
 FLIGHT_RULES = (
     "• Take off within 6 hours at a hub or 12 hours elsewhere\n"
-    "• Stopped in air for 1 hour: assignment removed and public recovery claim posted\n"
-    "• If unclaimed, recovery DMs start at 2 hours\n"
-    "• Staff alerted if unresolved for 4 hours"
+    "• Stopped in air for 6 hours: assignment removed and public recovery claim posted\n"
+    "• If unclaimed, recovery DMs start at 7 hours\n"
+    "• Staff alerted if unresolved for 9 hours"
 )
 
 
@@ -295,6 +295,39 @@ def _simbrief_assignment_lines(bot, aircraft, pilot, routes):
     return "\n".join(lines)
 
 
+def _flightaware_assignment_link(bot, route):
+    simbrief_service = getattr(bot, "simbrief_service", None)
+    if simbrief_service is None or not hasattr(simbrief_service, "generate_flightaware_link"):
+        return None
+    origin = str(_get(route, "origin_icao") or "").strip().upper()
+    destination = str(_get(route, "destination_icao") or "").strip().upper()
+    if not re.fullmatch(r"[A-Z]{4}", origin) or not re.fullmatch(r"[A-Z]{4}", destination):
+        return None
+    return simbrief_service.generate_flightaware_link(origin=origin, destination=destination)
+
+
+def _route_leg_blocks(bot, aircraft, pilot, routes):
+    if not routes:
+        return ""
+
+    blocks = []
+    for index, route in enumerate(routes, 1):
+        leg_label = "Route leg" if len(routes) == 1 else f"Route leg {index}"
+        leg_text = f"**{leg_label}:** {_route_text(route)}"
+        links = []
+        sb_link = _simbrief_assignment_link(bot, aircraft, pilot, route)
+        if sb_link:
+            links.append(f"🔗 [SimBrief Flight Plan Generator]({sb_link})")
+        fa_link = _flightaware_assignment_link(bot, route)
+        if fa_link:
+            links.append(f"🔗 [FlightAware Live Flight Tracker]({fa_link})")
+        if links:
+            leg_text += "\n" + "\n".join(links)
+        blocks.append(leg_text)
+
+    return "\n\n".join(blocks)
+
+
 def _state_label(position):
     labels = {
         0: "Unknown",
@@ -509,13 +542,19 @@ def _connected_routes(first, second):
     return bool(destination and origin and destination == origin)
 
 
-def _build_connected_route_chain(schedules, start_index, hub_icao):
+def _build_connected_route_chain(
+    schedules,
+    start_index,
+    hub_icao,
+    max_round_trips=3,
+    max_routes=6,
+):
     """
-    Build a consecutive chain of unassigned routes that ends at the airline hub.
+    Build a consecutive chain of unassigned routes that ends at the airline hub or
+    returns to base, capped at a maximum of 3 round trips (or 6 legs/routes).
 
     The chain is rejected if a route is assigned, completed, cancelled, missing
-    airport codes, disconnected from the previous route, or fails to return
-    to the hub.
+    airport codes, or disconnected from the previous route.
     """
     if start_index < 0 or start_index >= len(schedules):
         return []
@@ -530,8 +569,15 @@ def _build_connected_route_chain(schedules, start_index, hub_icao):
         }
     routes = []
     previous = None
+    start_origin = str(
+        _get(schedules[start_index], "origin_icao", "") or ""
+    ).strip().upper()
+    completed_round_trips = 0
 
     for route in schedules[start_index:]:
+        if len(routes) >= max_routes:
+            break
+
         if _is_unavailable_status(route) or (_get(route, "crew", []) or []):
             return []
 
@@ -550,10 +596,29 @@ def _build_connected_route_chain(schedules, start_index, hub_icao):
 
         routes.append(route)
 
-        if destination in hubs:
-            return routes
+        is_round_trip_end = (
+            destination in hubs
+            or destination == start_origin
+            or (
+                len(routes) % 2 == 0
+                and destination
+                == str(
+                    _get(routes[len(routes) - 2], "origin_icao", "") or ""
+                ).strip().upper()
+            )
+        )
+
+        if is_round_trip_end:
+            completed_round_trips += 1
+            if completed_round_trips >= max_round_trips or len(routes) >= max_routes:
+                return routes
 
         previous = route
+
+    if routes:
+        final_dest = str(_get(routes[-1], "destination_icao", "") or "").strip().upper()
+        if final_dest in hubs or final_dest == start_origin or len(routes) % 2 == 0:
+            return routes
 
     return []
 
@@ -1243,7 +1308,7 @@ class ClaimRouteView(discord.ui.View):
                     await interaction.edit_original_response(
                         content=(
                             "⛔ **Aircraft booking limit reached.** You already have "
-                            "2 other aircraft with unflown outbound routes assigned. "
+                            f"{MAX_BOOKED_AIRCRAFT} other aircraft with unflown outbound routes assigned. "
                             "Flights that have taken off and return legs do not count. "
                             "Contact a Live Admin if you believe this is incorrect."
                         ),
@@ -1272,7 +1337,7 @@ class ClaimRouteView(discord.ui.View):
                         await interaction.edit_original_response(
                             content=(
                                 "⛔ **Co-pilot aircraft booking limit reached.** "
-                                f"{self.copilot_callsign} already has 2 other aircraft "
+                                f"{self.copilot_callsign} already has {MAX_BOOKED_AIRCRAFT} other aircraft "
                                 "with unflown outbound routes assigned. Flights that "
                                 "have taken off and return legs do not count. Choose "
                                 "another co-pilot or contact a Live Admin."
@@ -1528,13 +1593,7 @@ class ClaimRouteView(discord.ui.View):
                     if assigned and not _connected_routes(assigned[-1], current):
                         break
 
-                    if (
-                        not cargo_aircraft
-                        and assigned
-                        and str(
-                            _get(assigned[-1], "destination_icao", "") or ""
-                        ).strip().upper() in hubs
-                    ):
+                    if len(assigned) >= len(self.routes_to_assign):
                         break
 
                     updated = await client.assign_crew(
@@ -1641,11 +1700,7 @@ class ClaimRouteView(discord.ui.View):
                     assigned.append(current)
                     failed_route = None
 
-                    if (
-                        str(
-                            _get(current, "destination_icao", "") or ""
-                        ).strip().upper() in hubs
-                    ):
+                    if len(assigned) >= len(self.routes_to_assign):
                         break
 
             if not assigned:
@@ -1686,19 +1741,15 @@ class ClaimRouteView(discord.ui.View):
                     f"Co-pilot: {mention} · **{self.copilot_callsign}**\n"
                 )
 
-            if interaction.channel is None:
-                await interaction.edit_original_response(
-                    content=(
-                        "Routes were assigned, but I couldn't access this channel "
-                        "to post confirmation. Contact staff."
-                    ),
-                    embed=None,
-                    view=None,
-                )
-                return
+            leg_blocks = _route_leg_blocks(
+                self.cog.bot,
+                self.aircraft,
+                self.pilot,
+                assigned,
+            )
 
-            await interaction.channel.send(
-                f"✅ **Flight assigned to <@{interaction.user.id}>!**\n"
+            dispatch_message = (
+                f"✅ **Flight assignment confirmation**\n"
                 f"Pilot: **{pilot_name}**\n"
                 f"{copilot_line}"
                 f"Aircraft: **{registration}** ({_model_label(self.aircraft)})\n"
@@ -1707,27 +1758,71 @@ class ClaimRouteView(discord.ui.View):
                     if cargo_aircraft
                     else f"Airline hub: **{airline} · {hub}**\n"
                 )
-                + f"Route(s):\n{route_lines}\n"
+                + f"\n{leg_blocks}\n\n"
                 + f"Schedule: {schedule_order_note}\n\n"
-                + (f"{simbrief_lines}\n\n" if simbrief_lines else "")
-                + f"**Rules**\n{FLIGHT_RULES}",
-                suppress_embeds=True,
-                allowed_mentions=discord.AllowedMentions(
-                    users=True,
-                    roles=False,
-                    everyone=False,
-                ),
+                + f"**Rules**\n{FLIGHT_RULES}"
             )
+
+            dm_sent = False
+            try:
+                await interaction.user.send(
+                    dispatch_message,
+                    suppress_embeds=True,
+                )
+                dm_sent = True
+            except (discord.Forbidden, discord.HTTPException):
+                log.warning("Could not send flight dispatch DM to pilot %s", interaction.user.id)
+
+            if self.copilot:
+                copilot_discord_id = (
+                    self.copilot.get("discordid")
+                    or self.copilot.get("discord_id")
+                )
+                if copilot_discord_id and str(copilot_discord_id).isdigit():
+                    try:
+                        copilot_user = self.cog.bot.get_user(int(copilot_discord_id))
+                        if copilot_user is None:
+                            copilot_user = await self.cog.bot.fetch_user(int(copilot_discord_id))
+                        if copilot_user:
+                            await copilot_user.send(
+                                dispatch_message,
+                                suppress_embeds=True,
+                            )
+                    except (discord.Forbidden, discord.HTTPException):
+                        log.warning("Could not send flight dispatch DM to co-pilot %s", copilot_discord_id)
 
             if failed_route is not None:
                 result = (
-                    f"⚠️ {len(assigned)} route(s) were assigned, but the next route "
+                    f"⚠️ **Flight partially assigned to <@{interaction.user.id}>!** "
+                    f"{len(assigned)} route(s) were assigned, but the next route "
                     "couldn't be confirmed. Contact staff before retrying."
+                )
+            elif dm_sent:
+                result = (
+                    f"✅ **Flight assigned to <@{interaction.user.id}>!** "
+                    f"Aircraft: **{registration}** ({len(assigned)} route(s)). "
+                    "Dispatch briefing, SimBrief, and FlightAware links have been sent to your **DMs**."
                 )
             else:
                 result = (
-                    f"✅ All {len(assigned)} selected route(s) were verified and posted."
+                    f"✅ **Flight assigned to <@{interaction.user.id}>!** "
+                    f"Aircraft: **{registration}** ({len(assigned)} route(s)). "
+                    "⚠️ Could not send your dispatch briefing via DM (your DMs appear to be closed). "
+                    "Please enable direct messages to receive dispatch briefings."
                 )
+
+            if interaction.channel is not None:
+                try:
+                    await interaction.channel.send(
+                        result,
+                        allowed_mentions=discord.AllowedMentions(
+                            users=True,
+                            roles=False,
+                            everyone=False,
+                        ),
+                    )
+                except discord.HTTPException:
+                    pass
 
             await interaction.edit_original_response(
                 content=result,
@@ -2607,7 +2702,7 @@ class RequestFlightCog(commands.Cog):
             embed.add_field(
                 name="Aircraft booking limit",
                 value=(
-                    "Maximum **2 aircraft with unflown outbound routes per pilot**. "
+                    "Maximum **3 aircraft with unflown outbound routes per pilot**. "
                     "Once a route takes off, its aircraft no longer counts. Return "
                     "legs do not count toward the limit."
                 ),

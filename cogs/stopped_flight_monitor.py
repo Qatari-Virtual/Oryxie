@@ -2357,7 +2357,7 @@ class StoppedFlightMonitor(commands.Cog):
             return
         elapsed = _utcnow() - stopped_since
         original_ids = json.loads(row["original_crew_json"] or "[]")
-        if elapsed >= timedelta(hours=1) and not row["one_hour_sent"]:
+        if elapsed >= timedelta(hours=6) and not row["one_hour_sent"]:
             if row["lifecycle"] == "monitoring":
                 executive_ids = set(
                     await self._executive_crew_ids(original_ids)
@@ -2382,7 +2382,7 @@ class StoppedFlightMonitor(commands.Cog):
                     if row is None:
                         return
                     log.info(
-                        "Skipped the one-hour public recovery offer for %s "
+                        "Skipped the 6-hour public recovery offer for %s "
                         "because its original crew includes an Executive.",
                         schedule_id,
                     )
@@ -2395,7 +2395,7 @@ class StoppedFlightMonitor(commands.Cog):
                     row = await model.get_incident(schedule_id)
                     if row is None:
                         return
-        if elapsed >= timedelta(hours=2) and not row["two_hour_sent"] and bool(row.get("one_hour_sent")):
+        if elapsed >= timedelta(hours=7) and not row["two_hour_sent"] and bool(row.get("one_hour_sent")):
             wave_sent = True
             try:
                 wave_sent = await self._send_pilot_wave(model, row, wave=2)
@@ -2407,7 +2407,7 @@ class StoppedFlightMonitor(commands.Cog):
                 )
                 await self._send_dm_recipient_report(
                     row,
-                    "2-hour follow-up",
+                    "7-hour follow-up",
                     [],
                     notes=[
                         "The recovery DM wave failed "
@@ -2420,7 +2420,7 @@ class StoppedFlightMonitor(commands.Cog):
                     {"two_hour_sent": 1},
                     expected_lifecycle="available",
                 )
-        if elapsed >= timedelta(hours=3) and not row["three_hour_sent"] and bool(row.get("two_hour_sent")):
+        if elapsed >= timedelta(hours=8) and not row["three_hour_sent"] and bool(row.get("two_hour_sent")):
             wave_sent = True
             try:
                 wave_sent = await self._send_pilot_wave(model, row, wave=3)
@@ -2432,7 +2432,7 @@ class StoppedFlightMonitor(commands.Cog):
                 )
                 await self._send_dm_recipient_report(
                     row,
-                    "3-hour follow-up",
+                    "8-hour follow-up",
                     [],
                     notes=[
                         "The recovery DM wave failed "
@@ -2445,7 +2445,7 @@ class StoppedFlightMonitor(commands.Cog):
                     {"three_hour_sent": 1},
                     expected_lifecycle="available",
                 )
-        if elapsed >= timedelta(hours=4) and not row["four_hour_sent"] and bool(row.get("three_hour_sent")):
+        if elapsed >= timedelta(hours=9) and not row["four_hour_sent"] and bool(row.get("three_hour_sent")):
             await self._send_staff_alert(row, elapsed)
             await model.update_incident(
                 schedule_id,
@@ -2494,7 +2494,7 @@ class StoppedFlightMonitor(commands.Cog):
                 #     f"**{row['registration']} is within about 40 minutes of "
                 #     f"{row['destination_icao']}** (estimated {max(1, round(eta))} min). "
                 #     "If the aircraft is stopped in the air, it will be unassigned "
-                #     "after one hour stopped."
+                #     "after 6 hours stopped."
                 # )
                 # sent_any = True
                 # delivered_recipients.append(
@@ -2603,7 +2603,7 @@ class StoppedFlightMonitor(commands.Cog):
             log.exception("Could not unassign crew from stopped flight %s", schedule_id)
             await self._send_dm_recipient_report(
                 row,
-                "1-hour recovery attempt failed",
+                "6-hour recovery attempt failed",
                 [],
                 notes=[
                     "The bot could not verify removal of the original crew, "
@@ -2645,7 +2645,7 @@ class StoppedFlightMonitor(commands.Cog):
         if delivered_recipients or failed_recipients or removable_ids:
             await self._send_dm_recipient_report(
                 row,
-                "1-hour crew removal notice",
+                "6-hour crew removal notice",
                 delivered_recipients,
                 failed_recipients=failed_recipients,
                 notes=[
@@ -2679,7 +2679,7 @@ class StoppedFlightMonitor(commands.Cog):
                 executive_recipients.append(recipient)
         await self._send_dm_recipient_report(
             row,
-            "1-hour Executive warning",
+            "6-hour Executive warning",
             executive_recipients,
             failed_recipients=executive_failures,
             notes=[
@@ -2775,9 +2775,9 @@ class StoppedFlightMonitor(commands.Cog):
                     f"**Flight:** {row['callsign']}\n"
                     f"{original_line}"
                     f"**Route:** {row['origin_icao']} → {row['destination_icao']}\n\n"
-                    "Stopped in the air for at least one hour. Any Fleet pilot may "
+                    "Stopped in the air for at least 6 hours. Any Fleet pilot may "
                     "claim it with the button below. Recovery assignments bypass the "
-                    "normal two-aircraft limit."
+                    "normal three-aircraft limit."
                 ).strip(),
                 color=discord.Color(QATAR_MAROON),
             )
@@ -2809,7 +2809,7 @@ class StoppedFlightMonitor(commands.Cog):
             )
             await self._send_dm_recipient_report(
                 row,
-                "1-hour public recovery offer failed",
+                "6-hour public recovery offer failed",
                 [],
                 notes=[
                     "Could not post the public recovery alert. The bot will retry "
@@ -2824,7 +2824,7 @@ class StoppedFlightMonitor(commands.Cog):
             f"**{row['registration']} · {row['callsign']}** "
             f"({row['origin_icao']} → {row['destination_icao']})\n"
             "IF Live reports it stopped airborne. The recovery timer starts now; "
-            "the public offer is due after 1 hour and pilot DMs after 2 hours."
+            "the public offer is due after 6 hours and pilot DMs after 7 hours."
         )
         log.warning(
             "New stopped-aircraft incident detected: %s · %s (%s → %s), "
@@ -2908,7 +2908,7 @@ class StoppedFlightMonitor(commands.Cog):
             #     f"**Stopped-flight notice · {row['registration']}**\n"
             #     f"Flight: **{row['callsign']}** "
             #     f"({row['origin_icao']} → {row['destination_icao']})\n"
-            #     "The aircraft has been stopped in the air for one hour. "
+            #     "The aircraft has been stopped in the air for 6 hours. "
             #     "Because you hold the Executive role, you will remain assigned; "
             #     "the bot will not unassign you. Non-Executive crew will be removed, "
             #     "and eligible recovery pilots will be notified."
@@ -2984,7 +2984,7 @@ class StoppedFlightMonitor(commands.Cog):
             #     f"**{row['registration']} · {row['callsign']}** "
             #     f"({row['origin_icao']} → {row['destination_icao']}) was "
             #     "removed because the aircraft remained stopped in the air "
-            #     "for one hour. Another pilot will land the aircraft, and you can "
+            #     "for 6 hours. Another pilot will land the aircraft, and you can "
             #     "continue the next leg if it is booked. "
             #     f"The original assigned pilot on this flight was "
             #     f"**{original_pilot_callsign or 'Unknown'}**. Flight hours "
@@ -3333,11 +3333,11 @@ class StoppedFlightMonitor(commands.Cog):
                 #     f"**{row['registration']} · {row['callsign']}**\n"
                 #     f"Original assigned pilot: **{original_pilot_callsign or 'Unknown'}**\n"
                 #     f"Route: **{row['origin_icao']} → {row['destination_icao']}**\n"
-                #     "The aircraft has been stopped in the air for at least one "
-                #     "hour. "
+                #     "The aircraft has been stopped in the air for at least 6 hours. "
+
                 #     f"{retained_executive_text}"
                 #     "Claiming this recovery "
-                #     "flight does **not** count toward your normal two-aircraft "
+                #     "flight does **not** count toward your normal three-aircraft "
                 #     "booking limit. Flight hours for this flight will be split "
                 #     "50/50 between you and the original assigned pilot.",
                 #     view=self._claim_view(str(row["schedule_id"])),
@@ -3422,9 +3422,9 @@ class StoppedFlightMonitor(commands.Cog):
                 )
             await asyncio.sleep(0.5)
         wave_labels = {
-            1: "1-hour recovery alert",
-            2: "2-hour follow-up",
-            3: "3-hour follow-up",
+            1: "6-hour recovery alert",
+            2: "7-hour follow-up",
+            3: "8-hour follow-up",
         }
         diagnostic_notes = [
             (
@@ -3532,7 +3532,7 @@ class StoppedFlightMonitor(commands.Cog):
             f"**Stopped flight unresolved for {hours} hours**\n"
             f"Aircraft: **{row['registration']}** · Flight: **{row['callsign']}**\n"
             f"Route: **{row['origin_icao']} → {row['destination_icao']}**\n"
-            "Non-Executive crew were removed after one hour; no recovery pilot "
+            "Non-Executive crew were removed after 6 hours; no recovery pilot "
             "has claimed the flight."
         )
 
@@ -4048,7 +4048,7 @@ class StoppedFlightMonitor(commands.Cog):
             )
             embed.add_field(
                 name="ARRIVAL WINDOW",
-                value=f"Paused since **{stopped_zulu}** (<t:{stopped_ts}:R>)\n-# Resume flight within 1 hour to prevent recovery unassignment",
+                value=f"Paused since **{stopped_zulu}** (<t:{stopped_ts}:R>)\n-# Resume flight within 6 hours to prevent recovery unassignment",
                 inline=False,
             )
             if has_map:
