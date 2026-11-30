@@ -295,6 +295,39 @@ def _simbrief_assignment_lines(bot, aircraft, pilot, routes):
     return "\n".join(lines)
 
 
+def _flightaware_assignment_link(bot, route):
+    simbrief_service = getattr(bot, "simbrief_service", None)
+    if simbrief_service is None or not hasattr(simbrief_service, "generate_flightaware_link"):
+        return None
+    origin = str(_get(route, "origin_icao") or "").strip().upper()
+    destination = str(_get(route, "destination_icao") or "").strip().upper()
+    if not re.fullmatch(r"[A-Z]{4}", origin) or not re.fullmatch(r"[A-Z]{4}", destination):
+        return None
+    return simbrief_service.generate_flightaware_link(origin=origin, destination=destination)
+
+
+def _route_leg_blocks(bot, aircraft, pilot, routes):
+    if not routes:
+        return ""
+
+    blocks = []
+    for index, route in enumerate(routes, 1):
+        leg_label = "Route leg" if len(routes) == 1 else f"Route leg {index}"
+        leg_text = f"**{leg_label}:** {_route_text(route)}"
+        links = []
+        sb_link = _simbrief_assignment_link(bot, aircraft, pilot, route)
+        if sb_link:
+            links.append(f"🔗 [SimBrief Flight Plan Generator]({sb_link})")
+        fa_link = _flightaware_assignment_link(bot, route)
+        if fa_link:
+            links.append(f"🔗 [FlightAware Live Flight Tracker]({fa_link})")
+        if links:
+            leg_text += "\n" + "\n".join(links)
+        blocks.append(leg_text)
+
+    return "\n\n".join(blocks)
+
+
 def _state_label(position):
     labels = {
         0: "Unknown",
@@ -1708,6 +1741,13 @@ class ClaimRouteView(discord.ui.View):
                     f"Co-pilot: {mention} · **{self.copilot_callsign}**\n"
                 )
 
+            leg_blocks = _route_leg_blocks(
+                self.cog.bot,
+                self.aircraft,
+                self.pilot,
+                assigned,
+            )
+
             dispatch_message = (
                 f"✅ **Flight assignment confirmation**\n"
                 f"Pilot: **{pilot_name}**\n"
@@ -1718,10 +1758,9 @@ class ClaimRouteView(discord.ui.View):
                     if cargo_aircraft
                     else f"Airline hub: **{airline} · {hub}**\n"
                 )
-                + f"Route(s):\n{route_lines}\n"
+                + f"\n{leg_blocks}\n\n"
                 + f"Schedule: {schedule_order_note}\n\n"
-                + (f"{simbrief_lines}\n\n" if simbrief_lines else "")
-                + f"**Rules**\n{FLIGHT_RULES}"
+                + f"**Rules**\n{FLIGHT_RULES}"
             )
 
             dm_sent = False
@@ -1762,7 +1801,7 @@ class ClaimRouteView(discord.ui.View):
                 result = (
                     f"✅ **Flight assigned to <@{interaction.user.id}>!** "
                     f"Aircraft: **{registration}** ({len(assigned)} route(s)). "
-                    "Dispatch briefing and SimBrief details have been sent to your **DMs**."
+                    "Dispatch briefing, SimBrief, and FlightAware links have been sent to your **DMs**."
                 )
             else:
                 result = (

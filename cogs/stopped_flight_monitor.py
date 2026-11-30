@@ -2494,7 +2494,7 @@ class StoppedFlightMonitor(commands.Cog):
                 #     f"**{row['registration']} is within about 40 minutes of "
                 #     f"{row['destination_icao']}** (estimated {max(1, round(eta))} min). "
                 #     "If the aircraft is stopped in the air, it will be unassigned "
-                #     "after one hour stopped."
+                #     "after 6 hours stopped."
                 # )
                 # sent_any = True
                 # delivered_recipients.append(
