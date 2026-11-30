@@ -2,7 +2,66 @@ import logging
 from datetime import datetime
 import os
 import re
+from datetime import timezone
 from typing import Any, Dict, List, Optional, Tuple
+
+
+def _flight_attr(obj: Any, key: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _parse_utc_date(value: Any) -> Optional[str]:
+    """Parse an ISO UTC timestamp string into YYYY-MM-DD (ignoring sentinel dates)."""
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw or raw.startswith("0001-01-01"):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc)
+        if dt.year <= 1:
+            return None
+        return dt.strftime("%Y-%m-%d")
+    except ValueError:
+        return None
+
+
+def _normalize_flight_date(flight_date: Optional[str]) -> Optional[str]:
+    """Normalize YYYY-MM-DD or ISO timestamp string into YYYY-MM-DD."""
+    if not flight_date:
+        return None
+    raw = str(flight_date).strip()
+    if not raw:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        try:
+            datetime.strptime(raw, "%Y-%m-%d")
+            return raw
+        except ValueError:
+            return None
+    return _parse_utc_date(raw)
+
+
+def seconds_to_total_minutes(total_seconds: int) -> int:
+    """Convert non-negative duration seconds to nearest whole minutes (half-up)."""
+    return (max(0, int(total_seconds)) + 30) // 60
+
+
+def split_fleet_minutes_50_50(
+    total_minutes: int,
+    dual_pilot: bool,
+) -> Tuple[Tuple[int, int], Tuple[int, int]]:
+    """Split total minutes 50/50 (odd minute goes to Pilot 1) as ((h1, m1), (h2, m2))."""
+    mins = max(0, int(total_minutes))
+    if not dual_pilot:
+        return divmod(mins, 60), (0, 0)
+    p2_mins = mins // 2
+    p1_mins = p2_mins + (mins % 2)
+    return divmod(p1_mins, 60), divmod(p2_mins, 60)
 
 FLEET_NON_LIFT_MULTIPLIER = "150000"
 FLEET_LIFT_MULTIPLIER = "200000"
@@ -511,6 +570,208 @@ class PirepFilingService:
             "lift_note": lift_info.get("lift_note"),
         }
 
+    async def fetch_aircraft_completed_flights(
+        self,
+        if_org_aircraft_id: str,
+        limit: int = 4,
+        page_size: int = 10,
+    ) -> Dict[str, Any]:
+        """Fetch the latest completed flights for a persistent IF organization aircraft."""
+        org_ac_id = str(if_org_aircraft_id or "").strip()
+        if not org_ac_id:
+            return {
+                "success": False,
+                "flights": [],
+                "error": "IF organization aircraft ID is unavailable for this frame.",
+            }
+
+        manager = getattr(self.bot, "if_live_manager", None)
+        if manager is None:
+            return {
+                "success": False,
+                "flights": [],
+                "error": "Infinite Flight Live manager is unavailable.",
+            }
+
+        try:
+            async with await manager.get_client(IF_LIVE_TOKEN_OWNER_ID) as client:
+                if not hasattr(client, "list_aircraft_flights"):
+                    return {
+                        "success": False,
+                        "flights": [],
+                        "error": "IF Live client does not support list_aircraft_flights.",
+                    }
+                page = await client.list_aircraft_flights(
+                    org_ac_id,
+                    page=1,
+                    page_size=max(int(limit), int(page_size)),
+                )
+        except Exception as exc:
+            self.logger.warning(
+                "[FLEET-FLIGHTS] Failed fetching /live/aircraft/%s/flights: %s",
+                org_ac_id,
+                exc,
+            )
+            return {
+                "success": False,
+                "flights": [],
+                "error": str(exc),
+            }
+
+        raw_items = (
+            getattr(page, "items", None)
+            if page is not None and not isinstance(page, dict)
+            else (page or {}).get("items", [])
+        ) or []
+
+        completed_flights: List[Dict[str, Any]] = []
+        today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+        for item in raw_items:
+            raw_status = _flight_attr(item, "status")
+            try:
+                status_int = int(raw_status) if raw_status is not None else -1
+            except (TypeError, ValueError):
+                status_int = -1
+            if status_int != 1:
+                continue
+
+            raw_minutes = _flight_attr(
+                item,
+                "flightTimeMinutes",
+                _flight_attr(item, "flight_time_minutes", 0),
+            )
+            try:
+                flight_time_minutes = float(raw_minutes or 0)
+            except (TypeError, ValueError):
+                flight_time_minutes = 0.0
+
+            total_seconds = max(0, round(flight_time_minutes * 60))
+            total_minutes = seconds_to_total_minutes(total_seconds)
+            hh, mm = divmod(total_minutes, 60)
+
+            dep_icao = str(
+                _flight_attr(item, "originIcao", _flight_attr(item, "origin_icao")) or ""
+            ).strip().upper()
+            arr_icao = str(
+                _flight_attr(item, "destinationIcao", _flight_attr(item, "destination_icao")) or ""
+            ).strip().upper()
+
+            actual_arrival_utc = _flight_attr(
+                item, "actualArrivalUtc", _flight_attr(item, "actual_arrival_utc")
+            )
+            actual_departure_utc = _flight_attr(
+                item, "actualDepartureUtc", _flight_attr(item, "actual_departure_utc")
+            )
+            flight_date = (
+                _parse_utc_date(actual_arrival_utc)
+                or _parse_utc_date(actual_departure_utc)
+                or today_utc
+            )
+
+            seen_uids = set()
+            crew: List[Dict[str, Any]] = []
+            raw_crew = list(
+                _flight_attr(item, "crew")
+                or _flight_attr(
+                    item,
+                    "pilotFlightTimes",
+                    _flight_attr(item, "pilot_flight_times"),
+                )
+                or []
+            )
+            for member in raw_crew:
+                uid = str(
+                    _flight_attr(member, "userId", _flight_attr(member, "user_id")) or ""
+                ).strip()
+                uname = str(_flight_attr(member, "username") or "").strip() or None
+                key = uid.lower() if uid else (f"name:{uname.lower()}" if uname else "")
+                if not key or key in seen_uids:
+                    continue
+                seen_uids.add(key)
+                crew.append({"user_id": uid, "username": uname})
+
+            completed_flights.append(
+                {
+                    "flight_id": str(_flight_attr(item, "id") or "").strip(),
+                    "callsign": str(_flight_attr(item, "callsign") or "").strip(),
+                    "departure": dep_icao,
+                    "arrival": arr_icao,
+                    "actual_departure_utc": actual_departure_utc,
+                    "actual_arrival_utc": actual_arrival_utc,
+                    "flight_date": flight_date,
+                    "flight_time_minutes": flight_time_minutes,
+                    "total_seconds": total_seconds,
+                    "total_minutes": total_minutes,
+                    "duration": f"{hh:02d}:{mm:02d}",
+                    "crew": crew,
+                }
+            )
+            if len(completed_flights) >= limit:
+                break
+
+        return {"success": True, "flights": completed_flights, "error": None}
+
+    async def resolve_pilots_from_if_crew(self, crew: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Resolve active VA pilot records from IF crew userIds."""
+        pilots_model = getattr(self.bot, "pilots_model", None)
+        matched_pilots: List[Dict[str, Any]] = []
+        unmatched_crew: List[Dict[str, Any]] = []
+        seen_discord_ids = set()
+
+        for member in crew or []:
+            uid = str(_flight_attr(member, "user_id", _flight_attr(member, "userId")) or "").strip()
+            uname = _flight_attr(member, "username")
+            row = None
+            if uid and pilots_model is not None:
+                if hasattr(pilots_model, "get_active_pilot_by_ifuserid"):
+                    row = await pilots_model.get_active_pilot_by_ifuserid(uid)
+                elif hasattr(pilots_model, "get_pilot_by_ifuserid"):
+                    row = await pilots_model.get_pilot_by_ifuserid(uid)
+
+            discord_id = None
+            if row and row.get("discordid"):
+                try:
+                    discord_id = int(str(row["discordid"]).strip())
+                except (TypeError, ValueError):
+                    discord_id = None
+
+            if discord_id is not None and discord_id not in seen_discord_ids:
+                seen_discord_ids.add(discord_id)
+                display_label = (
+                    row.get("callsign")
+                    or row.get("name")
+                    or uname
+                    or f"User {discord_id}"
+                )
+                matched_pilots.append(
+                    {
+                        "discord_id": discord_id,
+                        "pilot_id": row.get("id"),
+                        "callsign": row.get("callsign"),
+                        "name": row.get("name"),
+                        "display_name": str(display_label),
+                        "if_user_id": uid,
+                        "if_username": uname,
+                    }
+                )
+            else:
+                reason = "unlinked_ifuserid" if not row else "missing_discord_id"
+                unmatched_crew.append(
+                    {
+                        "user_id": uid,
+                        "username": uname or (uid[:8] if uid else "Unknown"),
+                        "reason": reason,
+                    }
+                )
+
+        return {
+            "matched_pilots": matched_pilots,
+            "pilot1": matched_pilots[0] if len(matched_pilots) >= 1 else None,
+            "pilot2": matched_pilots[1] if len(matched_pilots) >= 2 else None,
+            "unmatched_crew": unmatched_crew,
+        }
+
     async def submit_fleet_pirep(
         self, 
         pilot1_discord_id: int, 
@@ -518,13 +779,15 @@ class PirepFilingService:
         frame_data: dict,
         dep_icao: str, 
         arr_icao: str, 
-        total_duration_hours: int,
-        total_duration_minutes: int,
+        total_duration_hours: int = 0,
+        total_duration_minutes: int = 0,
         pilot1_name: str = None,
         pilot2_name: str = None,
         multiplier: Optional[str] = None,
         pilot1_multiplier: Optional[str] = None,
         pilot2_multiplier: Optional[str] = None,
+        flight_date: Optional[str] = None,
+        total_seconds: Optional[int] = None,
     ) -> Dict:
         """
         Submits dual-pilot PIREP with 50/50 hour split.
@@ -568,7 +831,11 @@ class PirepFilingService:
         result['lift_lookup_warning'] = None
         
         # Calculate duration string
-        total_minutes = (total_duration_hours * 60) + total_duration_minutes
+        effective_date = _normalize_flight_date(flight_date) or datetime.now().strftime("%Y-%m-%d")
+        if total_seconds is not None:
+            total_minutes = seconds_to_total_minutes(total_seconds)
+        else:
+            total_minutes = (int(total_duration_hours or 0) * 60) + int(total_duration_minutes or 0)
         
         # Determine split
         if pilot2_discord_id:
@@ -587,8 +854,8 @@ class PirepFilingService:
                     pilot1_minutes -= 60
         else:
             # Full duration for pilot 1 only
-            pilot1_hours = total_duration_hours
-            pilot1_minutes = total_duration_minutes
+            pilot1_hours, pilot1_minutes = divmod(max(0, total_minutes), 60)
+            # Single pilot receives full total_minutes
             pilot2_hours = 0
             pilot2_minutes = 0
         
@@ -628,7 +895,7 @@ class PirepFilingService:
                 departure=dep_icao,
                 arrival=arr_icao,
                 flight_time=pilot1_duration,
-                date=datetime.now().strftime("%Y-%m-%d"),
+                date=effective_date,
                 aircraft_id=aircraft_id,  # Always 11
                 fuel_used=0,
                 multiplier=p1_lift["multiplier"]
@@ -675,7 +942,7 @@ class PirepFilingService:
                         departure=dep_icao,
                         arrival=arr_icao,
                         flight_time=pilot2_duration,
-                        date=datetime.now().strftime("%Y-%m-%d"),
+                        date=effective_date,
                         aircraft_id=aircraft_id,  # Always 11
                         fuel_used=0,
                         multiplier=p2_lift["multiplier"]
