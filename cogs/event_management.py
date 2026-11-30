@@ -8,6 +8,7 @@ from discord.ext import commands
 
 from services.events.parser import (
     active_week_start,
+    event_time_options,
     normalize_zulu_time,
     utc_now,
     week_identifier,
@@ -196,13 +197,20 @@ class EventManagementCog(commands.Cog):
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             claim = await self.model.get_claim_by_id(claim_id)
-            if not claim or claim.get("claim_status") != "claimed":
+            if (
+                not claim
+                or claim.get("claim_status") != "claimed"
+                or claim.get("active_claim") != 1
+            ):
                 await interaction.followup.send(
                     "That claim is no longer active.",
                     ephemeral=True,
                 )
                 return
-            if claim.get("selected_time") and not replace:
+            existing_time = event_time_options(
+                str(claim.get("selected_time") or "")
+            )
+            if existing_time and not replace:
                 await interaction.followup.send(
                     "This claim already has a departure time. Set `replace: True` "
                     "to explicitly update it.",
@@ -218,6 +226,7 @@ class EventManagementCog(commands.Cog):
                 normalized_time,
                 reminder_at,
                 replace_existing=replace,
+                expected_selected_time=claim.get("selected_time"),
             )
         except Exception:
             logger.exception(
@@ -245,14 +254,30 @@ class EventManagementCog(commands.Cog):
             normalized_time,
             replace,
         )
+        try:
+            report_updated = await self.service.sync_claim_departure_time(
+                claim_id
+            )
+        except Exception:
+            logger.exception(
+                "Could not update the claim report for claim %s after its "
+                "departure time was saved.",
+                claim_id,
+            )
+            report_updated = False
         reminder_status = (
             "The one-hour reminder is scheduled."
             if reminder_at
             else "The one-hour reminder time has passed, so no reminder was scheduled."
         )
+        report_status = (
+            ""
+            if report_updated
+            else " The time was saved, but the claim report could not be updated."
+        )
         await interaction.followup.send(
             f"Saved departure time **{normalized_time}** for claim `{claim_id}`. "
-            f"{reminder_status}",
+            f"{reminder_status}{report_status}",
             ephemeral=True,
         )
 

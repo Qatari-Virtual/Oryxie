@@ -68,6 +68,8 @@ class EventsConfig:
     activity_check_test_coordinator_id: int = 0
     activity_check_test_reset_token: str = ""
     activity_check_test_clock_offset_seconds: int = 0
+    claim_notification_user_one_id: int = 0
+    claim_notification_user_two_id: int = 0
 
     @classmethod
     def from_env(cls) -> "EventsConfig":
@@ -132,4 +134,10 @@ class EventsConfig:
                 "EVENT_ACTIVITY_CHECK_TEST_RESET_TOKEN", ""
             ).strip(),
             activity_check_test_clock_offset_seconds=test_clock_offset,
+            claim_notification_user_one_id=_configured_id(
+                "EVENT_CLAIM_NOTIFICATION_USER_ONE_ID"
+            ),
+            claim_notification_user_two_id=_configured_id(
+                "EVENT_CLAIM_NOTIFICATION_USER_TWO_ID"
+            ),
         )

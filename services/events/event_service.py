@@ -555,6 +555,39 @@ class EventsService:
         async with lock:
             await self._send_claim_notification_locked(claim)
 
+    async def sync_claim_departure_time(self, claim_id: int) -> bool:
+        claim = await self.model.get_claim_by_id(claim_id)
+        if (
+            not claim
+            or claim.get("claim_status") != "claimed"
+            or claim.get("active_claim") != 1
+        ):
+            return False
+        if not claim.get("notification_message_id"):
+            return claim.get("notification_status") != "sent"
+
+        thread = await self._fetch_thread(claim["thread_id"])
+        if thread is None:
+            return False
+        embed = self._claim_notification_embed(claim)
+        message = await self._fetch_saved_message(
+            thread,
+            claim["notification_message_id"],
+            lambda saved: self._claim_embed_matches(saved, claim),
+            "claim embed",
+        )
+        if message is None:
+            message = await self._find_claim_notification(thread, claim)
+        if message is None:
+            return False
+        if not await self.model.is_claim_active_for_notification(claim_id):
+            return False
+        await message.edit(
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return True
+
     async def _send_claim_notification_locked(self, claim: Dict) -> None:
         claim_id = claim["id"]
         if not await self.model.try_start_claim_notification(claim_id):
@@ -983,20 +1016,15 @@ class EventsService:
         )
 
     def _claim_notification_parts(self, claim: Dict):
-        user_ids = list(
-            dict.fromkeys(
-                user_id
-                for user_id in (
-                    self.config.owner_user_id,
-                    self.config.marketing_manager_user_id,
-                    int(claim["claimed_by"]),
-                )
-                if user_id
-            )
-        )
+        user_ids = self._claim_notification_user_ids(claim)
         mentions = [f"<@{user_id}>" for user_id in user_ids]
         content = " ".join(mentions)
         mention_content = content + _hidden_message_marker(claim["id"])
+        embed = self._claim_notification_embed(claim)
+        allowed_mentions = self._claim_notification_allowed_mentions(user_ids)
+        return mention_content, embed, allowed_mentions
+
+    def _claim_notification_embed(self, claim: Dict):
         selected_time = claim.get("selected_time")
         event_date = claim["event_date"]
         if isinstance(event_date, datetime):
@@ -1051,38 +1079,59 @@ class EventsService:
                 inline=True,
             )
         embed.set_footer(text=f"Claim ID: {claim['id']}")
-        allowed_mentions = discord.AllowedMentions(
-            users=[discord.Object(id=user_id) for user_id in user_ids],
-            roles=False,
-            everyone=False,
-            replied_user=False,
-        )
-        return mention_content, embed, allowed_mentions
+        return embed
 
     def _missing_time_request_parts(self, claim: Dict):
         event_date = claim["event_date"]
         if isinstance(event_date, datetime):
             event_date = event_date.date()
-        coordinator_id = self.config.coordinator_role_id
-        role_mention = f"<@&{coordinator_id}>" if coordinator_id else "Event Coordinator"
+        user_ids = self._claim_notification_user_ids(claim)
+        mentions = " ".join(f"<@{user_id}>" for user_id in user_ids)
         content = (
-            f"{role_mention} Departure time needed for **{claim['event_name']}** "
+            f"{mentions} Departure time needed for **{claim['event_name']}** "
             f"on **{event_date.strftime('%d %B %Y')}**. The Event Time cell is "
             "blank or has no valid Zulu time in Google Sheets. Please confirm the "
             f"departure time using `/set_event_time` with claim ID `{claim['id']}`."
         )
         content += _hidden_message_marker(claim["id"], "missing-time")
-        allowed_mentions = discord.AllowedMentions(
-            users=False,
-            roles=(
-                [discord.Object(id=coordinator_id)]
-                if coordinator_id
-                else False
+        allowed_mentions = self._claim_notification_allowed_mentions(user_ids)
+        return content, allowed_mentions
+
+    def _claim_notification_user_ids(self, claim: Dict) -> list[int]:
+        configured_users = (
+            (
+                "EVENT_CLAIM_NOTIFICATION_USER_ONE_ID",
+                self.config.claim_notification_user_one_id,
             ),
+            (
+                "EVENT_CLAIM_NOTIFICATION_USER_TWO_ID",
+                self.config.claim_notification_user_two_id,
+            ),
+        )
+        missing = [name for name, user_id in configured_users if not user_id]
+        if missing:
+            raise RuntimeError(
+                "Claim notifications require configured Discord user IDs: "
+                + ", ".join(missing)
+            )
+        return list(
+            dict.fromkeys(
+                [
+                    self.config.claim_notification_user_one_id,
+                    self.config.claim_notification_user_two_id,
+                    int(claim["claimed_by"]),
+                ]
+            )
+        )
+
+    @staticmethod
+    def _claim_notification_allowed_mentions(user_ids: list[int]):
+        return discord.AllowedMentions(
+            users=[discord.Object(id=user_id) for user_id in user_ids],
+            roles=False,
             everyone=False,
             replied_user=False,
         )
-        return content, allowed_mentions
 
     def _claim_cancellation_parts(self, claim: Dict):
         event_date = claim["event_date"]
