@@ -122,6 +122,15 @@ def normalize_zulu_time(value: str) -> Optional[str]:
     return f"{match.group(1)}{match.group(2)}Z"
 
 
+def display_event_time(value: str) -> str:
+    if not event_time_options(value):
+        return ""
+    return _TIME_PATTERN.sub(
+        lambda match: f"{match.group(1)}:{match.group(2)}Z",
+        (value or "").strip(),
+    )
+
+
 def event_departure_datetime(event_date: date, selected_time: str) -> Optional[datetime]:
     options = event_time_options(selected_time)
     if not options:
@@ -373,7 +382,7 @@ def build_announcement(
                 sections.append(f"> {event.route}")
             if event.aircraft:
                 sections.append(f"> Aircraft/Livery: {event.aircraft}")
-            sections.append(f"> Time: {event.event_time}")
+            sections.append(f"> Time: {display_event_time(event.event_time)}")
             sections.append(f"Lead: {event.lead}")
 
     if include_role_pings:

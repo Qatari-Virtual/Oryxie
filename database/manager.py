@@ -1,9 +1,13 @@
 import os
+import logging
 import aiomysql
 import asyncio
 from dotenv import load_dotenv
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
+
 
 class DatabaseManager:
     def __init__(self, bot):
@@ -141,6 +145,38 @@ class DatabaseManager:
             fetch_type='none',
             raise_errors=True,
         )
+
+    async def execute_transaction_or_raise(self, statements):
+        pool = await self._get_pool()
+        if not pool:
+            raise RuntimeError("Database connection pool is unavailable.")
+
+        async with pool.acquire() as conn:
+            await conn.begin()
+            row_counts = []
+            try:
+                for index, statement in enumerate(statements):
+                    query, args = statement[:2]
+                    skip_without_previous_change = (
+                        len(statement) > 2 and statement[2]
+                    )
+                    if (
+                        skip_without_previous_change
+                        and (index == 0 or row_counts[index - 1] == 0)
+                    ):
+                        row_counts.append(0)
+                        continue
+                    async with conn.cursor() as cursor:
+                        await cursor.execute(query, args)
+                        row_counts.append(cursor.rowcount)
+                await conn.commit()
+            except Exception:
+                try:
+                    await conn.rollback()
+                except Exception:
+                    logger.exception("Could not roll back an Events transaction.")
+                raise
+        return row_counts
 
     async def insert(self, query: str, args: tuple = None):
         """Executes an INSERT query and returns the last inserted ID."""

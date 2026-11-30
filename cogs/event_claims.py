@@ -515,12 +515,18 @@ class EventClaimsCog(commands.Cog):
             return
 
         lead_updated = await self.service.sync_announcement_event_lead(
-            week_id, str(event["event_id"])
+            week_id,
+            str(event["event_id"]),
+            claimant_name=(
+                getattr(interaction.user, "display_name", None)
+                or getattr(interaction.user, "global_name", None)
+                or getattr(interaction.user, "name", None)
+            ),
         )
         if not lead_updated:
             logger.error(
-                "Claim for event %s in %s was saved, but its announcement "
-                "Lead field was not synchronized.",
+                "Claim for event %s in %s was saved, but Google Sheets or the "
+                "announcement could not be synchronized.",
                 event["event_id"],
                 week_id,
             )
@@ -552,7 +558,7 @@ class EventClaimsCog(commands.Cog):
                 + (
                     ""
                     if lead_updated
-                    else " The announcement Lead field could not be updated; "
+                    else " The Sheets/announcement schedule could not be updated; "
                     "please notify a manager."
                 ),
                 ephemeral=True,
@@ -563,7 +569,7 @@ class EventClaimsCog(commands.Cog):
         )
         if not lead_updated:
             confirmation += (
-                " The announcement Lead field could not be updated; "
+                " The Sheets/announcement schedule could not be updated; "
                 "please notify a manager."
             )
         await interaction.followup.send(confirmation, ephemeral=True)

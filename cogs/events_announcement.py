@@ -86,6 +86,7 @@ class EventsAnnouncementCog(commands.Cog):
             return
         await self._catch_up()
         try:
+            await self.service.reconcile_claim_synchronization()
             await self.service.send_blank_schedule_reminder_if_due()
             await self.service.repair_missing_threads()
             await self.service.deliver_pending_claim_notifications()

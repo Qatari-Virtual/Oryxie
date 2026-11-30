@@ -18,6 +18,7 @@ class EventsModel:
         "events_weekly_publications",
         "events_weekly_events",
         "events_weekly_claims",
+        "events_weekly_claim_sync",
         "events_force_send_audit",
         "events_coordinator_activity_checks",
         "events_blank_schedule_reminders",
@@ -39,6 +40,12 @@ class EventsModel:
         "lease_token",
         "lease_until",
         "message_id",
+        "last_error",
+    )
+    _REQUIRED_CLAIM_SYNC_COLUMNS = (
+        "week_id",
+        "event_id",
+        "status",
         "last_error",
     )
 
@@ -107,6 +114,28 @@ class EventsModel:
                 "Required Events schema is missing column(s) in "
                 "events_blank_schedule_reminders: "
                 + ", ".join(missing_reminder_columns)
+            )
+
+        missing_sync_columns = []
+        for column_name in self._REQUIRED_CLAIM_SYNC_COLUMNS:
+            row = await self.db.fetch_one_or_raise(
+                """
+                SELECT COLUMN_NAME
+                FROM INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE()
+                  AND TABLE_NAME = %s
+                  AND COLUMN_NAME = %s
+                """,
+                ("events_weekly_claim_sync", column_name),
+            )
+            if not row:
+                missing_sync_columns.append(column_name)
+
+        if missing_sync_columns:
+            raise EventsSchemaValidationError(
+                "Required Events schema is missing column(s) in "
+                "events_weekly_claim_sync: "
+                + ", ".join(missing_sync_columns)
             )
 
     async def try_begin_blank_schedule_reminder(
@@ -223,6 +252,7 @@ class EventsModel:
                 last_error = 'Interrupted during DM delivery; Discord acceptance '
                              'could not be verified. No automatic retry was made.'
             WHERE dm_delivery_status = 'sending'
+              AND is_test = 0
             """
         )
         await self.db.execute_or_raise(
@@ -232,6 +262,7 @@ class EventsModel:
             WHERE dm_delivery_status = 'sent'
               AND staff_message_id IS NULL
               AND staff_message_status IN ('sending', 'failed')
+              AND is_test = 0
             """
         )
         await self.db.execute_or_raise(
@@ -241,6 +272,7 @@ class EventsModel:
             WHERE dm_delivery_status = 'sent'
               AND response_text IS NOT NULL
               AND response_notification_status IN ('sending', 'failed')
+              AND is_test = 0
             """
         )
         await self.db.execute_or_raise(
@@ -250,6 +282,7 @@ class EventsModel:
             WHERE dm_delivery_status = 'sent'
               AND dm_sent_at IS NOT NULL
               AND timeout_notification_status IN ('sending', 'failed')
+              AND is_test = 0
             """
         )
         await self.db.execute_or_raise(
@@ -259,6 +292,7 @@ class EventsModel:
             WHERE dm_delivery_status = 'sent'
               AND dm_sent_at IS NOT NULL
               AND timeout_notification_status = 'preparing'
+              AND is_test = 0
             """
         )
         return unknown_dm_count
@@ -268,7 +302,7 @@ class EventsModel:
             """
             SELECT *
             FROM events_coordinator_activity_checks
-            WHERE dm_delivery_status = 'sent'
+            WHERE dm_delivery_status = 'sent' AND is_test = 0
               AND timeout_notification_status = 'unknown'
             ORDER BY dm_sent_at
             """
@@ -567,6 +601,89 @@ class EventsModel:
             (week_id,),
         )
 
+    async def claim_sync_records(self) -> List[Dict]:
+        return await self.db.fetch_all_or_raise(
+            """
+            SELECT e.*, p.week_start, p.channel_id, p.message_id, p.thread_id,
+                   c.id AS claim_id, c.claim_status, c.active_claim,
+                   c.claimed_by, c.selected_time
+            FROM events_weekly_events e
+            JOIN events_weekly_publications p
+              ON p.week_id = e.week_id AND p.status = 'published'
+            JOIN events_weekly_claim_sync s
+              ON s.week_id = e.week_id
+             AND s.event_id = e.event_id
+             AND s.status = 'pending'
+            JOIN events_weekly_claims c
+              ON c.id = (
+                  SELECT MAX(latest.id)
+                  FROM events_weekly_claims latest
+                  WHERE latest.week_id = e.week_id
+                    AND latest.event_id = e.event_id
+              )
+            WHERE e.is_active = 1
+              AND e.event_date >= UTC_DATE()
+            ORDER BY e.event_date, e.week_id, e.row_reference
+            """
+        )
+
+    async def is_claim_sync_pending(self, week_id: str, event_id: str) -> bool:
+        row = await self.db.fetch_one_or_raise(
+            """
+            SELECT event_id
+            FROM events_weekly_claim_sync
+            WHERE week_id = %s AND event_id = %s AND status = 'pending'
+            """,
+            (week_id, event_id),
+        )
+        return row is not None
+
+    async def mark_claim_sync_complete(self, week_id: str, event_id: str) -> bool:
+        changed = await self.db.execute_or_raise(
+            """
+            UPDATE events_weekly_claim_sync
+            SET status = 'complete', last_error = NULL
+            WHERE week_id = %s AND event_id = %s AND status = 'pending'
+            """,
+            (week_id, event_id),
+        )
+        return changed == 1
+
+    async def mark_claim_sync_failed(
+        self, week_id: str, event_id: str, error: str
+    ) -> None:
+        await self.db.execute_or_raise(
+            """
+            UPDATE events_weekly_claim_sync
+            SET last_error = %s
+            WHERE week_id = %s AND event_id = %s AND status = 'pending'
+            """,
+            (error[:4000], week_id, event_id),
+        )
+
+    async def set_week_event_lead(
+        self, week_id: str, event_id: str, lead: Optional[str]
+    ) -> bool:
+        changed = await self.db.execute_or_raise(
+            """
+            UPDATE events_weekly_events
+            SET event_lead = %s
+            WHERE week_id = %s AND event_id = %s AND is_active = 1
+            """,
+            (lead or None, week_id, event_id),
+        )
+        if changed == 1:
+            return True
+        row = await self.db.fetch_one_or_raise(
+            """
+            SELECT event_lead
+            FROM events_weekly_events
+            WHERE week_id = %s AND event_id = %s AND is_active = 1
+            """,
+            (week_id, event_id),
+        )
+        return bool(row and (row.get("event_lead") or "") == (lead or ""))
+
     async def activity_check_week_data(self, week_id: str) -> Dict:
         publication = await self.db.fetch_one_or_raise(
             """
@@ -631,18 +748,6 @@ class EventsModel:
         )
         return changed == 1
 
-    async def get_activity_check(
-        self, coordinator_id: int, week_id: str, *, is_test: bool = False
-    ) -> Optional[Dict]:
-        return await self.db.fetch_one_or_raise(
-            """
-            SELECT *
-            FROM events_coordinator_activity_checks
-            WHERE coordinator_id = %s AND week_id = %s AND is_test = %s
-            """,
-            (str(coordinator_id), week_id, int(is_test)),
-        )
-
     async def get_activity_check_by_id(self, check_id: int) -> Optional[Dict]:
         return await self.db.fetch_one_or_raise(
             """
@@ -651,49 +756,6 @@ class EventsModel:
             WHERE id = %s
             """,
             (check_id,),
-        )
-
-    async def prepare_test_activity_check(
-        self, coordinator_id: int, reset_token: str
-    ) -> Optional[Dict]:
-        week_id = "TEST"
-        await self.db.execute_or_raise(
-            """
-            INSERT IGNORE INTO events_coordinator_activity_checks (
-                coordinator_id, week_id, is_test, dm_delivery_status,
-                staff_message_status, response_notification_status,
-                timeout_notification_status, had_opportunity,
-                active_claim_count, test_reset_token
-            ) VALUES (%s, %s, 1, 'pending', 'not_required', 'not_required',
-                      'not_required', 1, 0, %s)
-            """,
-            (str(coordinator_id), week_id, reset_token or None),
-        )
-        if reset_token:
-            await self.db.execute_or_raise(
-                """
-                UPDATE events_coordinator_activity_checks
-                SET dm_delivery_status = 'pending',
-                    dm_message_id = NULL,
-                    dm_sent_at = NULL,
-                    staff_message_status = 'not_required',
-                    staff_message_id = NULL,
-                    response_text = NULL,
-                    response_received_at = NULL,
-                    response_notification_status = 'not_required',
-                    response_notification_message_id = NULL,
-                    timeout_notification_status = 'not_required',
-                    timeout_notification_message_id = NULL,
-                    timeout_notification_sent_at = NULL,
-                    last_error = NULL,
-                    test_reset_token = %s
-                WHERE coordinator_id = %s AND week_id = %s AND is_test = 1
-                  AND COALESCE(test_reset_token, '') != %s
-                """,
-                (reset_token, str(coordinator_id), week_id, reset_token),
-            )
-        return await self.get_activity_check(
-            coordinator_id, week_id, is_test=True
         )
 
     async def try_start_activity_dm(self, check_id: int) -> bool:
@@ -732,15 +794,14 @@ class EventsModel:
             (error[:4000], check_id),
         )
 
-    async def pending_activity_dms(self, *, is_test: bool) -> List[Dict]:
+    async def pending_activity_dms(self) -> List[Dict]:
         return await self.db.fetch_all_or_raise(
             """
             SELECT *
             FROM events_coordinator_activity_checks
-            WHERE dm_delivery_status = 'pending' AND is_test = %s
+            WHERE dm_delivery_status = 'pending' AND is_test = 0
             ORDER BY created_at
-            """,
-            (int(is_test),),
+            """
         )
 
     async def pending_activity_notifications(self) -> List[Dict]:
@@ -749,6 +810,7 @@ class EventsModel:
             SELECT *
             FROM events_coordinator_activity_checks
             WHERE dm_delivery_status = 'sent'
+              AND is_test = 0
               AND (staff_message_status = 'pending'
                    OR response_notification_status = 'pending'
                    OR timeout_notification_status = 'pending')
@@ -852,7 +914,7 @@ class EventsModel:
             SELECT *
             FROM events_coordinator_activity_checks
             WHERE coordinator_id = %s AND dm_message_id = %s
-              AND is_test IN (0, 1) AND dm_delivery_status = 'sent'
+              AND is_test = 0 AND dm_delivery_status = 'sent'
             """,
             (str(coordinator_id), str(dm_message_id)),
         )
@@ -949,8 +1011,10 @@ class EventsModel:
     ) -> bool:
         reminder_status = "pending" if reminder_at is not None else "not_scheduled"
         try:
-            inserted = await self.db.execute_or_raise(
-                """
+            row_counts = await self.db.execute_transaction_or_raise(
+                [
+                    (
+                        """
                 INSERT INTO events_weekly_claims (
                     week_id, event_id, event_name, event_date, claimed_by,
                     selected_time, claimed_at, thread_id, reminder_at,
@@ -984,20 +1048,40 @@ class EventsModel:
                       ) < 2
                   )
                 """,
-                (
-                    str(claimed_by),
-                    selected_time,
-                    _db_datetime(claimed_at),
-                    _db_datetime(reminder_at) if reminder_at else None,
-                    reminder_status,
-                    int(is_coordinator),
-                    str(claimed_by),
-                    week_id,
-                    event_id,
-                    int(is_coordinator),
-                    str(claimed_by),
-                ),
+                        (
+                            str(claimed_by),
+                            selected_time,
+                            _db_datetime(claimed_at),
+                            _db_datetime(reminder_at) if reminder_at else None,
+                            reminder_status,
+                            int(is_coordinator),
+                            str(claimed_by),
+                            week_id,
+                            event_id,
+                            int(is_coordinator),
+                            str(claimed_by),
+                        ),
+                    ),
+                    (
+                        """
+                        INSERT INTO events_weekly_claim_sync (
+                            week_id, event_id, status, last_error
+                        )
+                        SELECT week_id, event_id, 'pending', NULL
+                        FROM events_weekly_claims
+                        WHERE week_id = %s
+                          AND event_id = %s
+                          AND claim_status = 'claimed'
+                          AND active_claim = 1
+                        ON DUPLICATE KEY UPDATE
+                            status = 'pending', last_error = NULL
+                        """,
+                        (week_id, event_id),
+                        True,
+                    ),
+                ]
             )
+            inserted = row_counts[0]
             return inserted == 1
         except aiomysql.IntegrityError as exc:
             if getattr(exc, "args", [None])[0] == 1062:
@@ -1008,7 +1092,9 @@ class EventsModel:
         return await self.db.fetch_one(
             """
             SELECT c.*, e.route, e.aircraft,
-                   e.event_time AS original_event_time
+                   e.event_time AS original_event_time,
+                   e.event_time AS current_event_time,
+                   e.event_lead AS current_event_lead
             FROM events_weekly_claims c
             JOIN events_weekly_events e
               ON e.week_id = c.week_id
@@ -1017,6 +1103,20 @@ class EventsModel:
             WHERE c.week_id = %s AND c.event_id = %s
               AND c.claim_status = 'claimed' AND c.active_claim = 1
             ORDER BY c.id DESC LIMIT 1
+            """,
+            (week_id, event_id),
+        )
+
+    async def get_latest_claim(
+        self, week_id: str, event_id: str
+    ) -> Optional[Dict]:
+        return await self.db.fetch_one(
+            """
+            SELECT *
+            FROM events_weekly_claims
+            WHERE week_id = %s AND event_id = %s
+            ORDER BY id DESC
+            LIMIT 1
             """,
             (week_id, event_id),
         )
@@ -1055,36 +1155,67 @@ class EventsModel:
         *,
         allow_any_claim: bool,
     ) -> bool:
-        owner_filter = "" if allow_any_claim else "AND claimed_by = %s"
+        owner_filter = "" if allow_any_claim else "AND c.claimed_by = %s"
         args = (
             (str(actor_id), _db_datetime(cancelled_at), claim_id)
             if allow_any_claim
             else (str(actor_id), _db_datetime(cancelled_at), claim_id, str(actor_id))
         )
-        changed = await self.db.execute_or_raise(
-            f"""
-            UPDATE events_weekly_claims
-            SET claim_status = 'cancelled',
-                active_claim = NULL,
-                reminder_status = IF(reminder_status = 'sent', 'sent', 'cancelled'),
-                notification_status = IF(
-                    notification_status IN ('pending', 'sending'),
-                    'cancelled',
-                    notification_status
+        statements = [
+            (
+                f"""
+            UPDATE events_weekly_claims c
+            JOIN events_weekly_events e
+              ON e.week_id = c.week_id AND e.event_id = c.event_id
+            SET c.claim_status = 'cancelled',
+                c.active_claim = NULL,
+                c.reminder_status = IF(
+                    c.reminder_status = 'sent', 'sent', 'cancelled'
                 ),
-                cancellation_status = 'pending',
-                cancellation_message_id = NULL,
-                cancellation_attempts = 0,
-                cancellation_error = NULL,
-                cancelled_by = %s,
-                cancelled_at = %s
-            WHERE id = %s
-              AND claim_status = 'claimed'
-              AND active_claim = 1
+                c.notification_status = IF(
+                    c.notification_status IN ('pending', 'sending'),
+                    'cancelled',
+                    c.notification_status
+                ),
+                c.cancellation_status = 'pending',
+                c.cancellation_message_id = NULL,
+                c.cancellation_attempts = 0,
+                c.cancellation_error = NULL,
+                c.cancelled_by = %s,
+                c.cancelled_at = %s,
+                e.event_lead = NULL
+            WHERE c.id = %s
+              AND e.is_active = 1
+              AND c.claim_status = 'claimed'
+              AND c.active_claim = 1
               {owner_filter}
             """,
-            args,
-        )
+                  args,
+              ),
+              (
+                  """
+                  INSERT INTO events_weekly_claim_sync (
+                      week_id, event_id, status, last_error
+                  )
+                  SELECT c.week_id, c.event_id, 'pending', NULL
+                  FROM events_weekly_claims c
+                  WHERE c.id = %s
+                    AND c.claim_status = 'cancelled'
+                    AND c.cancelled_by = %s
+                    AND c.cancelled_at = %s
+                  ON DUPLICATE KEY UPDATE
+                      status = 'pending', last_error = NULL
+                  """,
+                  (
+                      claim_id,
+                      str(actor_id),
+                      _db_datetime(cancelled_at),
+                  ),
+                  True,
+              ),
+        ]
+        row_counts = await self.db.execute_transaction_or_raise(statements)
+        changed = row_counts[0]
         return changed == 1
 
     async def mark_claim_notified(
@@ -1167,7 +1298,9 @@ class EventsModel:
     async def get_claim_by_id(self, claim_id: int) -> Optional[Dict]:
         return await self.db.fetch_one(
             """
-            SELECT c.*, e.route, e.aircraft
+            SELECT c.*, e.route, e.aircraft,
+                   e.event_time AS current_event_time,
+                   e.event_lead AS current_event_lead
             FROM events_weekly_claims c
             LEFT JOIN events_weekly_events e
               ON e.week_id = c.week_id AND e.event_id = c.event_id
@@ -1186,7 +1319,7 @@ class EventsModel:
         expected_selected_time: Optional[str],
     ) -> bool:
         existing_time_guard = (
-            "" if replace_existing else "AND selected_time <=> %s"
+            "" if replace_existing else "AND c.selected_time <=> %s"
         )
         reminder_status = "pending" if reminder_at is not None else "not_scheduled"
         args = [
@@ -1197,26 +1330,64 @@ class EventsModel:
         ]
         if not replace_existing:
             args.append(expected_selected_time)
-        changed = await self.db.execute_or_raise(
-            f"""
-            UPDATE events_weekly_claims
-            SET selected_time = %s,
-                reminder_at = IF(reminder_status = 'sent', reminder_at, %s),
-                reminder_status = IF(
-                    reminder_status = 'sent',
+        statements = [
+            (
+                f"""
+            UPDATE events_weekly_claims c
+            JOIN events_weekly_events e
+              ON e.week_id = c.week_id AND e.event_id = c.event_id
+            SET c.selected_time = %s,
+                c.reminder_at = IF(c.reminder_status = 'sent', c.reminder_at, %s),
+                c.reminder_status = IF(
+                    c.reminder_status = 'sent',
                     'sent',
                     %s
                 ),
-                reminder_attempts = IF(reminder_status = 'sent', reminder_attempts, 0),
-                reminder_error = IF(reminder_status = 'sent', reminder_error, NULL)
-            WHERE id = %s
-              AND claim_status = 'claimed'
-              AND active_claim = 1
-              AND reminder_status != 'sending'
+                c.reminder_attempts = IF(
+                    c.reminder_status = 'sent', c.reminder_attempts, 0
+                ),
+                c.reminder_error = IF(
+                    c.reminder_status = 'sent', c.reminder_error, NULL
+                )
+            WHERE c.id = %s
+              AND e.is_active = 1
+              AND c.claim_status = 'claimed'
+              AND c.active_claim = 1
+              AND c.reminder_status != 'sending'
               {existing_time_guard}
             """,
-            tuple(args),
-        )
+                tuple(args),
+            ),
+            (
+                """
+                INSERT INTO events_weekly_claim_sync (
+                    week_id, event_id, status, last_error
+                )
+                SELECT c.week_id, c.event_id, 'pending', NULL
+                FROM events_weekly_claims c
+                WHERE c.id = %s
+                  AND c.selected_time = %s
+                  AND c.claim_status = 'claimed'
+                  AND c.active_claim = 1
+                ON DUPLICATE KEY UPDATE
+                    status = 'pending', last_error = NULL
+                """,
+                (claim_id, selected_time),
+            ),
+        ]
+        row_counts = await self.db.execute_transaction_or_raise(statements)
+        changed = row_counts[0]
+        if changed != 1 and row_counts[1] == 0:
+            row = await self.db.fetch_one_or_raise(
+                """
+                SELECT id
+                FROM events_weekly_claims
+                WHERE id = %s AND selected_time = %s
+                  AND claim_status = 'claimed' AND active_claim = 1
+                """,
+                (claim_id, selected_time),
+            )
+            return row is not None
         return changed == 1
 
     async def try_start_claim_notification(self, claim_id: int) -> bool:
@@ -1343,8 +1514,10 @@ class EventsModel:
         reminder_at: Optional[datetime],
     ) -> None:
         reminder_status = "pending" if reminder_at is not None else "not_scheduled"
-        await self.db.execute_or_raise(
-            """
+        await self.db.execute_transaction_or_raise(
+            [
+                (
+                    """
             UPDATE events_weekly_claims
             SET event_name = %s,
                 event_date = %s,
@@ -1357,14 +1530,30 @@ class EventsModel:
                 )
             WHERE id = %s AND claim_status = 'claimed' AND active_claim = 1
             """,
-            (
-                event_name,
-                event_date,
-                selected_time,
-                _db_datetime(reminder_at),
-                reminder_status,
-                claim_id,
-            ),
+                    (
+                        event_name,
+                        event_date,
+                        selected_time,
+                        _db_datetime(reminder_at),
+                        reminder_status,
+                        claim_id,
+                    ),
+                ),
+                (
+                    """
+                    INSERT INTO events_weekly_claim_sync (
+                        week_id, event_id, status, last_error
+                    )
+                    SELECT week_id, event_id, 'pending', NULL
+                    FROM events_weekly_claims
+                    WHERE id = %s AND claim_status = 'claimed'
+                      AND active_claim = 1
+                    ON DUPLICATE KEY UPDATE
+                        status = 'pending', last_error = NULL
+                    """,
+                    (claim_id,),
+                ),
+            ]
         )
 
     async def due_reminders(self, now: datetime) -> List[Dict]:

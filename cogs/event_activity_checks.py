@@ -34,17 +34,12 @@ class EventCoordinatorActivityCog(commands.Cog):
             if self._startup_complete:
                 return
             await self.service.initialize()
-            if self.service.config.activity_check_test_mode:
-                await self.service.run_test_startup()
-            else:
-                await self.service.run_due_weekly_check()
+            await self.service.run_due_weekly_check()
             self._startup_complete = True
 
     @tasks.loop(time=time(hour=0, minute=0, tzinfo=timezone.utc))
     async def weekly_check(self):
         if utc_now().weekday() != 0:
-            return
-        if self.service.config.activity_check_test_mode:
             return
         try:
             await self._startup()
@@ -66,12 +61,8 @@ class EventCoordinatorActivityCog(commands.Cog):
     async def recovery_worker(self):
         try:
             await self._startup()
-            is_test = self.service.config.activity_check_test_mode
-            await self.service.deliver_pending_dms(is_test=is_test)
-            await self.service.process_pending_notifications(
-                is_test=is_test,
-                now=self.service._effective_now(is_test),
-            )
+            await self.service.deliver_pending_dms()
+            await self.service.process_pending_notifications()
         except Exception:
             logger.exception(
                 "The Coordinator activity-check recovery worker failed."
