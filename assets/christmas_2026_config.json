@@ -11,7 +11,7 @@
   "hub_parked_radius_nm": 10.0,
   "target_pax": 5000,
   "west_min_pool_ratio": 0.90,
-  "max_active_dispatches_per_pilot": 2,
+  "max_active_dispatches_per_pilot": 3,
   "live_board_channel_id": 1575539152961798369,
   "pirep_aircraft_id": 11,
   "ticket_per_pax": 1,
