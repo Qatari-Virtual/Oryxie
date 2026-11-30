@@ -273,7 +273,11 @@ class EventManagementCog(commands.Cog):
         report_status = (
             ""
             if report_updated
-            else " The time was saved, but the claim report could not be updated."
+            else (
+                " The time was saved, but the Google Sheets schedule, weekly "
+                "announcement, or claim report could not be updated. The bot "
+                "will retry synchronization after a restart."
+            )
         )
         await interaction.followup.send(
             f"Saved departure time **{normalized_time}** for claim `{claim_id}`. "

@@ -21,7 +21,6 @@ If there was a reason you couldn't meet this requirement, please explain below.
 Thank you,
 Qatari Virtual Events Team"""
 
-TEST_WEEK_ID = "TEST"
 _SEVEN_DAYS = timedelta(days=7)
 
 
@@ -207,8 +206,8 @@ class CoordinatorActivityService:
                 active_claim_count=len(coordinator_claims),
             )
 
-        await self.deliver_pending_dms(is_test=False)
-        await self.process_pending_notifications(is_test=False, now=now)
+        await self.deliver_pending_dms()
+        await self.process_pending_notifications(now=now)
 
     def _configuration_ready(self) -> bool:
         missing = [
@@ -220,23 +219,6 @@ class CoordinatorActivityService:
             )
             if not value
         ]
-        if not self.config.activity_check_test_mode:
-            missing.extend(
-                name
-                for name, value in (
-                    (
-                        "EVENT_ACTIVITY_CHECK_NOTIFY_ROLE_ONE_ID",
-                        self.config.activity_check_role_one_id,
-                    ),
-                    (
-                        "EVENT_ACTIVITY_CHECK_NOTIFY_ROLE_TWO_ID",
-                        self.config.activity_check_role_two_id,
-                    ),
-                )
-                if not value
-            )
-        elif not self.config.activity_check_test_coordinator_id:
-            missing.append("EVENT_ACTIVITY_CHECK_TEST_COORDINATOR_ID")
         if missing:
             logger.error(
                 "Coordinator activity checks are disabled until configured: %s.",
@@ -245,22 +227,8 @@ class CoordinatorActivityService:
             return False
         return True
 
-    async def run_test_startup(self) -> None:
-        if not self.config.activity_check_test_mode:
-            return
-        if not self._configuration_ready():
-            return
-        await self.model.prepare_test_activity_check(
-            self.config.activity_check_test_coordinator_id,
-            self.config.activity_check_test_reset_token,
-        )
-        await self.deliver_pending_dms(is_test=True)
-        await self.process_pending_notifications(
-            is_test=True, now=self._effective_now(True)
-        )
-
-    async def deliver_pending_dms(self, *, is_test: bool) -> None:
-        for check in await self.model.pending_activity_dms(is_test=is_test):
+    async def deliver_pending_dms(self) -> None:
+        for check in await self.model.pending_activity_dms():
             check_id = check["id"]
             if not await self.model.try_start_activity_dm(check_id):
                 continue
@@ -289,12 +257,10 @@ class CoordinatorActivityService:
                 )
 
     async def process_pending_notifications(
-        self, *, is_test: bool, now: Optional[datetime] = None
+        self, *, now: Optional[datetime] = None
     ) -> None:
         now = _as_utc(now or utc_now())
         for check in await self.model.pending_activity_notifications():
-            if bool(check.get("is_test")) != is_test:
-                continue
             check_id = check["id"]
             if check.get("staff_message_status") == "pending":
                 await self._send_initial_staff_embed(check)
@@ -363,8 +329,6 @@ class CoordinatorActivityService:
                 return
             sent_at = _as_utc(check["dm_sent_at"])
             title = "Event Coordinator Activity Check"
-            if check.get("is_test"):
-                title = f"TEST — {title}"
             embed = discord.Embed(title=title, color=self.config.embed_colour)
             embed.add_field(
                 name="Sent to",
@@ -424,19 +388,16 @@ class CoordinatorActivityService:
         check["response_text"] = message.content
         check["response_received_at"] = received_at
         await self.process_pending_notifications(
-            is_test=bool(check.get("is_test")),
-            now=self._effective_now(bool(check.get("is_test"))),
+            now=received_at,
         )
         return True
 
-    def _staff_mentions(self, is_test: bool) -> tuple[str, discord.AllowedMentions]:
-        if is_test:
-            return "", discord.AllowedMentions.none()
+    def _staff_mentions(self) -> tuple[str, discord.AllowedMentions]:
         role_ids = [
             role_id
             for role_id in (
-                self.config.activity_check_role_one_id,
-                self.config.activity_check_role_two_id,
+                self.config.cmo_role_id,
+                self.config.marketing_manager_role_id,
             )
             if role_id
         ]
@@ -475,8 +436,6 @@ class CoordinatorActivityService:
                 )
                 return
             title = "Event Coordinator Activity Check — Response Received"
-            if check.get("is_test"):
-                title = f"TEST — {title}"
             received_at = _as_utc(check["response_received_at"])
             embed = discord.Embed(title=title, color=self.config.embed_colour)
             embed.add_field(
@@ -496,9 +455,7 @@ class CoordinatorActivityService:
             )
             embed.add_field(name="Status", value="Response received", inline=False)
             embed.set_footer(text=marker)
-            content, allowed_mentions = self._staff_mentions(
-                bool(check.get("is_test"))
-            )
+            content, allowed_mentions = self._staff_mentions()
             reply = await message.reply(
                 content=content or None,
                 embed=embed,
@@ -534,8 +491,6 @@ class CoordinatorActivityService:
             sent_at = _as_utc(check["dm_sent_at"])
             deadline = sent_at + _SEVEN_DAYS
             title = "Event Coordinator Activity Check — No Reply"
-            if check.get("is_test"):
-                title = f"TEST — {title}"
             embed = discord.Embed(title=title, color=self.config.embed_colour)
             embed.add_field(
                 name="Coordinator",
@@ -558,9 +513,7 @@ class CoordinatorActivityService:
                 inline=False,
             )
             embed.set_footer(text=marker)
-            content, allowed_mentions = self._staff_mentions(
-                bool(check.get("is_test"))
-            )
+            content, allowed_mentions = self._staff_mentions()
             reply = await message.reply(
                 content=content or None,
                 embed=embed,
@@ -576,11 +529,3 @@ class CoordinatorActivityService:
             logger.exception(
                 "Could not post timeout for activity check %s.", check_id
             )
-
-    def _effective_now(self, is_test: bool) -> datetime:
-        now = utc_now()
-        if is_test:
-            now += timedelta(
-                seconds=self.config.activity_check_test_clock_offset_seconds
-            )
-        return now

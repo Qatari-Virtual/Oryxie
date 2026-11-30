@@ -11,6 +11,7 @@ from services.events.config import EventsConfig
 from services.events.parser import (
     Event,
     build_announcement,
+    display_event_time,
     event_departure_datetime,
     event_time_options,
     monday_of_week,
@@ -59,6 +60,7 @@ class EventsService:
         await self.model.recover_interrupted_claim_notifications()
         for publication in await self.model.weeks_missing_threads():
             await self.ensure_week_thread(publication)
+        await self.reconcile_claim_synchronization()
 
     async def close(self) -> None:
         await self.sheets.close()
@@ -86,24 +88,16 @@ class EventsService:
         if now < reminder_at or now >= announcement_at:
             return False
 
-        role_ids = tuple(
-            dict.fromkeys(
-                role_id
-                for role_id in (
-                    self.config.activity_check_role_one_id,
-                    self.config.activity_check_role_two_id,
-                )
-                if role_id
-            )
+        role_ids = (
+            self.config.cmo_role_id,
+            self.config.marketing_manager_role_id,
         )
-        if len(role_ids) != 2:
+        if not all(role_ids):
             missing = []
-            if not self.config.activity_check_role_one_id:
-                missing.append("EVENT_ACTIVITY_CHECK_NOTIFY_ROLE_ONE_ID (CMO)")
-            if not self.config.activity_check_role_two_id:
-                missing.append(
-                    "EVENT_ACTIVITY_CHECK_NOTIFY_ROLE_TWO_ID (Marketing Manager)"
-                )
+            if not self.config.cmo_role_id:
+                missing.append("CMO_ROLE_ID")
+            if not self.config.marketing_manager_role_id:
+                missing.append("MARKETING_MANAGER_ROLE_ID")
             if not missing:
                 missing.append(
                     "distinct CMO and Marketing Manager notification role IDs"
@@ -563,8 +557,14 @@ class EventsService:
             or claim.get("active_claim") != 1
         ):
             return False
+        synchronized = await self.sync_announcement_event_lead(
+            claim["week_id"], str(claim["event_id"])
+        )
         if not claim.get("notification_message_id"):
-            return claim.get("notification_status") != "sent"
+            return (
+                synchronized
+                and claim.get("notification_status") != "sent"
+            )
 
         thread = await self._fetch_thread(claim["thread_id"])
         if thread is None:
@@ -586,7 +586,7 @@ class EventsService:
             embed=embed,
             allowed_mentions=discord.AllowedMentions.none(),
         )
-        return True
+        return synchronized
 
     async def _send_claim_notification_locked(self, claim: Dict) -> None:
         claim_id = claim["id"]
@@ -833,13 +833,21 @@ class EventsService:
             )
 
     async def sync_announcement_event_lead(
-        self, week_id: str, event_id: str
+        self,
+        week_id: str,
+        event_id: str,
+        *,
+        claimant_name: Optional[str] = None,
     ) -> bool:
         lock = self._announcement_lead_locks.setdefault(
             week_id, asyncio.Lock()
         )
         async with lock:
             try:
+                if not await self.model.is_claim_sync_pending(
+                    week_id, event_id
+                ):
+                    return True
                 publication = await self.model.get_week(week_id)
                 if (
                     not publication
@@ -880,16 +888,70 @@ class EventsService:
                     if str(event.get("event_id")) == str(event_id)
                 )
                 claim = await self.model.get_claim(week_id, event_id)
-                lead = f"<@{claim['claimed_by']}>" if claim else ""
+                if claim:
+                    lead = _clean_claimant_name(
+                        claimant_name
+                        or claim.get("claimant_name")
+                        or await self._resolve_claimant_name(claim)
+                    )
+                    if not lead:
+                        logger.error(
+                            "Could not resolve a clean display name for claimant "
+                            "%s on event %s.",
+                            claim.get("claimed_by"),
+                            event_id,
+                        )
+                        return False
+                    if not await self.model.set_week_event_lead(
+                        week_id, event_id, lead
+                    ):
+                        logger.error(
+                            "Could not persist the claimant name for event %s "
+                            "in week %s.",
+                            event_id,
+                            week_id,
+                        )
+                        return False
+                    target_event = dict(target_event)
+                    target_event["event_lead"] = lead
+                    target_event["event_time"] = (
+                        claim.get("selected_time")
+                        or claim.get("current_event_time")
+                        or target_event.get("event_time")
+                    )
+                else:
+                    lead = str(target_event.get("event_lead") or "")
+                    latest_claim = await self.model.get_latest_claim(
+                        week_id, event_id
+                    )
+                    if (
+                        latest_claim
+                        and latest_claim.get("claim_status") == "cancelled"
+                    ):
+                        target_event = dict(target_event)
+                        target_event["event_time"] = (
+                            latest_claim.get("selected_time")
+                            or target_event.get("event_time")
+                        )
 
                 week_start = publication["week_start"]
                 if isinstance(week_start, datetime):
                     week_start = week_start.date()
+                await self.sheets.update_event_cells(
+                    target_event["row_reference"],
+                    lead=lead,
+                    event_time=display_event_time(
+                        str(target_event.get("event_time") or "")
+                    ),
+                    column_map=self.config.column_map,
+                    event_name=target_event["event_name"],
+                    event_date=event_date,
+                )
                 channel = await self._verified_announcement_channel(publication)
                 message = await self._fetch_announcement_message(
                     channel, publication
                 )
-                content = _replace_announcement_event_lead(
+                content = _replace_announcement_event(
                     message.content,
                     week_start,
                     target_event,
@@ -904,20 +966,93 @@ class EventsService:
                     )
                     return False
                 if content == message.content:
-                    return True
+                    return await self._mark_claim_sync_complete(
+                        week_id, event_id
+                    )
                 await message.edit(
                     content=content,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
-                return True
-            except Exception:
+                return await self._mark_claim_sync_complete(week_id, event_id)
+            except Exception as exc:
+                try:
+                    await self.model.mark_claim_sync_failed(
+                        week_id, event_id, str(exc)
+                    )
+                except Exception:
+                    logger.exception(
+                        "Could not record synchronization failure for event "
+                        "%s in week %s.",
+                        event_id,
+                        week_id,
+                    )
                 logger.exception(
-                    "Could not synchronize the announcement Lead field for "
+                    "Could not synchronize the announcement and Sheets for "
                     "event %s in week %s.",
                     event_id,
                     week_id,
                 )
                 return False
+
+    async def _mark_claim_sync_complete(
+        self, week_id: str, event_id: str
+    ) -> bool:
+        completed = await self.model.mark_claim_sync_complete(
+            week_id, event_id
+        )
+        return completed or not await self.model.is_claim_sync_pending(
+            week_id, event_id
+        )
+
+    async def reconcile_claim_synchronization(self) -> None:
+        for record in await self.model.claim_sync_records():
+            try:
+                synchronized = await self.sync_announcement_event_lead(
+                    record["week_id"], str(record["event_id"])
+                )
+                if not synchronized:
+                    logger.warning(
+                        "External synchronization remains incomplete for event "
+                        "%s in week %s; it will be retried.",
+                        record["event_id"],
+                        record["week_id"],
+                    )
+            except Exception:
+                logger.exception(
+                    "Could not recover external synchronization for event %s "
+                    "in week %s.",
+                    record["event_id"],
+                    record["week_id"],
+                )
+
+    async def _resolve_claimant_name(self, claim: Dict) -> Optional[str]:
+        try:
+            user_id = int(claim["claimed_by"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+        guilds = list(getattr(self.bot, "guilds", ()))
+        configured_guild_id = self.config.activity_check_guild_id
+        if configured_guild_id:
+            configured_guild = self.bot.get_guild(configured_guild_id)
+            if configured_guild is not None:
+                guilds.insert(0, configured_guild)
+        for guild in guilds:
+            member = guild.get_member(user_id)
+            if member is not None:
+                return _clean_claimant_name(
+                    getattr(member, "display_name", None)
+                    or getattr(member, "name", None)
+                )
+
+        user = self.bot.get_user(user_id)
+        if user is None:
+            user = await self.bot.fetch_user(user_id)
+        return _clean_claimant_name(
+            getattr(user, "global_name", None)
+            or getattr(user, "name", None)
+            or getattr(user, "display_name", None)
+        )
 
     async def reconcile_claims_after_republish(
         self, week_id: str, events: Iterable[Event]
@@ -1016,12 +1151,9 @@ class EventsService:
         )
 
     def _claim_notification_parts(self, claim: Dict):
-        user_ids = self._claim_notification_user_ids(claim)
-        mentions = [f"<@{user_id}>" for user_id in user_ids]
-        content = " ".join(mentions)
+        content, allowed_mentions = self._claim_notification_mentions(claim)
         mention_content = content + _hidden_message_marker(claim["id"])
         embed = self._claim_notification_embed(claim)
-        allowed_mentions = self._claim_notification_allowed_mentions(user_ids)
         return mention_content, embed, allowed_mentions
 
     def _claim_notification_embed(self, claim: Dict):
@@ -1075,7 +1207,7 @@ class EventsService:
         if selected_time:
             embed.add_field(
                 name="Departure time",
-                value=selected_time[:1024],
+                value=display_event_time(selected_time)[:1024],
                 inline=True,
             )
         embed.set_footer(text=f"Claim ID: {claim['id']}")
@@ -1085,8 +1217,7 @@ class EventsService:
         event_date = claim["event_date"]
         if isinstance(event_date, datetime):
             event_date = event_date.date()
-        user_ids = self._claim_notification_user_ids(claim)
-        mentions = " ".join(f"<@{user_id}>" for user_id in user_ids)
+        mentions, allowed_mentions = self._claim_notification_mentions(claim)
         content = (
             f"{mentions} Departure time needed for **{claim['event_name']}** "
             f"on **{event_date.strftime('%d %B %Y')}**. The Event Time cell is "
@@ -1094,44 +1225,29 @@ class EventsService:
             f"departure time using `/set_event_time` with claim ID `{claim['id']}`."
         )
         content += _hidden_message_marker(claim["id"], "missing-time")
-        allowed_mentions = self._claim_notification_allowed_mentions(user_ids)
         return content, allowed_mentions
 
-    def _claim_notification_user_ids(self, claim: Dict) -> list[int]:
-        configured_users = (
-            (
-                "EVENT_CLAIM_NOTIFICATION_USER_ONE_ID",
-                self.config.claim_notification_user_one_id,
-            ),
-            (
-                "EVENT_CLAIM_NOTIFICATION_USER_TWO_ID",
-                self.config.claim_notification_user_two_id,
-            ),
-        )
-        missing = [name for name, user_id in configured_users if not user_id]
-        if missing:
-            raise RuntimeError(
-                "Claim notifications require configured Discord user IDs: "
-                + ", ".join(missing)
-            )
-        return list(
+    def _claim_notification_mentions(self, claim: Dict):
+        role_ids = list(
             dict.fromkeys(
-                [
-                    self.config.claim_notification_user_one_id,
-                    self.config.claim_notification_user_two_id,
-                    int(claim["claimed_by"]),
-                ]
+                role_id
+                for role_id in (
+                    self.config.cmo_role_id,
+                    self.config.marketing_manager_role_id,
+                )
+                if role_id
             )
         )
-
-    @staticmethod
-    def _claim_notification_allowed_mentions(user_ids: list[int]):
-        return discord.AllowedMentions(
-            users=[discord.Object(id=user_id) for user_id in user_ids],
-            roles=False,
+        user_id = int(claim["claimed_by"])
+        mentions = [f"<@&{role_id}>" for role_id in role_ids]
+        mentions.append(f"<@{user_id}>")
+        allowed_mentions = discord.AllowedMentions(
+            roles=[discord.Object(id=role_id) for role_id in role_ids],
+            users=[discord.Object(id=user_id)],
             everyone=False,
             replied_user=False,
         )
+        return " ".join(mentions), allowed_mentions
 
     def _claim_cancellation_parts(self, claim: Dict):
         event_date = claim["event_date"]
@@ -1431,8 +1547,8 @@ class EventsService:
     def _reminder_content(reminder: Dict) -> str:
         selected_time = reminder.get("selected_time")
         display_time = selected_time or "Unavailable"
-        if selected_time and not selected_time.upper().endswith("Z"):
-            display_time = f"{selected_time}Z"
+        if selected_time:
+            display_time = display_event_time(selected_time) or "Unavailable"
         event_date = reminder["event_date"]
         if isinstance(event_date, datetime):
             event_date = event_date.date()
@@ -1463,7 +1579,14 @@ def _event_record_date(row: Dict) -> date:
     return event_date
 
 
-def _replace_announcement_event_lead(
+def _clean_claimant_name(value) -> Optional[str]:
+    if value is None:
+        return None
+    clean_name = str(value).split("|", 1)[0].strip()
+    return clean_name or None
+
+
+def _replace_announcement_event(
     content: str,
     week_start: date,
     event: Dict,
@@ -1505,35 +1628,44 @@ def _replace_announcement_event_lead(
     if event_index >= len(lead_indexes):
         return None
 
-    line_index = lead_indexes[event_index]
+    lead_index = lead_indexes[event_index]
     block_start = (
         lead_indexes[event_index - 1] + 1
         if event_index
         else section_start
     )
-    actual_event_lines = [
-        line_text(lines[index])
-        for index in range(block_start, line_index)
-        if line_text(lines[index])
+    time_indexes = [
+        index
+        for index in range(block_start, lead_index)
+        if line_text(lines[index]).startswith("> Time:")
     ]
-    expected_event_lines = []
+    if len(time_indexes) != 1:
+        return None
+    time_index = time_indexes[0]
+    actual_static_lines = [
+        line_text(lines[index])
+        for index in range(block_start, lead_index)
+        if index != time_index and line_text(lines[index])
+    ]
+    expected_static_lines = []
     if event.get("event_name"):
-        expected_event_lines.append(f"> **{event['event_name']}**")
+        expected_static_lines.append(f"> **{event['event_name']}**")
     if event.get("route"):
-        expected_event_lines.append(f"> {event['route']}")
+        expected_static_lines.append(f"> {event['route']}")
     if event.get("aircraft"):
-        expected_event_lines.append(
+        expected_static_lines.append(
             f"> Aircraft/Livery: {event['aircraft']}"
         )
-    expected_event_lines.append(
-        f"> Time: {event.get('event_time') or ''}".rstrip()
-    )
-    if actual_event_lines != expected_event_lines:
+    if actual_static_lines != expected_static_lines:
         return None
 
-    original_line = lines[line_index]
-    line_ending = original_line[len(original_line.rstrip("\r\n")):]
-    lines[line_index] = f"Lead: {lead}{line_ending}"
+    for line_index, text in (
+        (time_index, f"> Time: {display_event_time(str(event.get('event_time') or ''))}"),
+        (lead_index, f"Lead: {lead}"),
+    ):
+        original_line = lines[line_index]
+        line_ending = original_line[len(original_line.rstrip("\r\n")):]
+        lines[line_index] = f"{text}{line_ending}"
     return "".join(lines)
 
 

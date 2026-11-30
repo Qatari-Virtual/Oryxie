@@ -5,6 +5,9 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+CMO_ROLE_ID = 1576380018970337310
+MARKETING_MANAGER_ROLE_ID = 1502335189194506291
+
 
 def _configured_id(name: str, default: int = 0) -> int:
     value = os.getenv(name)
@@ -39,13 +42,6 @@ def _embed_colour() -> int:
     return colour
 
 
-def _configured_bool(name: str, default: bool = False) -> bool:
-    value = os.getenv(name)
-    if value is None:
-        return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
-
-
 @dataclass(frozen=True)
 class EventsConfig:
     sheet_id: str
@@ -61,25 +57,12 @@ class EventsConfig:
     column_map: dict[str, int]
     embed_colour: int
     activity_check_channel_id: int = 0
-    activity_check_role_one_id: int = 0
-    activity_check_role_two_id: int = 0
     activity_check_guild_id: int = 0
-    activity_check_test_mode: bool = False
-    activity_check_test_coordinator_id: int = 0
-    activity_check_test_reset_token: str = ""
-    activity_check_test_clock_offset_seconds: int = 0
-    claim_notification_user_one_id: int = 0
-    claim_notification_user_two_id: int = 0
+    cmo_role_id: int = CMO_ROLE_ID
+    marketing_manager_role_id: int = MARKETING_MANAGER_ROLE_ID
 
     @classmethod
     def from_env(cls) -> "EventsConfig":
-        test_clock_offset = int(
-            os.getenv("EVENT_ACTIVITY_CHECK_TEST_CLOCK_OFFSET_SECONDS", "0")
-        )
-        if test_clock_offset < 0:
-            raise ValueError(
-                "EVENT_ACTIVITY_CHECK_TEST_CLOCK_OFFSET_SECONDS cannot be negative."
-            )
         return cls(
             sheet_id=os.getenv(
                 "EVENTS_GOOGLE_SHEET_ID",
@@ -114,30 +97,10 @@ class EventsConfig:
             activity_check_channel_id=_configured_id(
                 "EVENT_ACTIVITY_CHECK_CHANNEL_ID"
             ),
-            activity_check_role_one_id=_configured_id(
-                "EVENT_ACTIVITY_CHECK_NOTIFY_ROLE_ONE_ID"
-            ),
-            activity_check_role_two_id=_configured_id(
-                "EVENT_ACTIVITY_CHECK_NOTIFY_ROLE_TWO_ID"
-            ),
             activity_check_guild_id=_configured_id(
                 "EVENT_ACTIVITY_CHECK_GUILD_ID",
                 _configured_id("GUILD_ID"),
             ),
-            activity_check_test_mode=_configured_bool(
-                "EVENT_ACTIVITY_CHECK_TEST_MODE"
-            ),
-            activity_check_test_coordinator_id=_configured_id(
-                "EVENT_ACTIVITY_CHECK_TEST_COORDINATOR_ID"
-            ),
-            activity_check_test_reset_token=os.getenv(
-                "EVENT_ACTIVITY_CHECK_TEST_RESET_TOKEN", ""
-            ).strip(),
-            activity_check_test_clock_offset_seconds=test_clock_offset,
-            claim_notification_user_one_id=_configured_id(
-                "EVENT_CLAIM_NOTIFICATION_USER_ONE_ID"
-            ),
-            claim_notification_user_two_id=_configured_id(
-                "EVENT_CLAIM_NOTIFICATION_USER_TWO_ID"
-            ),
+            cmo_role_id=CMO_ROLE_ID,
+            marketing_manager_role_id=MARKETING_MANAGER_ROLE_ID,
         )
