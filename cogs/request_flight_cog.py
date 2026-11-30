@@ -542,7 +542,7 @@ def _connected_routes(first, second):
     return bool(destination and origin and destination == origin)
 
 
-def _build_connected_route_chain(
+def _build_connected_route_chains(
     schedules,
     start_index,
     hub_icao,
@@ -550,11 +550,10 @@ def _build_connected_route_chain(
     max_routes=6,
 ):
     """
-    Build a consecutive chain of unassigned routes that ends at the airline hub or
-    returns to base, capped at a maximum of 3 round trips (or 6 legs/routes).
+    Build consecutive chain options of unassigned routes that end at the airline hub
+    or return to base, yielding options for 1, 2, or up to max_round_trips (max 6 legs).
 
-    The chain is rejected if a route is assigned, completed, cancelled, missing
-    airport codes, or disconnected from the previous route.
+    Returns a list of valid chains: [chain_1_rt, chain_2_rt, chain_3_rt].
     """
     if start_index < 0 or start_index >= len(schedules):
         return []
@@ -568,6 +567,7 @@ def _build_connected_route_chain(
             if hub
         }
     routes = []
+    chains = []
     previous = None
     start_origin = str(
         _get(schedules[start_index], "origin_icao", "") or ""
@@ -579,7 +579,7 @@ def _build_connected_route_chain(
             break
 
         if _is_unavailable_status(route) or (_get(route, "crew", []) or []):
-            return []
+            break
 
         origin = str(
             _get(route, "origin_icao", "") or ""
@@ -589,10 +589,10 @@ def _build_connected_route_chain(
         ).strip().upper()
 
         if not origin or not destination:
-            return []
+            break
 
         if previous is not None and not _connected_routes(previous, route):
-            return []
+            break
 
         routes.append(route)
 
@@ -610,17 +610,35 @@ def _build_connected_route_chain(
 
         if is_round_trip_end:
             completed_round_trips += 1
+            chains.append(list(routes))
             if completed_round_trips >= max_round_trips or len(routes) >= max_routes:
-                return routes
+                break
 
         previous = route
 
-    if routes:
+    if not chains and routes:
         final_dest = str(_get(routes[-1], "destination_icao", "") or "").strip().upper()
         if final_dest in hubs or final_dest == start_origin or len(routes) % 2 == 0:
-            return routes
+            chains.append(list(routes))
 
-    return []
+    return chains
+
+
+def _build_connected_route_chain(
+    schedules,
+    start_index,
+    hub_icao,
+    max_round_trips=3,
+    max_routes=6,
+):
+    chains = _build_connected_route_chains(
+        schedules,
+        start_index,
+        hub_icao,
+        max_round_trips=max_round_trips,
+        max_routes=max_routes,
+    )
+    return chains[-1] if chains else []
 
 
 def _route_ids(routes):
@@ -905,28 +923,40 @@ class RouteStartSelect(discord.ui.Select):
         page_items = choices[page * 25:(page + 1) * 25]
         options = []
 
+        is_cargo = is_cargo_registration(_registration(aircraft))
         for start_index, routes in page_items:
-            route_kind = (
-                f"{len(routes)} cargo leg(s) · "
-                if is_cargo_registration(_registration(aircraft))
-                else (
-                    f"{len(routes)} route(s) · "
-                    f"Returns to one of {_aircraft_hub(aircraft)} · "
+            num_legs = len(routes)
+            if is_cargo:
+                prefix = f"{num_legs} cargo leg(s) · "
+            else:
+                num_rt = num_legs // 2 if num_legs % 2 == 0 else None
+                rt_desc = (
+                    f"{num_rt} round trip{'s' if num_rt > 1 else ''}"
+                    if num_rt
+                    else f"{num_legs} leg{'s' if num_legs > 1 else ''}"
                 )
-            )
+                prefix = f"{rt_desc} ({num_legs} legs) · "
+
+            label = _route_option_label_chain(routes)
+            if not is_cargo and num_legs % 2 == 0:
+                num_rt = num_legs // 2
+                tag = f"[{num_rt} RT] "
+                if not label.startswith("["):
+                    label = f"{tag}{label}"
+
             options.append(
                 discord.SelectOption(
-                    label=_route_option_label_chain(routes),
+                    label=label[:100],
                     description=(
-                        route_kind + _route_chain_description(routes)
+                        prefix + _route_chain_description(routes)
                     )[:100],
-                    value=str(start_index),
+                    value=f"{start_index}:{len(routes)}",
                 )
             )
 
         super().__init__(
             placeholder=(
-                f"Choose your starting route "
+                f"Choose your route "
                 f"(page {page + 1}/{max(1, (len(choices) + 24) // 25)})…"
             ),
             min_values=1,
@@ -942,9 +972,23 @@ class RouteStartSelect(discord.ui.Select):
             )
             return
 
-        try:
-            start_index = int(self.values[0])
-        except (TypeError, ValueError):
+        val = str(self.values[0])
+        start_index = -1
+        leg_count = None
+        if ":" in val:
+            parts = val.split(":", 1)
+            try:
+                start_index = int(parts[0])
+                leg_count = int(parts[1])
+            except (TypeError, ValueError):
+                pass
+        else:
+            try:
+                start_index = int(val)
+            except (TypeError, ValueError):
+                pass
+
+        if start_index < 0:
             await interaction.response.send_message(
                 "Invalid route selection. Run `/request-flight` again.",
                 ephemeral=True,
@@ -956,6 +1000,7 @@ class RouteStartSelect(discord.ui.Select):
                 routes
                 for index, routes in self.choices
                 if index == start_index
+                and (leg_count is None or len(routes) == leg_count)
             ),
             None,
         )
@@ -1425,20 +1470,27 @@ class ClaimRouteView(discord.ui.View):
                     -1,
                 )
 
-                current_routes = (
-                    _build_cargo_route_chain(schedules, start_index)
+                valid_chains = (
+                    [_build_cargo_route_chain(schedules, start_index)]
                     if cargo_aircraft
-                    else _build_connected_route_chain(
+                    else _build_connected_route_chains(
                         schedules,
                         start_index,
                         hubs,
                     )
                 )
 
-                if (
-                    not current_routes
-                    or _route_ids(current_routes) != _route_ids(self.routes_to_assign)
-                ):
+                target_ids = _route_ids(self.routes_to_assign)
+                matched_chain = next(
+                    (
+                        chain
+                        for chain in valid_chains
+                        if _route_ids(chain) == target_ids
+                    ),
+                    None,
+                )
+
+                if not matched_chain:
                     if cargo_aircraft:
                         changed_route_message = (
                             "The selected cargo legs changed or are no longer "
@@ -1760,7 +1812,8 @@ class ClaimRouteView(discord.ui.View):
                 )
                 + f"\n{leg_blocks}\n\n"
                 + f"Schedule: {schedule_order_note}\n\n"
-                + f"**Rules**\n{FLIGHT_RULES}"
+
+                + f"**Rules**\n{FLIGHT_RULES}"
             )
 
             dm_sent = False
@@ -2611,18 +2664,21 @@ class RequestFlightCog(commands.Cog):
                 ):
                     continue
 
-                chain = (
-                    _build_cargo_route_chain(schedules, index)
+                chains = (
+                    [_build_cargo_route_chain(schedules, index)]
                     if cargo_aircraft
-                    else _build_connected_route_chain(schedules, index, hubs)
+                    else _build_connected_route_chains(schedules, index, hubs)
                 )
+                chains = [c for c in chains if c]
 
-                if chain:
-                    choices.append((index, chain))
+                if chains:
+                    for chain in chains:
+                        choices.append((index, chain))
                     seen_start_routes.add(route_key)
+                    longest_chain = max(chains, key=len)
                     included_route_ids.update(
                         str(_get(chain_route, "id"))
-                        for chain_route in chain
+                        for chain_route in longest_chain
                         if _get(chain_route, "id") not in (None, "")
                     )
 
@@ -2785,17 +2841,27 @@ class RequestFlightCog(commands.Cog):
                 )
                 return
 
-            current_chain = (
-                _build_cargo_route_chain(schedules, start_index)
+            valid_chains = (
+                [_build_cargo_route_chain(schedules, start_index)]
                 if cargo_aircraft
-                else _build_connected_route_chain(
+                else _build_connected_route_chains(
                     schedules,
                     start_index,
                     hubs,
                 )
             )
 
-            if not current_chain or _route_ids(current_chain) != _route_ids(routes):
+            target_ids = _route_ids(routes)
+            matched_chain = next(
+                (
+                    chain
+                    for chain in valid_chains
+                    if _route_ids(chain) == target_ids
+                ),
+                None,
+            )
+
+            if not matched_chain:
                 await interaction.response.send_message(
                     "The selected route chain is no longer valid. Please choose a route again.",
                     ephemeral=True,
