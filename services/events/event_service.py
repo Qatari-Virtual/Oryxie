@@ -9,6 +9,19 @@ import discord
 
 from api.google_sheets_events import GoogleSheetsEventsClient
 from services.events.config import EventsConfig
+from services.events.formatting import (
+    build_claim_cancellation_parts,
+    build_claim_notification_embed,
+    build_claim_notification_mentions,
+    build_missing_time_request_parts,
+    build_reminder_content,
+    clean_claimant_name as _clean_claimant_name,
+    event_from_record as _event_from_record,
+    event_record_date as _event_record_date,
+    hidden_message_marker as _hidden_message_marker,
+    hidden_text_marker as _hidden_text_marker,
+    replace_announcement_event as _replace_announcement_event,
+)
 from services.events.parser import (
     Event,
     build_announcement,
@@ -287,6 +300,8 @@ class EventsService:
             replied_user=False,
         )
         await channel.send(content, allowed_mentions=allowed_mentions)
+        if len(self._sent_saturday_reminders) >= 16:
+            self._sent_saturday_reminders.clear()
         self._sent_saturday_reminders.add(week_id)
         return True
 
@@ -1767,134 +1782,16 @@ class EventsService:
         return mention_content, embed, allowed_mentions
 
     def _claim_notification_embed(self, claim: Dict):
-        selected_time = claim.get("selected_time")
-        event_date = claim["event_date"]
-        if isinstance(event_date, datetime):
-            event_date = event_date.date()
-        reminder_at = claim.get("reminder_at")
-        if not selected_time:
-            description = (
-                "The departure time is missing. The bot will not schedule a reminder "
-                "until the Event Coordinator confirms a time."
-            )
-        elif reminder_at:
-            description = (
-                "The bot will remind the claimant 1 hour before departure."
-            )
-        else:
-            description = (
-                "The departure time is set, but the one-hour reminder time has passed; "
-                "no reminder will be scheduled."
-            )
-        embed = discord.Embed(
-            title="Event claimed",
-            description=description,
-            color=self.config.embed_colour,
-        )
-        embed.add_field(
-            name="Event name",
-            value=claim["event_name"][:1024],
-            inline=False,
-        )
-        embed.add_field(
-            name="Event date",
-            value=event_date.strftime("%d %B %Y"),
-            inline=True,
-        )
-        if claim.get("route"):
-            embed.add_field(name="Route", value=claim["route"][:1024], inline=True)
-        if claim.get("aircraft"):
-            embed.add_field(
-                name="Aircraft/Livery",
-                value=claim["aircraft"][:1024],
-                inline=True,
-            )
-        embed.add_field(
-            name="Lead",
-            value=f"<@{claim['claimed_by']}>",
-            inline=True,
-        )
-        if selected_time:
-            embed.add_field(
-                name="Departure time",
-                value=display_event_time(selected_time)[:1024],
-                inline=True,
-            )
-        embed.set_footer(text=f"Claim ID: {claim['id']}")
-        return embed
+        return build_claim_notification_embed(self.config, claim)
 
     def _missing_time_request_parts(self, claim: Dict):
-        event_date = claim["event_date"]
-        if isinstance(event_date, datetime):
-            event_date = event_date.date()
-        mentions, allowed_mentions = self._claim_notification_mentions(claim)
-        content = (
-            f"{mentions} Departure time needed for **{claim['event_name']}** "
-            f"on **{event_date.strftime('%d %B %Y')}**. The Event Time cell is "
-            "blank or has no valid Zulu time in Google Sheets. Please confirm the "
-            f"departure time using `/set_event_time` with claim ID `{claim['id']}`."
-        )
-        content += _hidden_message_marker(claim["id"], "missing-time")
-        return content, allowed_mentions
+        return build_missing_time_request_parts(self.config, claim)
 
     def _claim_notification_mentions(self, claim: Dict):
-        role_ids = list(
-            dict.fromkeys(
-                role_id
-                for role_id in (
-                    self.config.cmo_role_id,
-                    self.config.marketing_manager_role_id,
-                )
-                if role_id
-            )
-        )
-        user_id = int(claim["claimed_by"])
-        mentions = [f"<@&{role_id}>" for role_id in role_ids]
-        mentions.append(f"Lead: <@{user_id}>")
-        allowed_mentions = discord.AllowedMentions(
-            roles=[discord.Object(id=role_id) for role_id in role_ids],
-            users=[discord.Object(id=user_id)],
-            everyone=False,
-            replied_user=False,
-        )
-        return " ".join(mentions), allowed_mentions
+        return build_claim_notification_mentions(self.config, claim)
 
     def _claim_cancellation_parts(self, claim: Dict):
-        event_date = claim["event_date"]
-        if isinstance(event_date, datetime):
-            event_date = event_date.date()
-        actor_id = int(claim["cancelled_by"])
-        coordinator_id = self.config.coordinator_role_id
-        role_mention = f"<@&{coordinator_id}> " if coordinator_id else ""
-        content = (
-            f"{role_mention}**Event Claim Cancelled**\n\n"
-            f"<@{actor_id}> cancelled the claim for **{claim['event_name']}** "
-            f"on **{event_date.strftime('%d %B %Y')}**.\n\n"
-            "This event is now available for another staff member to claim."
-        )
-        role_ids = [coordinator_id] if coordinator_id else []
-        departure = event_departure_datetime(
-            event_date, claim.get("selected_time") or ""
-        )
-        if departure is None:
-            content += "\n\nDeparture time is not set."
-        else:
-            departure_timestamp = int(
-                departure.astimezone(timezone.utc).timestamp()
-            )
-            content += (
-                f"\n\nDeparture: <t:{departure_timestamp}:F> "
-                f"(<t:{departure_timestamp}:R>)"
-            )
-        content += "\nDeparture time: Can still be changed in the Google Sheet."
-        content += _hidden_message_marker(claim["id"], "cancellation")
-        allowed_mentions = discord.AllowedMentions(
-            users=[discord.Object(id=actor_id)],
-            roles=[discord.Object(id=role_id) for role_id in role_ids] or False,
-            everyone=False,
-            replied_user=False,
-        )
-        return content, allowed_mentions
+        return build_claim_cancellation_parts(self.config, claim)
 
     async def _announcement_channel(self):
         channel_id = self.config.announcement_channel_id
@@ -2138,21 +2035,7 @@ class EventsService:
         )
     @staticmethod
     def _reminder_content(reminder: Dict) -> str:
-        selected_time = reminder.get("selected_time")
-        display_time = selected_time or "Unavailable"
-        if selected_time:
-            display_time = display_event_time(selected_time) or "Unavailable"
-        event_date = reminder["event_date"]
-        if isinstance(event_date, datetime):
-            event_date = event_date.date()
-        content = (
-            f"<@{reminder['claimed_by']}>\n\n"
-            "Your event is starting in 1 hour!\n\n"
-            "Please start preparing for your event.\n\n"
-            f"Event: {reminder['event_name']}\n"
-            f"Departure: {display_time}"
-        )
-        return content + _hidden_message_marker(reminder["id"])
+        return build_reminder_content(reminder)
 
 
 def reminder_time_for(event_date: date, selected_time: Optional[str]) -> Optional[datetime]:
@@ -2165,137 +2048,7 @@ def reminder_time_for(event_date: date, selected_time: Optional[str]) -> Optiona
     return reminder_at if reminder_at > utc_now() else None
 
 
-def _event_record_date(row: Dict) -> date:
-    event_date = row["event_date"]
-    if isinstance(event_date, datetime):
-        return event_date.date()
-    return event_date
-
-
-def _clean_claimant_name(value) -> Optional[str]:
-    if value is None:
-        return None
-    clean_name = str(value).split("|", 1)[0].strip()
-    return clean_name or None
-
-
-def _replace_announcement_event(
-    content: str,
-    week_start: date,
-    event: Dict,
-    event_index: int,
-    lead: str,
-) -> Optional[str]:
-    lines = content.splitlines(keepends=True)
-    event_date = _event_record_date(event)
-    day_headings = {
-        f"**{(week_start + timedelta(days=offset)).strftime('%A %d/%m')}**"
-        for offset in range(7)
-    }
-
-    def line_text(line: str) -> str:
-        return line.rstrip("\r\n").rstrip()
-
-    heading = f"**{event_date.strftime('%A %d/%m')}**"
-    heading_indexes = [
-        index for index, line in enumerate(lines)
-        if line_text(line) in day_headings
-    ]
-    matching_headings = [
-        index for index in heading_indexes
-        if line_text(lines[index]) == heading
-    ]
-    if len(matching_headings) != 1:
-        return None
-
-    section_start = matching_headings[0] + 1
-    section_end = next(
-        (index for index in heading_indexes if index > section_start),
-        len(lines),
-    )
-    lead_indexes = [
-        index
-        for index in range(section_start, section_end)
-        if line_text(lines[index]).startswith("Lead:")
-    ]
-    if event_index >= len(lead_indexes):
-        return None
-
-    lead_index = lead_indexes[event_index]
-    block_start = (
-        lead_indexes[event_index - 1] + 1
-        if event_index
-        else section_start
-    )
-    time_indexes = [
-        index
-        for index in range(block_start, lead_index)
-        if line_text(lines[index]).startswith("> Time:")
-    ]
-    if len(time_indexes) != 1:
-        return None
-    time_index = time_indexes[0]
-    actual_static_lines = [
-        line_text(lines[index])
-        for index in range(block_start, lead_index)
-        if index != time_index and line_text(lines[index])
-    ]
-    expected_static_lines = []
-    if event.get("event_name"):
-        expected_static_lines.append(f"> **{event['event_name']}**")
-    if event.get("route"):
-        expected_static_lines.append(f"> {event['route']}")
-    if event.get("aircraft"):
-        expected_static_lines.append(
-            f"> Aircraft/Livery: {event['aircraft']}"
-        )
-    if actual_static_lines != expected_static_lines:
-        return None
-
-    for line_index, text in (
-        (time_index, f"> Time: {display_event_time(str(event.get('event_time') or ''))}"),
-        (lead_index, f"Lead: {lead}"),
-    ):
-        original_line = lines[line_index]
-        line_ending = original_line[len(original_line.rstrip("\r\n")):]
-        lines[line_index] = f"{text}{line_ending}"
-    return "".join(lines)
-
-
-def _event_from_record(row: Dict) -> Event:
-    event_date = row["event_date"]
-    if isinstance(event_date, datetime):
-        event_date = event_date.date()
-    return Event(
-        event_id=row["event_id"],
-        row_reference=row["row_reference"],
-        name=row["event_name"],
-        event_date=event_date,
-        route=row.get("route") or "",
-        aircraft=row.get("aircraft") or "",
-        event_time=row.get("event_time") or "",
-        lead=row.get("event_lead") or "",
-        description=row.get("description") or "",
-    )
-
-
 def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
-
-
-def _hidden_text_marker(marker_input: str) -> str:
-    digest = hashlib.sha256(marker_input.encode("ascii")).digest()[:8]
-    return "\u2063" + "".join(
-        chr(0xFE00 + nibble)
-        for byte in digest
-        for nibble in (byte >> 4, byte & 0x0F)
-    )
-
-
-def _hidden_message_marker(claim_id: int, purpose: str = "claim") -> str:
-    marker_input = (
-        str(claim_id) if purpose == "claim" else f"{purpose}:{claim_id}"
-    )
-    return _hidden_text_marker(marker_input)
