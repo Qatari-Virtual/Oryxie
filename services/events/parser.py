@@ -142,6 +142,16 @@ def event_departure_datetime(event_date: date, selected_time: str) -> Optional[d
     return datetime.combine(event_date, time(hour, minute), tzinfo=UTC)
 
 
+def is_event_past(event_date: date, event_time: str, now: datetime) -> bool:
+    now_utc = now.astimezone(UTC)
+    if event_date < now_utc.date():
+        return True
+    if event_date > now_utc.date():
+        return False
+    departure = event_departure_datetime(event_date, event_time)
+    return departure is not None and departure <= now_utc
+
+
 def parse_tab_month(tab_name: str) -> Optional[tuple[int, int]]:
     month_match = _MONTH_PATTERN.search(tab_name or "")
     year_match = re.search(r"\b(20\d{2})\b", tab_name or "")

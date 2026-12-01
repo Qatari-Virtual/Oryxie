@@ -2,7 +2,7 @@ import asyncio
 import logging
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Sequence
+from typing import Dict, List, Sequence, Union
 from urllib.parse import quote
 
 import aiohttp
@@ -20,6 +20,10 @@ from services.events.parser import (
 logger = logging.getLogger(__name__)
 _SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets"
 _SHEETS_API = "https://sheets.googleapis.com/v4/spreadsheets"
+
+
+class GoogleSheetsSyncConflictError(RuntimeError):
+    """Raised when a queued sync no longer matches the saved Sheets snapshot."""
 
 
 class GoogleSheetsEventsClient:
@@ -88,6 +92,8 @@ class GoogleSheetsEventsClient:
         *,
         lead: str,
         event_time: str,
+        expected_lead: Union[str, Sequence[str]],
+        expected_event_time: Union[str, Sequence[str]],
         column_map: dict[str, int],
         event_name: str,
         event_date: date,
@@ -137,38 +143,136 @@ class GoogleSheetsEventsClient:
                 f"Google Sheets row {row_reference!r} no longer matches the "
                 "saved event; no cells were changed."
             )
+        desired_values = {"lead": lead, "time": event_time}
+        expected_values = {
+            "lead": (
+                (expected_lead,)
+                if isinstance(expected_lead, str)
+                else tuple(dict.fromkeys(expected_lead))
+            ),
+            "time": (
+                (expected_event_time,)
+                if isinstance(expected_event_time, str)
+                else tuple(dict.fromkeys(expected_event_time))
+            ),
+        }
         updates = []
-        for field, value in (("lead", lead), ("time", event_time)):
+        for field, value in desired_values.items():
             column_index = columns[field]
             if column_index < 0:
                 raise ValueError(
                     f"Google Sheets is missing a configured {field} column."
                 )
-            if _cell(target_row, column_index) == value:
+            current_value = _cell(target_row, column_index)
+            if current_value == value:
                 continue
-            column_name = _column_name(column_index)
-            escaped_tab = tab_name.replace("'", "''")
+            accepted_values = expected_values[field]
+            if current_value not in accepted_values:
+                raise GoogleSheetsSyncConflictError(
+                    f"Google Sheets {field} cell for {row_reference!r} changed "
+                    "since the saved event snapshot; no cells were changed."
+                )
             updates.append(
                 {
-                    "range": f"'{escaped_tab}'!{column_name}{row_number}",
-                    "values": [[value]],
+                    "field": field,
+                    "column_index": column_index,
+                    "expected": current_value,
+                    "desired": value,
                 }
             )
 
-        if not updates:
-            return False
-        url = f"{_SHEETS_API}/{self.spreadsheet_id}/values:batchUpdate"
-        async with session.post(
-            url,
-            headers=headers,
-            params={"valueInputOption": "RAW"},
-            json={"data": updates},
-        ) as response:
-            await self._raise_for_google_error(response)
-            await response.json()
+        if updates:
+            sheet_id = await self._get_sheet_id(session, headers, tab_name)
+            requests = []
+            for update in updates:
+                expected_is_blank = update["expected"] == ""
+                requests.append(
+                    {
+                        "findReplace": {
+                            "find": (
+                                "^$"
+                                if expected_is_blank
+                                else update["expected"]
+                            ),
+                            "replacement": update["desired"],
+                            "matchCase": True,
+                            "matchEntireCell": True,
+                            "searchByRegex": expected_is_blank,
+                            "includeFormulas": False,
+                            "range": {
+                                "sheetId": sheet_id,
+                                "startRowIndex": row_number - 1,
+                                "endRowIndex": row_number,
+                                "startColumnIndex": update["column_index"],
+                                "endColumnIndex": update["column_index"] + 1,
+                            },
+                        },
+                    }
+                )
+            url = f"{_SHEETS_API}/{self.spreadsheet_id}:batchUpdate"
+            async with session.post(
+                url,
+                headers=headers,
+                json={"requests": requests},
+            ) as response:
+                await self._raise_for_google_error(response)
+                payload = await response.json()
+
+            replies = payload.get("replies", [])
+            if len(replies) != len(updates):
+                raise RuntimeError(
+                    "Google Sheets did not return results for every conditional "
+                    "event-cell update."
+                )
+        latest_rows = await self._get_tab_values(session, headers, tab_name)
+        latest_row = (
+            latest_rows[row_number - 1]
+            if row_number <= len(latest_rows)
+            else ()
+        )
+        latest_name = _cell(latest_row, columns["name"])
+        latest_date = _parse_event_date(
+            _cell(latest_row, columns["date"]), month[0], month[1]
+        )
+        if (
+            latest_name.casefold() != event_name.strip().casefold()
+            or latest_date != event_date
+        ):
+            raise GoogleSheetsSyncConflictError(
+                f"Google Sheets row {row_reference!r} changed identity during "
+                "synchronization; the queued update remains pending."
+            )
+        for field, desired_value in desired_values.items():
+            if _cell(latest_row, columns[field]) != desired_value:
+                raise GoogleSheetsSyncConflictError(
+                    f"Google Sheets {field} cell for {row_reference!r} changed "
+                    "during synchronization; the queued update remains pending."
+                )
         self.last_success_at = datetime.now(timezone.utc)
         self.last_error = None
-        return True
+        return bool(updates)
+
+    async def _get_sheet_id(
+        self,
+        session: aiohttp.ClientSession,
+        headers: dict,
+        tab_name: str,
+    ) -> int:
+        url = f"{_SHEETS_API}/{self.spreadsheet_id}"
+        async with session.get(
+            url,
+            headers=headers,
+            params={"fields": "sheets.properties(sheetId,title)"},
+        ) as response:
+            await self._raise_for_google_error(response)
+            payload = await response.json()
+        for sheet in payload.get("sheets", []):
+            properties = sheet.get("properties", {})
+            if properties.get("title") == tab_name:
+                return int(properties["sheetId"])
+        raise ValueError(
+            f"Google Sheets worksheet {tab_name!r} no longer exists."
+        )
 
     def _get_credentials(self):
         if self._credentials is None:
@@ -226,14 +330,3 @@ class GoogleSheetsEventsClient:
         except (aiohttp.ContentTypeError, ValueError):
             message = "Google Sheets request failed."
         raise RuntimeError(f"Google Sheets API error ({response.status}): {message}")
-
-
-def _column_name(index: int) -> str:
-    if index < 0:
-        raise ValueError("Google Sheets column indexes cannot be negative.")
-    value = index + 1
-    letters = ""
-    while value:
-        value, remainder = divmod(value - 1, 26)
-        letters = chr(ord("A") + remainder) + letters
-    return letters

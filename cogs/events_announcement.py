@@ -22,13 +22,15 @@ class EventsAnnouncementCog(commands.Cog):
         self._initialization_lock = asyncio.Lock()
         self._initialized = False
         self.sunday_publisher.start()
-        self.saturday_blank_schedule_reminder.start()
+        self.saturday_blank_schedule_check.start()
+        self.saturday_publication_reminder.start()
         self.recovery_worker.start()
         self.reminder_worker.start()
 
     def cog_unload(self):
         self.sunday_publisher.cancel()
-        self.saturday_blank_schedule_reminder.cancel()
+        self.saturday_blank_schedule_check.cancel()
+        self.saturday_publication_reminder.cancel()
         self.recovery_worker.cancel()
         self.reminder_worker.cancel()
 
@@ -63,8 +65,8 @@ class EventsAnnouncementCog(commands.Cog):
         if await self._initialize():
             await self._catch_up()
 
-    @tasks.loop(time=time(hour=16, minute=0, tzinfo=timezone.utc))
-    async def saturday_blank_schedule_reminder(self):
+    @tasks.loop(time=time(hour=11, minute=0, tzinfo=timezone.utc))
+    async def saturday_blank_schedule_check(self):
         now = utc_now()
         if now.weekday() != 5:
             return
@@ -73,10 +75,27 @@ class EventsAnnouncementCog(commands.Cog):
         try:
             await self.service.send_blank_schedule_reminder_if_due(now)
         except Exception:
-            logger.exception("The scheduled blank-schedule reminder failed.")
+            logger.exception("The scheduled blank-schedule check failed.")
 
-    @saturday_blank_schedule_reminder.before_loop
-    async def before_saturday_blank_schedule_reminder(self):
+    @saturday_blank_schedule_check.before_loop
+    async def before_saturday_blank_schedule_check(self):
+        await self.bot.wait_until_ready()
+        await self._initialize()
+
+    @tasks.loop(time=time(hour=16, minute=0, tzinfo=timezone.utc))
+    async def saturday_publication_reminder(self):
+        now = utc_now()
+        if now.weekday() != 5:
+            return
+        if not await self._initialize():
+            return
+        try:
+            await self.service.send_saturday_publication_reminder_if_due(now)
+        except Exception:
+            logger.exception("The scheduled Saturday 24-hour reminder failed.")
+
+    @saturday_publication_reminder.before_loop
+    async def before_saturday_publication_reminder(self):
         await self.bot.wait_until_ready()
         await self._initialize()
 
@@ -88,6 +107,7 @@ class EventsAnnouncementCog(commands.Cog):
         try:
             await self.service.reconcile_claim_synchronization()
             await self.service.send_blank_schedule_reminder_if_due()
+            await self.service.send_saturday_publication_reminder_if_due()
             await self.service.repair_missing_threads()
             await self.service.deliver_pending_claim_notifications()
         except Exception:

@@ -54,6 +54,8 @@ class ForceSendConfirmation(discord.ui.View):
         week_start: date,
         republish: bool,
         replace_deleted: bool = False,
+        expected_status: str | None = None,
+        expected_message_id: str | None = None,
     ):
         super().__init__(timeout=120)
         self.cog = cog
@@ -61,6 +63,8 @@ class ForceSendConfirmation(discord.ui.View):
         self.week_start = week_start
         self.republish = republish
         self.replace_deleted = replace_deleted
+        self.expected_status = expected_status
+        self.expected_message_id = expected_message_id
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.actor_id or not _is_manager(
@@ -89,6 +93,26 @@ class ForceSendConfirmation(discord.ui.View):
             self.stop()
             return
         try:
+            current_pub = await self.cog.model.get_week(
+                week_identifier(self.week_start)
+            )
+            current_status = current_pub.get("status") if current_pub else None
+            current_message_id = (
+                str(current_pub["message_id"])
+                if current_pub and current_pub.get("message_id")
+                else None
+            )
+            if (current_status, current_message_id) != (
+                self.expected_status,
+                self.expected_message_id,
+            ):
+                await interaction.followup.send(
+                    "The publication state changed while you were confirming. "
+                    "Please reopen `/force_send_events`.",
+                    ephemeral=True,
+                )
+                self.stop()
+                return
             result = await self.cog.service.force_send(
                 self.week_start,
                 self.actor_id,
@@ -103,6 +127,7 @@ class ForceSendConfirmation(discord.ui.View):
                 self.actor_id,
             )
             await interaction.followup.send(str(exc), ephemeral=True)
+            self.stop()
             return
         except Exception:
             logger.exception(
@@ -114,6 +139,7 @@ class ForceSendConfirmation(discord.ui.View):
                 "The force-send failed. Check the bot logs; no success was recorded.",
                 ephemeral=True,
             )
+            self.stop()
             return
         responses = {
             "published": "The weekly event announcement and thread were published.",
@@ -374,6 +400,12 @@ class EventManagementCog(commands.Cog):
             week_start,
             republish,
             replace_deleted,
+            expected_status=publication.get("status") if publication else None,
+            expected_message_id=(
+                str(publication["message_id"])
+                if publication and publication.get("message_id")
+                else None
+            ),
         )
         await interaction.followup.send(
             f"Confirm that you want to {action} for **{_date_range(week_start)}**. "
@@ -453,18 +485,6 @@ class EventManagementCog(commands.Cog):
         else:
             sheets_status = "Configured; not yet retrieved"
 
-        embed = discord.Embed(
-            title="Weekly Events Status",
-            description=f"**Week:** {_date_range(week_start)}",
-            color=self.config.embed_colour,
-        )
-        embed.add_field(name="Events", value=str(len(events)), inline=True)
-        embed.add_field(name="Claimed", value=str(claimed_count), inline=True)
-        embed.add_field(
-            name="Unclaimed",
-            value=str(max(0, len(events) - claimed_count)),
-            inline=True,
-        )
         claim_status_lines = []
         for event in events:
             claim = claims_by_event.get(str(event["event_id"]))
@@ -476,34 +496,122 @@ class EventManagementCog(commands.Cog):
             claim_status_lines.append(
                 f"- {event['event_name'][:120]} - {status}"
             )
-        claim_status = "\n".join(claim_status_lines) or "No events scheduled."
-        if len(claim_status) > 1024:
-            suffix = "\n... Additional events omitted."
-            prefix = claim_status[: 1024 - len(suffix)].rsplit("\n", 1)[0]
-            claim_status = prefix + suffix
-        embed.add_field(
-            name="Claim status",
-            value=claim_status,
-            inline=False,
-        )
-        embed.add_field(name="Publication", value=publication_status, inline=True)
-        embed.add_field(name="Announcement channel", value=channel_status, inline=False)
-        embed.add_field(name="Announcement message ID", value=str(message_id), inline=True)
-        embed.add_field(name="Weekly thread ID", value=str(thread_id), inline=True)
-        embed.add_field(name="Google Sheets", value=sheets_status, inline=False)
-        embed.add_field(name="Last successful sheet retrieval", value=str(last_sync), inline=False)
-        embed.add_field(
-            name="Reminders",
-            value=(
-                f"Pending: {reminders['pending']} | "
-                f"Completed: {reminders['completed']}"
-            ),
-            inline=False,
+        pages = _paginate_lines(claim_status_lines)
+
+        def build_embed(page_index: int) -> discord.Embed:
+            embed = discord.Embed(
+                title="Weekly Events Status",
+                description=f"**Week:** {_date_range(week_start)}",
+                color=self.config.embed_colour,
+            )
+            embed.add_field(name="Events", value=str(len(events)), inline=True)
+            embed.add_field(name="Claimed", value=str(claimed_count), inline=True)
+            embed.add_field(
+                name="Unclaimed",
+                value=str(max(0, len(events) - claimed_count)),
+                inline=True,
+            )
+            field_name = (
+                f"Claim status (Page {page_index + 1}/{len(pages)})"
+                if len(pages) > 1
+                else "Claim status"
+            )
+            embed.add_field(
+                name=field_name,
+                value=pages[page_index],
+                inline=False,
+            )
+            embed.add_field(name="Publication", value=publication_status, inline=True)
+            embed.add_field(name="Announcement channel", value=channel_status, inline=False)
+            embed.add_field(name="Announcement message ID", value=str(message_id), inline=True)
+            embed.add_field(name="Weekly thread ID", value=str(thread_id), inline=True)
+            embed.add_field(name="Google Sheets", value=sheets_status, inline=False)
+            embed.add_field(name="Last successful sheet retrieval", value=str(last_sync), inline=False)
+            embed.add_field(
+                name="Reminders",
+                value=(
+                    f"Pending: {reminders['pending']} | "
+                    f"Completed: {reminders['completed']}"
+                ),
+                inline=False,
+            )
+            return embed
+
+        view = (
+            EventStatusView(interaction.user.id, build_embed, len(pages))
+            if len(pages) > 1
+            else discord.utils.MISSING
         )
         await interaction.followup.send(
-            embed=embed,
+            embed=build_embed(0),
+            view=view,
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+def _paginate_lines(lines: list[str], max_length: int = 1024) -> list[str]:
+    if not lines:
+        return ["No events scheduled."]
+    pages: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    for line in lines:
+        addition = len(line) + (1 if current else 0)
+        if current and current_len + addition > max_length:
+            pages.append("\n".join(current))
+            current = [line[:max_length]]
+            current_len = len(current[0])
+        else:
+            current.append(line[:max_length])
+            current_len += addition
+    if current:
+        pages.append("\n".join(current))
+    return pages
+
+
+class EventStatusView(discord.ui.View):
+    def __init__(self, actor_id: int, build_embed, page_count: int):
+        super().__init__(timeout=300)
+        self.actor_id = actor_id
+        self.build_embed = build_embed
+        self.page_count = page_count
+        self.page = 0
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        self.previous_button.disabled = self.page == 0
+        self.next_button.disabled = self.page >= self.page_count - 1
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.actor_id:
+            await interaction.response.send_message(
+                "Only the user who ran `/event_status` can change pages.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="Previous", style=discord.ButtonStyle.secondary)
+    async def previous_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        self.page = max(0, self.page - 1)
+        self._sync_buttons()
+        await interaction.response.edit_message(
+            embed=self.build_embed(self.page),
+            view=self,
+        )
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary)
+    async def next_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        self.page = min(self.page_count - 1, self.page + 1)
+        self._sync_buttons()
+        await interaction.response.edit_message(
+            embed=self.build_embed(self.page),
+            view=self,
         )
 
 
