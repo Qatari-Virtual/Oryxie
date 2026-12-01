@@ -8,10 +8,14 @@ from discord.ext import commands
 from services.events.parser import (
     active_week_start,
     event_time_options,
+    is_event_past,
     utc_now,
     week_identifier,
 )
-from services.events.event_service import reminder_time_for
+from services.events.event_service import (
+    ClaimNotificationResult,
+    reminder_time_for,
+)
 
 logger = logging.getLogger(__name__)
 _PAGE_SIZE = 25
@@ -77,17 +81,21 @@ class EventSelectView(discord.ui.View):
         week_id: str,
         events: list[dict],
         claimed: set[str],
-        today: date | None = None,
+        now: datetime | None = None,
     ):
         super().__init__(timeout=300)
         self.cog = cog
         self.week_id = week_id
-        today = today or utc_now().date()
+        now = now or utc_now()
         self.events = [
             event
             for event in events
             if event["event_id"] not in claimed
-            and _event_date(event["event_date"]) >= today
+            and not is_event_past(
+                _event_date(event["event_date"]),
+                event.get("event_time") or "",
+                now,
+            )
         ]
         self.page = 0
         self._add_select()
@@ -403,7 +411,11 @@ class EventClaimsCog(commands.Cog):
             event
             for event in events
             if event["event_id"] not in claimed
-            and _event_date(event["event_date"]) >= now.date()
+            and not is_event_past(
+                _event_date(event["event_date"]),
+                event.get("event_time") or "",
+                now,
+            )
         ]
         if not available:
             await interaction.followup.send(
@@ -413,7 +425,7 @@ class EventClaimsCog(commands.Cog):
             return
         await interaction.followup.send(
             "Select an event to claim:",
-            view=EventSelectView(self, week_id, events, claimed, now.date()),
+            view=EventSelectView(self, week_id, events, claimed, now),
             ephemeral=True,
         )
 
@@ -473,7 +485,7 @@ class EventClaimsCog(commands.Cog):
             )
             return
         event_date = _event_date(event["event_date"])
-        if event_date < now.date():
+        if is_event_past(event_date, event.get("event_time") or "", now):
             await interaction.followup.send(
                 "This event has already passed and can no longer be claimed. "
                 "Please select an upcoming event.",
@@ -522,6 +534,7 @@ class EventClaimsCog(commands.Cog):
                 or getattr(interaction.user, "global_name", None)
                 or getattr(interaction.user, "name", None)
             ),
+            claimant_id=interaction.user.id,
         )
         if not lead_updated:
             logger.error(
@@ -549,24 +562,40 @@ class EventClaimsCog(commands.Cog):
             )
             return
         try:
-            await self.service.send_claim_notification(claim)
+            notification_result = await self.service.send_claim_notification(
+                claim
+            )
         except Exception:
             logger.exception("Claim was saved, but its notification needs retry.")
-            await interaction.followup.send(
-                "Your claim was saved. The bot will retry posting its notification "
-                "automatically."
-                + (
-                    ""
-                    if lead_updated
-                    else " The Sheets/announcement schedule could not be updated; "
-                    "please notify a manager."
-                ),
-                ephemeral=True,
+            notification_result = ClaimNotificationResult.FAILED
+
+        if notification_result in (
+            ClaimNotificationResult.DELIVERED,
+            ClaimNotificationResult.ALREADY_DELIVERED,
+        ):
+            confirmation = (
+                f"You claimed **{event['event_name']}**. "
+                "The thread has been notified."
             )
-            return
-        confirmation = (
-            f"You claimed **{event['event_name']}**. The thread has been notified."
-        )
+        elif notification_result == ClaimNotificationResult.QUEUED_FOR_RETRY:
+            confirmation = (
+                f"Your claim for **{event['event_name']}** was saved, but the "
+                "thread notification is queued for retry. Do not submit another "
+                "claim."
+            )
+        elif notification_result == ClaimNotificationResult.STATE_CHANGED:
+            confirmation = (
+                f"Your claim for **{event['event_name']}** was saved, but the "
+                "notification state or weekly thread changed before delivery "
+                "could be confirmed. Please check the event thread; do not "
+                "submit another claim."
+            )
+        else:
+            confirmation = (
+                f"Your claim for **{event['event_name']}** was saved, but the "
+                "bot could not confirm notification delivery. Please notify a "
+                "manager; do not submit another claim."
+            )
         if not lead_updated:
             confirmation += (
                 " The Sheets/announcement schedule could not be updated; "

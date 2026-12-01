@@ -92,6 +92,30 @@ class CoordinatorActivityService:
         self.bot = bot
         self.model = model
         self.config = config
+        self._notification_backoff: dict[tuple[int, str], tuple[int, datetime]] = {}
+
+    def _notification_backoff_ready(
+        self, check_id: int, kind: str, now: datetime
+    ) -> bool:
+        entry = self._notification_backoff.get((check_id, kind))
+        if entry is None:
+            return True
+        _, next_retry_at = entry
+        return now >= next_retry_at
+
+    def _record_notification_failure(
+        self, check_id: int, kind: str, now: datetime
+    ) -> None:
+        failures, _ = self._notification_backoff.get((check_id, kind), (0, now))
+        failures += 1
+        delay_seconds = min(900, 60 * (2 ** min(failures - 1, 4)))
+        self._notification_backoff[(check_id, kind)] = (
+            failures,
+            now + timedelta(seconds=delay_seconds),
+        )
+
+    def _clear_notification_backoff(self, check_id: int, kind: str) -> None:
+        self._notification_backoff.pop((check_id, kind), None)
 
     async def initialize(self) -> None:
         await self.model.ensure_tables()
@@ -262,16 +286,27 @@ class CoordinatorActivityService:
         now = _as_utc(now or utc_now())
         for check in await self.model.pending_activity_notifications():
             check_id = check["id"]
-            if check.get("staff_message_status") == "pending":
-                await self._send_initial_staff_embed(check)
+            staff_status = check.get("staff_message_status")
+            if staff_status == "pending" or (
+                staff_status == "failed"
+                and self._notification_backoff_ready(
+                    check_id, "staff_message", now
+                )
+            ):
+                await self._send_initial_staff_embed(check, now=now)
                 check = await self.model.get_activity_check_by_id(check_id) or check
 
-            if check.get("response_notification_status") == "pending":
-                await self._send_response_embed(check)
+            response_status = check.get("response_notification_status")
+            if response_status == "pending" or (
+                response_status == "failed"
+                and self._notification_backoff_ready(check_id, "response", now)
+            ):
+                await self._send_response_embed(check, now=now)
 
             sent_at = check.get("dm_sent_at")
             if (
                 sent_at
+                and check.get("staff_message_id")
                 and check.get("timeout_notification_status") == "pending"
                 and now >= _as_utc(sent_at) + _SEVEN_DAYS
             ):
@@ -310,7 +345,10 @@ class CoordinatorActivityService:
                 return message
         return None
 
-    async def _send_initial_staff_embed(self, check: Dict) -> None:
+    async def _send_initial_staff_embed(
+        self, check: Dict, *, now: Optional[datetime] = None
+    ) -> None:
+        now = _as_utc(now or utc_now())
         check_id = check["id"]
         if not await self.model.try_start_activity_notification(
             check_id, "staff_message"
@@ -326,6 +364,7 @@ class CoordinatorActivityService:
                 await self.model.mark_activity_notification_sent(
                     check_id, "staff_message", existing.id
                 )
+                self._clear_notification_backoff(check_id, "staff_message")
                 return
             sent_at = _as_utc(check["dm_sent_at"])
             title = "Event Coordinator Activity Check"
@@ -358,10 +397,12 @@ class CoordinatorActivityService:
             await self.model.mark_activity_notification_sent(
                 check_id, "staff_message", message.id
             )
+            self._clear_notification_backoff(check_id, "staff_message")
         except Exception as exc:
             await self.model.mark_activity_notification_failed(
                 check_id, "staff_message", str(exc)
             )
+            self._record_notification_failure(check_id, "staff_message", now)
             logger.exception(
                 "Could not post initial staff embed for activity check %s.",
                 check_id,
@@ -414,11 +455,16 @@ class CoordinatorActivityService:
         channel = await self._staff_channel()
         return await channel.fetch_message(int(check["staff_message_id"]))
 
-    async def _send_response_embed(self, check: Dict) -> None:
+    async def _send_response_embed(
+        self, check: Dict, *, now: Optional[datetime] = None
+    ) -> None:
+        now = _as_utc(now or utc_now())
         check_id = check["id"]
         if not check.get("staff_message_id"):
-            await self._send_initial_staff_embed(check)
-            return
+            await self._send_initial_staff_embed(check, now=now)
+            check = await self.model.get_activity_check_by_id(check_id) or check
+            if not check.get("staff_message_id"):
+                return
         if not await self.model.try_start_activity_notification(
             check_id, "response"
         ):
@@ -434,6 +480,7 @@ class CoordinatorActivityService:
                 await self.model.mark_activity_notification_sent(
                     check_id, "response", existing.id
                 )
+                self._clear_notification_backoff(check_id, "response")
                 return
             title = "Event Coordinator Activity Check — Response Received"
             received_at = _as_utc(check["response_received_at"])
@@ -464,10 +511,12 @@ class CoordinatorActivityService:
             await self.model.mark_activity_notification_sent(
                 check_id, "response", reply.id
             )
+            self._clear_notification_backoff(check_id, "response")
         except Exception as exc:
             await self.model.mark_activity_notification_failed(
                 check_id, "response", str(exc)
             )
+            self._record_notification_failure(check_id, "response", now)
             logger.exception(
                 "Could not post response for activity check %s.", check_id
             )
@@ -487,6 +536,8 @@ class CoordinatorActivityService:
                 )
                 return
             if not await self.model.try_commit_activity_timeout(check_id, now):
+                return
+            if not await self.model.is_activity_timeout_active(check_id):
                 return
             sent_at = _as_utc(check["dm_sent_at"])
             deadline = sent_at + _SEVEN_DAYS
@@ -519,9 +570,20 @@ class CoordinatorActivityService:
                 embed=embed,
                 allowed_mentions=allowed_mentions,
             )
-            await self.model.mark_activity_notification_sent(
+            recorded = await self.model.mark_activity_notification_sent(
                 check_id, "timeout", reply.id
             )
+            if not recorded:
+                try:
+                    await reply.delete()
+                except discord.HTTPException:
+                    logger.warning(
+                        "Activity check %s received a timely reply during "
+                        "timeout send, but the timeout message %s could not "
+                        "be deleted.",
+                        check_id,
+                        reply.id,
+                    )
         except Exception as exc:
             await self.model.mark_activity_notification_failed(
                 check_id, "timeout", str(exc)

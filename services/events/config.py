@@ -52,14 +52,40 @@ class EventsConfig:
     staff_role_id: int
     executive_role_id: int
     manager_role_id: int
-    owner_user_id: int
-    marketing_manager_user_id: int
     column_map: dict[str, int]
     embed_colour: int
     activity_check_channel_id: int = 0
     activity_check_guild_id: int = 0
     cmo_role_id: int = CMO_ROLE_ID
     marketing_manager_role_id: int = MARKETING_MANAGER_ROLE_ID
+
+    def validate(self) -> None:
+        missing = [
+            name
+            for name, value in (
+                ("EVENTS_GOOGLE_SHEET_ID", self.sheet_id),
+                (
+                    "EVENTS_GOOGLE_SERVICE_ACCOUNT_FILE",
+                    self.service_account_file,
+                ),
+                (
+                    "EVENT_ANNOUNCEMENT_CHANNEL_ID",
+                    self.announcement_channel_id,
+                ),
+                ("EVENT_COORDINATOR_ROLE_ID", self.coordinator_role_id),
+                ("EVENT_STAFF_ROLE_ID", self.staff_role_id),
+                (
+                    "EVENT_ACTIVITY_CHECK_CHANNEL_ID",
+                    self.activity_check_channel_id,
+                ),
+            )
+            if not value
+        ]
+        if missing:
+            raise ValueError(
+                "Missing required Events configuration setting(s): "
+                + ", ".join(missing)
+            )
 
     @classmethod
     def from_env(cls) -> "EventsConfig":
@@ -77,10 +103,6 @@ class EventsConfig:
             staff_role_id=_configured_id("EVENT_STAFF_ROLE_ID"),
             executive_role_id=_configured_id("EVENT_EXECUTIVE_ROLE_ID"),
             manager_role_id=_configured_id("EVENT_MANAGER_ROLE_ID"),
-            owner_user_id=_configured_id("EVENT_OWNER_USER_ID"),
-            marketing_manager_user_id=_configured_id(
-                "EVENT_MARKETING_MANAGER_USER_ID"
-            ),
             column_map={
                 field: _column_index(field)
                 for field in (
