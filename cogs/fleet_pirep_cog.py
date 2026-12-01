@@ -142,6 +142,89 @@ def _build_pirep_result_embed(
     return embed
 
 
+def _build_manual_confirm_state(
+    frame_name: str,
+    frame_data: dict,
+    updated: Dict[str, Any],
+    *,
+    preset_pilot1: Optional[discord.Member] = None,
+    preset_pilot2: Optional[discord.Member] = None,
+    flights: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Build FleetPirepConfirmView state from manual modal input."""
+    p1_id = preset_pilot1.id if preset_pilot1 else None
+    p1_name = preset_pilot1.display_name if preset_pilot1 else None
+    p2_id = preset_pilot2.id if (preset_pilot2 and preset_pilot2.id != p1_id) else None
+    p2_name = preset_pilot2.display_name if p2_id is not None else None
+    return {
+        "frame_name": frame_name,
+        "frame_data": dict(frame_data),
+        "dep_icao": updated["dep_icao"],
+        "arr_icao": updated["arr_icao"],
+        "hours": updated["hours"],
+        "minutes": updated["minutes"],
+        "total_seconds": None,
+        "flight_date": updated["flight_date"],
+        "pilot1_id": p1_id,
+        "pilot1_name": p1_name,
+        "pilot2_id": p2_id,
+        "pilot2_name": p2_name,
+        "multiplier": None,
+        "detected_crew": [],
+        "unmatched_crew": [],
+        "flights": list(flights or []),
+    }
+
+
+async def _send_manual_entry_modal(
+    cog,
+    interaction: discord.Interaction,
+    frame_name: str,
+    frame_data: dict,
+    original_user_id: int,
+    *,
+    preset_pilot1: Optional[discord.Member] = None,
+    preset_pilot2: Optional[discord.Member] = None,
+    flights: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    """Open FleetPirepModal and transition the public message into FleetPirepConfirmView on submit."""
+    async def _on_manual_submit(modal_interaction: discord.Interaction, updated: Dict[str, Any]):
+        state = _build_manual_confirm_state(
+            frame_name,
+            frame_data,
+            updated,
+            preset_pilot1=preset_pilot1,
+            preset_pilot2=preset_pilot2,
+            flights=flights,
+        )
+        confirm_view = FleetPirepConfirmView(
+            cog,
+            state,
+            original_user_id,
+            preset_pilot1=preset_pilot1,
+            preset_pilot2=preset_pilot2,
+        )
+        await modal_interaction.response.edit_message(
+            content=f"<@{original_user_id}>",
+            embed=confirm_view.build_embed(),
+            view=confirm_view,
+        )
+
+    modal = FleetPirepModal(
+        cog,
+        frame_name,
+        frame_data,
+        pilot1_id=preset_pilot1.id if preset_pilot1 else None,
+        pilot2_id=preset_pilot2.id if preset_pilot2 else None,
+        pilot1_name=preset_pilot1.display_name if preset_pilot1 else None,
+        pilot2_name=preset_pilot2.display_name if preset_pilot2 else None,
+        multiplier=None,
+        original_user_id=original_user_id,
+        on_state_updated=_on_manual_submit,
+    )
+    await interaction.response.send_modal(modal)
+
+
 class FleetPirepModal(discord.ui.Modal, title="Fleet Flight Details"):
     """Modal for entering or editing fleet flight details."""
 
@@ -156,6 +239,7 @@ class FleetPirepModal(discord.ui.Modal, title="Fleet Flight Details"):
         pilot2_name: Optional[str] = None,
         multiplier: Optional[str] = None,
         *,
+        original_user_id: Optional[int] = None,
         default_dep: str = "",
         default_arr: str = "",
         default_hours: str = "",
@@ -172,7 +256,9 @@ class FleetPirepModal(discord.ui.Modal, title="Fleet Flight Details"):
         self.pilot1_name = pilot1_name
         self.pilot2_name = pilot2_name
         self.multiplier = multiplier
+        self.original_user_id = original_user_id
         self.on_state_updated = on_state_updated
+        self._submitted = False
 
         # Add frame name to frame_data for the service
         self.frame_data["name"] = frame_name
@@ -228,6 +314,15 @@ class FleetPirepModal(discord.ui.Modal, title="Fleet Flight Details"):
         self.add_item(self.flight_date)
 
     async def on_submit(self, interaction: discord.Interaction):
+        owner_id = self.original_user_id or interaction.user.id
+        if self.original_user_id is not None and interaction.user.id != self.original_user_id:
+            await interaction.response.send_message("❌ This interaction was not initiated by you.", ephemeral=True)
+            return
+
+        if self._submitted:
+            await interaction.response.send_message("⏳ This form was already submitted.", ephemeral=True)
+            return
+
         dep_icao = self.departure.value.strip().upper()
         arr_icao = self.arrival.value.strip().upper()
 
@@ -263,6 +358,8 @@ class FleetPirepModal(discord.ui.Modal, title="Fleet Flight Details"):
             )
             return
 
+        self._submitted = True
+
         if self.on_state_updated is not None:
             await self.on_state_updated(
                 interaction,
@@ -277,33 +374,27 @@ class FleetPirepModal(discord.ui.Modal, title="Fleet Flight Details"):
             return
 
         if self.pilot1_id is None:
-            state = {
-                "frame_name": self.frame_name,
-                "frame_data": self.frame_data,
-                "dep_icao": dep_icao,
-                "arr_icao": arr_icao,
-                "hours": hours,
-                "minutes": minutes,
-                "total_seconds": None,
-                "flight_date": date_str,
-                "pilot1_id": None,
-                "pilot1_name": None,
-                "pilot2_id": self.pilot2_id,
-                "pilot2_name": self.pilot2_name,
-                "multiplier": self.multiplier,
-                "detected_crew": [],
-                "unmatched_crew": [],
-                "flights": [],
-            }
-            confirm_view = FleetPirepConfirmView(self.cog, state, interaction.user.id)
+            state = _build_manual_confirm_state(
+                self.frame_name,
+                self.frame_data,
+                {
+                    "dep_icao": dep_icao,
+                    "arr_icao": arr_icao,
+                    "hours": hours,
+                    "minutes": minutes,
+                    "flight_date": date_str,
+                },
+            )
+            confirm_view = FleetPirepConfirmView(self.cog, state, owner_id)
             await interaction.response.send_message(
+                content=f"<@{owner_id}>",
                 embed=confirm_view.build_embed(),
                 view=confirm_view,
-                ephemeral=True,
+                ephemeral=False,
             )
             return
 
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=False)
 
         logger.info(
             "[FLEET-PIREP] Modal submitted by %s (%s): frame=%s, route=%s->%s, date=%s, duration=%02d:%02d, pilot_1=%s (%s), pilot_2=%s (%s)",
@@ -338,7 +429,10 @@ class FleetPirepModal(discord.ui.Modal, title="Fleet Flight Details"):
             )
 
             if result.get("error"):
-                await interaction.followup.send(f"❌ Error: {result['error']}", ephemeral=True)
+                await interaction.followup.send(
+                    content=f"<@{owner_id}> ❌ Error: {result['error']}",
+                    ephemeral=False,
+                )
                 return
 
             embed = _build_pirep_result_embed(
@@ -351,11 +445,14 @@ class FleetPirepModal(discord.ui.Modal, title="Fleet Flight Details"):
                 pilot2_id=self.pilot2_id,
                 flight_date=date_str,
             )
-            await interaction.followup.send(embed=embed, ephemeral=True)
+            await interaction.followup.send(content=f"<@{owner_id}>", embed=embed, ephemeral=False)
 
         except Exception as e:
             logger.error(f"Error submitting fleet PIREP: {e}")
-            await interaction.followup.send(f"❌ Error submitting PIREP: {str(e)}", ephemeral=True)
+            await interaction.followup.send(
+                content=f"<@{owner_id}> ❌ Error submitting PIREP: {str(e)}",
+                ephemeral=False,
+            )
 
 
 class FleetManualFallbackView(discord.ui.View):
@@ -384,17 +481,15 @@ class FleetManualFallbackView(discord.ui.View):
             await interaction.response.send_message("❌ This interaction was not initiated by you.", ephemeral=True)
             return
 
-        modal = FleetPirepModal(
+        await _send_manual_entry_modal(
             self.cog,
+            interaction,
             self.frame_name,
             self.frame_data,
-            pilot1_id=self.preset_pilot1.id if self.preset_pilot1 else None,
-            pilot2_id=self.preset_pilot2.id if self.preset_pilot2 else None,
-            pilot1_name=self.preset_pilot1.display_name if self.preset_pilot1 else None,
-            pilot2_name=self.preset_pilot2.display_name if self.preset_pilot2 else None,
-            multiplier=None,
+            self.original_user_id,
+            preset_pilot1=self.preset_pilot1,
+            preset_pilot2=self.preset_pilot2,
         )
-        await interaction.response.send_modal(modal)
 
 
 class FleetFlightSelectionView(discord.ui.View):
@@ -418,6 +513,7 @@ class FleetFlightSelectionView(discord.ui.View):
         self.original_user_id = original_user_id
         self.preset_pilot1 = preset_pilot1
         self.preset_pilot2 = preset_pilot2
+        self._in_flight = False
 
         for idx, _ in enumerate(self.flights, start=1):
             btn = discord.ui.Button(
@@ -476,82 +572,91 @@ class FleetFlightSelectionView(discord.ui.View):
                 await interaction.response.send_message("❌ This interaction was not initiated by you.", ephemeral=True)
                 return
 
-            await interaction.response.defer()
-            fl = self.flights[flight_index]
-            pirep_service = self.cog._get_pirep_service()
-            crew_res = await pirep_service.resolve_pilots_from_if_crew(fl.get("crew") or [])
+            if self._in_flight:
+                await interaction.response.send_message("⏳ Already loading your selection...", ephemeral=True)
+                return
 
-            guild = getattr(interaction, "guild", None)
+            self._in_flight = True
+            try:
+                await interaction.response.defer()
+                fl = self.flights[flight_index]
+                pirep_service = self.cog._get_pirep_service()
+                crew_res = await pirep_service.resolve_pilots_from_if_crew(fl.get("crew") or [])
 
-            def _member_display(discord_id: int, fallback: str) -> str:
-                if guild is not None:
-                    member = guild.get_member(discord_id)
-                    if member is not None:
-                        return member.display_name
-                return fallback
+                guild = getattr(interaction, "guild", None)
 
-            if self.preset_pilot1 is not None:
-                p1_id = self.preset_pilot1.id
-                p1_name = self.preset_pilot1.display_name
-            elif crew_res.get("pilot1"):
-                p1 = crew_res["pilot1"]
-                p1_id = p1["discord_id"]
-                p1_name = _member_display(p1_id, p1["display_name"])
-            else:
-                p1_id = None
-                p1_name = None
+                def _member_display(discord_id: int, fallback: str) -> str:
+                    if guild is not None:
+                        member = guild.get_member(discord_id)
+                        if member is not None:
+                            return member.display_name
+                    return fallback
 
-            if self.preset_pilot2 is not None and self.preset_pilot2.id != p1_id:
-                p2_id = self.preset_pilot2.id
-                p2_name = self.preset_pilot2.display_name
-            elif self.preset_pilot1 is None and crew_res.get("pilot2") and crew_res["pilot2"]["discord_id"] != p1_id:
-                p2 = crew_res["pilot2"]
-                p2_id = p2["discord_id"]
-                p2_name = _member_display(p2_id, p2["display_name"])
-            else:
-                p2_id = None
-                p2_name = None
+                if self.preset_pilot1 is not None:
+                    p1_id = self.preset_pilot1.id
+                    p1_name = self.preset_pilot1.display_name
+                elif crew_res.get("pilot1"):
+                    p1 = crew_res["pilot1"]
+                    p1_id = p1["discord_id"]
+                    p1_name = _member_display(p1_id, p1["display_name"])
+                else:
+                    p1_id = None
+                    p1_name = None
 
-            total_seconds = fl.get("total_seconds")
-            total_minutes = (
-                seconds_to_total_minutes(total_seconds)
-                if total_seconds is not None
-                else int(fl.get("total_minutes") or 0)
-            )
-            hours, minutes = divmod(total_minutes, 60)
+                if self.preset_pilot2 is not None and self.preset_pilot2.id != p1_id:
+                    p2_id = self.preset_pilot2.id
+                    p2_name = self.preset_pilot2.display_name
+                elif self.preset_pilot1 is None and crew_res.get("pilot2") and crew_res["pilot2"]["discord_id"] != p1_id:
+                    p2 = crew_res["pilot2"]
+                    p2_id = p2["discord_id"]
+                    p2_name = _member_display(p2_id, p2["display_name"])
+                else:
+                    p2_id = None
+                    p2_name = None
 
-            state = {
-                "frame_name": self.frame_name,
-                "frame_data": dict(self.frame_data),
-                "dep_icao": fl.get("departure") or "",
-                "arr_icao": fl.get("arrival") or "",
-                "hours": hours,
-                "minutes": minutes,
-                "total_seconds": total_seconds,
-                "flight_date": fl.get("flight_date") or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-                "pilot1_id": p1_id,
-                "pilot1_name": p1_name,
-                "pilot2_id": p2_id,
-                "pilot2_name": p2_name,
-                "multiplier": None,
-                "detected_crew": [
-                    c.get("username") or str(c.get("user_id") or "")[:8]
-                    for c in (fl.get("crew") or [])
-                ],
-                "unmatched_crew": [u.get("username") for u in (crew_res.get("unmatched_crew") or [])],
-                "flights": self.flights,
-            }
-            confirm_view = FleetPirepConfirmView(
-                self.cog,
-                state,
-                self.original_user_id,
-                preset_pilot1=self.preset_pilot1,
-                preset_pilot2=self.preset_pilot2,
-            )
-            await interaction.edit_original_response(
-                embed=confirm_view.build_embed(),
-                view=confirm_view,
-            )
+                total_seconds = fl.get("total_seconds")
+                total_minutes = (
+                    seconds_to_total_minutes(total_seconds)
+                    if total_seconds is not None
+                    else int(fl.get("total_minutes") or 0)
+                )
+                hours, minutes = divmod(total_minutes, 60)
+
+                state = {
+                    "frame_name": self.frame_name,
+                    "frame_data": dict(self.frame_data),
+                    "dep_icao": fl.get("departure") or "",
+                    "arr_icao": fl.get("arrival") or "",
+                    "hours": hours,
+                    "minutes": minutes,
+                    "total_seconds": total_seconds,
+                    "flight_date": fl.get("flight_date") or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                    "pilot1_id": p1_id,
+                    "pilot1_name": p1_name,
+                    "pilot2_id": p2_id,
+                    "pilot2_name": p2_name,
+                    "multiplier": None,
+                    "detected_crew": [
+                        c.get("username") or str(c.get("user_id") or "")[:8]
+                        for c in (fl.get("crew") or [])
+                    ],
+                    "unmatched_crew": [u.get("username") for u in (crew_res.get("unmatched_crew") or [])],
+                    "flights": self.flights,
+                }
+                confirm_view = FleetPirepConfirmView(
+                    self.cog,
+                    state,
+                    self.original_user_id,
+                    preset_pilot1=self.preset_pilot1,
+                    preset_pilot2=self.preset_pilot2,
+                )
+                await interaction.edit_original_response(
+                    content=f"<@{self.original_user_id}>",
+                    embed=confirm_view.build_embed(),
+                    view=confirm_view,
+                )
+            finally:
+                self._in_flight = False
 
         return callback
 
@@ -560,17 +665,20 @@ class FleetFlightSelectionView(discord.ui.View):
             await interaction.response.send_message("❌ This interaction was not initiated by you.", ephemeral=True)
             return
 
-        modal = FleetPirepModal(
+        if self._in_flight:
+            await interaction.response.send_message("⏳ Already loading your selection...", ephemeral=True)
+            return
+
+        await _send_manual_entry_modal(
             self.cog,
+            interaction,
             self.frame_name,
             self.frame_data,
-            pilot1_id=self.preset_pilot1.id if self.preset_pilot1 else None,
-            pilot2_id=self.preset_pilot2.id if self.preset_pilot2 else None,
-            pilot1_name=self.preset_pilot1.display_name if self.preset_pilot1 else None,
-            pilot2_name=self.preset_pilot2.display_name if self.preset_pilot2 else None,
-            multiplier=None,
+            self.original_user_id,
+            preset_pilot1=self.preset_pilot1,
+            preset_pilot2=self.preset_pilot2,
+            flights=self.flights,
         )
-        await interaction.response.send_modal(modal)
 
 
 class FleetPirepConfirmView(discord.ui.View):
@@ -590,6 +698,8 @@ class FleetPirepConfirmView(discord.ui.View):
         self.original_user_id = original_user_id
         self.preset_pilot1 = preset_pilot1
         self.preset_pilot2 = preset_pilot2
+        self._submit_lock = asyncio.Lock()
+        self._submitted = False
 
         if not self.state.get("flights"):
             self.remove_item(self.back_btn)
@@ -668,6 +778,9 @@ class FleetPirepConfirmView(discord.ui.View):
         if interaction.user.id != self.original_user_id:
             await interaction.response.send_message("❌ This interaction was not initiated by you.", ephemeral=True)
             return
+        if self._submitted:
+            await interaction.response.send_message("ℹ️ This PIREP has already been submitted.", ephemeral=True)
+            return
 
         selected = select.values[0]
         if getattr(selected, "bot", False):
@@ -683,12 +796,15 @@ class FleetPirepConfirmView(discord.ui.View):
         self.state["pilot1_id"] = selected.id
         self.state["pilot1_name"] = selected.display_name
         self._sync_button_states()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+        await interaction.response.edit_message(content=f"<@{self.original_user_id}>", embed=self.build_embed(), view=self)
 
     @discord.ui.select(cls=discord.ui.UserSelect, placeholder="Select / Change Pilot 2 (Co-Pilot)...", min_values=1, max_values=1, row=1)
     async def pilot2_select(self, interaction: discord.Interaction, select: discord.ui.UserSelect):
         if interaction.user.id != self.original_user_id:
             await interaction.response.send_message("❌ This interaction was not initiated by you.", ephemeral=True)
+            return
+        if self._submitted:
+            await interaction.response.send_message("ℹ️ This PIREP has already been submitted.", ephemeral=True)
             return
 
         selected = select.values[0]
@@ -705,7 +821,7 @@ class FleetPirepConfirmView(discord.ui.View):
         self.state["pilot2_id"] = selected.id
         self.state["pilot2_name"] = selected.display_name
         self._sync_button_states()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+        await interaction.response.edit_message(content=f"<@{self.original_user_id}>", embed=self.build_embed(), view=self)
 
     @discord.ui.button(label="✅ Submit PIREP", style=discord.ButtonStyle.success, row=2)
     async def submit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -713,89 +829,115 @@ class FleetPirepConfirmView(discord.ui.View):
             await interaction.response.send_message("❌ This interaction was not initiated by you.", ephemeral=True)
             return
 
-        pilot1_id = self.state.get("pilot1_id")
-        pilot2_id = self.state.get("pilot2_id")
-        dep_icao = str(self.state.get("dep_icao") or "").strip().upper()
-        arr_icao = str(self.state.get("arr_icao") or "").strip().upper()
-        total_minutes = self._effective_total_minutes()
-        hours, minutes = divmod(total_minutes, 60)
-        flight_date = str(self.state.get("flight_date") or "").strip()
-
-        if not pilot1_id:
-            await interaction.response.send_message("❌ Please select **Pilot 1** first.", ephemeral=True)
-            return
-        if pilot2_id and pilot1_id == pilot2_id:
-            await interaction.response.send_message("❌ Cannot select the same pilot for both positions.", ephemeral=True)
-            return
-        if len(dep_icao) != 4 or len(arr_icao) != 4:
-            await interaction.response.send_message(
-                "❌ Departure and Arrival ICAOs must be 4 characters. Click **✏️ Edit Flight Info**.",
-                ephemeral=True,
-            )
-            return
-        if total_minutes <= 0:
-            await interaction.response.send_message(
-                "❌ Duration must be greater than `00:00`. Click **✏️ Edit Flight Info**.",
-                ephemeral=True,
-            )
+        if self._submitted or self._submit_lock.locked():
+            await interaction.response.send_message("⏳ Submission is already in progress or completed.", ephemeral=True)
             return
 
-        await interaction.response.defer()
-        for child in self.children:
-            child.disabled = True
-        await interaction.edit_original_response(view=self)
-
-        try:
-            pirep_service = self.cog._get_pirep_service()
-            result = await pirep_service.submit_fleet_pirep(
-                pilot1_discord_id=pilot1_id,
-                pilot2_discord_id=pilot2_id,
-                frame_data=dict(self.state["frame_data"]),
-                dep_icao=dep_icao,
-                arr_icao=arr_icao,
-                total_duration_hours=hours,
-                total_duration_minutes=minutes,
-                pilot1_name=self.state.get("pilot1_name"),
-                pilot2_name=self.state.get("pilot2_name"),
-                multiplier=self.state.get("multiplier"),
-                flight_date=flight_date,
-                total_seconds=self.state.get("total_seconds"),
-            )
-
-            if result.get("error"):
-                await interaction.followup.send(f"❌ Error: {result['error']}", ephemeral=True)
+        async with self._submit_lock:
+            if self._submitted:
+                await interaction.response.send_message("⏳ Submission is already completed.", ephemeral=True)
                 return
 
-            result_embed = _build_pirep_result_embed(
-                self.state["frame_name"],
-                dep_icao,
-                arr_icao,
-                hours,
-                minutes,
-                result,
-                pilot2_id=pilot2_id,
-                flight_date=flight_date,
-            )
-            await interaction.followup.send(embed=result_embed, ephemeral=True)
-        except Exception as e:
-            logger.error(f"Error submitting fleet PIREP: {e}")
-            await interaction.followup.send(f"❌ Error submitting PIREP: {str(e)}", ephemeral=True)
+            pilot1_id = self.state.get("pilot1_id")
+            pilot2_id = self.state.get("pilot2_id")
+            dep_icao = str(self.state.get("dep_icao") or "").strip().upper()
+            arr_icao = str(self.state.get("arr_icao") or "").strip().upper()
+            total_minutes = self._effective_total_minutes()
+            hours, minutes = divmod(total_minutes, 60)
+            flight_date = str(self.state.get("flight_date") or "").strip()
+
+            if not pilot1_id:
+                await interaction.response.send_message("❌ Please select **Pilot 1** first.", ephemeral=True)
+                return
+            if pilot2_id and pilot1_id == pilot2_id:
+                await interaction.response.send_message("❌ Cannot select the same pilot for both positions.", ephemeral=True)
+                return
+            if len(dep_icao) != 4 or len(arr_icao) != 4:
+                await interaction.response.send_message(
+                    "❌ Departure and Arrival ICAOs must be 4 characters. Click **✏️ Edit Flight Info**.",
+                    ephemeral=True,
+                )
+                return
+            if total_minutes <= 0:
+                await interaction.response.send_message(
+                    "❌ Duration must be greater than `00:00`. Click **✏️ Edit Flight Info**.",
+                    ephemeral=True,
+                )
+                return
+
+            self._submitted = True
+            await interaction.response.defer()
+            for child in self.children:
+                child.disabled = True
+            await interaction.edit_original_response(content=f"<@{self.original_user_id}>", view=self)
+
+            try:
+                pirep_service = self.cog._get_pirep_service()
+                result = await pirep_service.submit_fleet_pirep(
+                    pilot1_discord_id=pilot1_id,
+                    pilot2_discord_id=pilot2_id,
+                    frame_data=dict(self.state["frame_data"]),
+                    dep_icao=dep_icao,
+                    arr_icao=arr_icao,
+                    total_duration_hours=hours,
+                    total_duration_minutes=minutes,
+                    pilot1_name=self.state.get("pilot1_name"),
+                    pilot2_name=self.state.get("pilot2_name"),
+                    multiplier=self.state.get("multiplier"),
+                    flight_date=flight_date,
+                    total_seconds=self.state.get("total_seconds"),
+                )
+
+                if result.get("error"):
+                    await interaction.followup.send(
+                        content=f"<@{self.original_user_id}> ❌ Error: {result['error']}",
+                        ephemeral=False,
+                    )
+                    return
+
+                result_embed = _build_pirep_result_embed(
+                    self.state["frame_name"],
+                    dep_icao,
+                    arr_icao,
+                    hours,
+                    minutes,
+                    result,
+                    pilot2_id=pilot2_id,
+                    flight_date=flight_date,
+                )
+                await interaction.followup.send(
+                    content=f"<@{self.original_user_id}>",
+                    embed=result_embed,
+                    ephemeral=False,
+                )
+            except Exception as e:
+                logger.error(f"Error submitting fleet PIREP: {e}")
+                await interaction.followup.send(
+                    content=f"<@{self.original_user_id}> ❌ Error submitting PIREP: {str(e)}",
+                    ephemeral=False,
+                )
 
     @discord.ui.button(label="🧹 Clear Pilot 2", style=discord.ButtonStyle.secondary, row=2)
     async def clear_p2_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.original_user_id:
             await interaction.response.send_message("❌ This interaction was not initiated by you.", ephemeral=True)
             return
+        if self._submitted:
+            await interaction.response.send_message("ℹ️ This PIREP has already been submitted.", ephemeral=True)
+            return
 
         self.state["pilot2_id"] = None
         self.state["pilot2_name"] = None
         self._sync_button_states()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+        await interaction.response.edit_message(content=f"<@{self.original_user_id}>", embed=self.build_embed(), view=self)
 
     @discord.ui.button(label="✏️ Edit Flight Info", style=discord.ButtonStyle.secondary, row=2)
     async def edit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.original_user_id:
             await interaction.response.send_message("❌ This interaction was not initiated by you.", ephemeral=True)
+            return
+        if self._submitted:
+            await interaction.response.send_message("ℹ️ This PIREP has already been submitted.", ephemeral=True)
             return
 
         total_minutes = self._effective_total_minutes()
@@ -809,7 +951,11 @@ class FleetPirepConfirmView(discord.ui.View):
             self.state["total_seconds"] = None
             self.state["flight_date"] = updated["flight_date"]
             self._sync_button_states()
-            await modal_interaction.response.edit_message(embed=self.build_embed(), view=self)
+            await modal_interaction.response.edit_message(
+                content=f"<@{self.original_user_id}>",
+                embed=self.build_embed(),
+                view=self,
+            )
 
         modal = FleetPirepModal(
             self.cog,
@@ -820,6 +966,7 @@ class FleetPirepConfirmView(discord.ui.View):
             pilot1_name=self.state.get("pilot1_name"),
             pilot2_name=self.state.get("pilot2_name"),
             multiplier=self.state.get("multiplier"),
+            original_user_id=self.original_user_id,
             default_dep=self.state.get("dep_icao") or "",
             default_arr=self.state.get("arr_icao") or "",
             default_hours=f"{hours:02d}" if total_minutes > 0 else "",
@@ -834,6 +981,9 @@ class FleetPirepConfirmView(discord.ui.View):
         if interaction.user.id != self.original_user_id:
             await interaction.response.send_message("❌ This interaction was not initiated by you.", ephemeral=True)
             return
+        if self._submitted:
+            await interaction.response.send_message("ℹ️ This PIREP has already been submitted.", ephemeral=True)
+            return
 
         sel_view = FleetFlightSelectionView(
             self.cog,
@@ -844,7 +994,11 @@ class FleetPirepConfirmView(discord.ui.View):
             preset_pilot1=self.preset_pilot1,
             preset_pilot2=self.preset_pilot2,
         )
-        await interaction.response.edit_message(embed=sel_view.build_embed(), view=sel_view)
+        await interaction.response.edit_message(
+            content=f"<@{self.original_user_id}>, please select a flight:",
+            embed=sel_view.build_embed(),
+            view=sel_view,
+        )
 
 
 class FleetPirepCog(commands.Cog):
@@ -1022,10 +1176,16 @@ class FleetPirepCog(commands.Cog):
     ):
         """File a fleet PIREP from the frame's latest 4 completed IF flights or manual entry."""
         if pilot_1 and pilot_2 and pilot_1.id == pilot_2.id:
-            await interaction.response.send_message("❌ Cannot select the same pilot for both positions.", ephemeral=True)
+            await interaction.response.send_message(
+                f"{interaction.user.mention} ❌ Cannot select the same pilot for both positions.",
+                ephemeral=False,
+            )
             return
 
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.send_message(
+            f"{interaction.user.mention} 🔄 Fetching recent flights for `{frame}` from Infinite Flight...",
+            ephemeral=False,
+        )
         frames_map = await self._get_live_fleet_frames_fast(timeout_seconds=8.0)
 
         # Match frame case-insensitively
@@ -1034,7 +1194,11 @@ class FleetPirepCog(commands.Cog):
             None,
         )
         if not matched_key:
-            await interaction.followup.send("❌ Invalid frame selected.", ephemeral=True)
+            await interaction.edit_original_response(
+                content=f"{interaction.user.mention} ❌ Invalid frame selected.",
+                embed=None,
+                view=None,
+            )
             return
 
         # Copy so UI mutations don't alter cache
@@ -1059,10 +1223,10 @@ class FleetPirepCog(commands.Cog):
                     preset_pilot1=pilot_1,
                     preset_pilot2=pilot_2,
                 )
-                await interaction.followup.send(
+                await interaction.edit_original_response(
+                    content=f"{interaction.user.mention}, please select a flight:",
                     embed=sel_view.build_embed(),
                     view=sel_view,
-                    ephemeral=True,
                 )
                 return
             if flight_res.get("error"):
@@ -1086,25 +1250,31 @@ class FleetPirepCog(commands.Cog):
             preset_pilot1=pilot_1,
             preset_pilot2=pilot_2,
         )
-        await interaction.followup.send(
+        await interaction.edit_original_response(
+            content=f"{interaction.user.mention}",
             embed=fallback_embed,
             view=fallback_view,
-            ephemeral=True,
         )
 
     @live_fleet_pirep.error
     async def live_fleet_pirep_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
         if isinstance(error, (app_commands.MissingRole, app_commands.MissingAnyRole)):
             await interaction.response.send_message(
-                "❌ You do not have the required Fleet or Executive role to use this command.",
-                ephemeral=True
+                f"{interaction.user.mention} ❌ You do not have the required Fleet or Executive role to use this command.",
+                ephemeral=True,
             )
         else:
             logger.error(f"Error in live_fleet_pirep: {error}")
             if not interaction.response.is_done():
-                await interaction.response.send_message(f"❌ Error: {error}", ephemeral=True)
+                await interaction.response.send_message(
+                    f"{interaction.user.mention} ❌ Error: {error}",
+                    ephemeral=False,
+                )
             else:
-                await interaction.followup.send(f"❌ Error: {error}", ephemeral=True)
+                await interaction.followup.send(
+                    content=f"{interaction.user.mention} ❌ Error: {error}",
+                    ephemeral=False,
+                )
 
     # Deactivated temporarily per request (kept commented out for future reference):
     # @app_commands.command(name="acars_live", description="Automatically file a fleet PIREP from your latest Infinite Flight flight")

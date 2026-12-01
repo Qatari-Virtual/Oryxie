@@ -1,10 +1,12 @@
-﻿"""Command to request an Infinite Flight flight assignment from the VA fleet and schedule."""
+"""Command to request an Infinite Flight flight assignment from the VA fleet and schedule."""
 
 import asyncio
 import logging
 import os
 import re
 import time
+import traceback
+from datetime import datetime, timezone
 
 import discord
 from discord import app_commands
@@ -21,12 +23,63 @@ from services.aircraft_classifier import load_aircraft_models
 
 log = logging.getLogger(__name__)
 
+
+def _debug_log(message, *args, exc=None):
+    """Emit debug/error logs to both logger (discord.log) and stdout (pm2 logs)."""
+    formatted = message % args if args else str(message)
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    if exc is not None:
+        tb = traceback.format_exc()
+        print(
+            f"[{ts} UTC] [ERROR][request_flight] {formatted} | {type(exc).__name__}: {exc}\n{tb}",
+            flush=True,
+        )
+        log.exception(formatted)
+    else:
+        print(f"[{ts} UTC] [DEBUG][request_flight] {formatted}", flush=True)
+        log.info(formatted)
+
+
+async def _send_dm_chunks(user, content, suppress_embeds=True, limit=1950):
+    """Send a DM, splitting into <= limit char chunks so 3-RT briefings never hit Discord's 2000-char cap."""
+    text = str(content or "")
+    if len(text) <= limit:
+        await user.send(text, suppress_embeds=suppress_embeds)
+        return
+
+    chunks = []
+    current = ""
+    for block in text.split("\n\n"):
+        candidate = f"{current}\n\n{block}" if current else block
+        if len(candidate) <= limit:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+                current = ""
+            if len(block) <= limit:
+                current = block
+            else:
+                for line in block.split("\n"):
+                    line_candidate = f"{current}\n{line}" if current else line
+                    if len(line_candidate) <= limit:
+                        current = line_candidate
+                    else:
+                        if current:
+                            chunks.append(current)
+                        current = line[:limit]
+    if current:
+        chunks.append(current)
+
+    for chunk in chunks:
+        await user.send(chunk, suppress_embeds=suppress_embeds)
+
 ORG_ID = os.getenv("IF_ORGANIZATION_ID", "").strip()
 TOKEN_OWNER_ID = 1
 
 FLEET_CACHE_SECONDS = 300
 SCHEDULE_CACHE_SECONDS = 60
-MAX_BOOKED_AIRCRAFT = 2
+MAX_BOOKED_AIRCRAFT = 3
 SCHEDULES_PER_SCAN = 3
 VIEW_TIMEOUT_SECONDS = 180
 AIRCRAFT_AIRLINES = {
@@ -59,9 +112,9 @@ AIRLINE_HUBS = {
 
 FLIGHT_RULES = (
     "• Take off within 6 hours at a hub or 12 hours elsewhere\n"
-    "• Stopped in air for 1 hour: assignment removed and public recovery claim posted\n"
-    "• If unclaimed, recovery DMs start at 2 hours\n"
-    "• Staff alerted if unresolved for 4 hours"
+    "• Stopped in air for 6 hours: assignment removed and public recovery claim posted\n"
+    "• If unclaimed, recovery DMs start at 7 hours\n"
+    "• Staff alerted if unresolved for 9 hours"
 )
 
 
@@ -295,6 +348,39 @@ def _simbrief_assignment_lines(bot, aircraft, pilot, routes):
     return "\n".join(lines)
 
 
+def _flightaware_assignment_link(bot, route):
+    simbrief_service = getattr(bot, "simbrief_service", None)
+    if simbrief_service is None or not hasattr(simbrief_service, "generate_flightaware_link"):
+        return None
+    origin = str(_get(route, "origin_icao") or "").strip().upper()
+    destination = str(_get(route, "destination_icao") or "").strip().upper()
+    if not re.fullmatch(r"[A-Z]{4}", origin) or not re.fullmatch(r"[A-Z]{4}", destination):
+        return None
+    return simbrief_service.generate_flightaware_link(origin=origin, destination=destination)
+
+
+def _route_leg_blocks(bot, aircraft, pilot, routes):
+    if not routes:
+        return ""
+
+    blocks = []
+    for index, route in enumerate(routes, 1):
+        leg_label = "Route leg" if len(routes) == 1 else f"Route leg {index}"
+        leg_text = f"**{leg_label}:** {_route_text(route)}"
+        links = []
+        sb_link = _simbrief_assignment_link(bot, aircraft, pilot, route)
+        if sb_link:
+            links.append(f"🔗 [SimBrief Flight Plan Generator]({sb_link})")
+        fa_link = _flightaware_assignment_link(bot, route)
+        if fa_link:
+            links.append(f"🔗 [FlightAware Live Flight Tracker]({fa_link})")
+        if links:
+            leg_text += "\n" + "\n".join(links)
+        blocks.append(leg_text)
+
+    return "\n\n".join(blocks)
+
+
 def _state_label(position):
     labels = {
         0: "Unknown",
@@ -509,13 +595,18 @@ def _connected_routes(first, second):
     return bool(destination and origin and destination == origin)
 
 
-def _build_connected_route_chain(schedules, start_index, hub_icao):
+def _build_connected_route_chains(
+    schedules,
+    start_index,
+    hub_icao,
+    max_round_trips=3,
+    max_routes=6,
+):
     """
-    Build a consecutive chain of unassigned routes that ends at the airline hub.
+    Build consecutive chain options of unassigned routes that end at the airline hub
+    or return to base, yielding options for 1, 2, or up to max_round_trips (max 6 legs).
 
-    The chain is rejected if a route is assigned, completed, cancelled, missing
-    airport codes, disconnected from the previous route, or fails to return
-    to the hub.
+    Returns a list of valid chains: [chain_1_rt, chain_2_rt, chain_3_rt].
     """
     if start_index < 0 or start_index >= len(schedules):
         return []
@@ -529,11 +620,19 @@ def _build_connected_route_chain(schedules, start_index, hub_icao):
             if hub
         }
     routes = []
+    chains = []
     previous = None
+    start_origin = str(
+        _get(schedules[start_index], "origin_icao", "") or ""
+    ).strip().upper()
+    completed_round_trips = 0
 
     for route in schedules[start_index:]:
+        if len(routes) >= max_routes:
+            break
+
         if _is_unavailable_status(route) or (_get(route, "crew", []) or []):
-            return []
+            break
 
         origin = str(
             _get(route, "origin_icao", "") or ""
@@ -543,19 +642,56 @@ def _build_connected_route_chain(schedules, start_index, hub_icao):
         ).strip().upper()
 
         if not origin or not destination:
-            return []
+            break
 
         if previous is not None and not _connected_routes(previous, route):
-            return []
+            break
 
         routes.append(route)
 
-        if destination in hubs:
-            return routes
+        is_round_trip_end = (
+            destination in hubs
+            or destination == start_origin
+            or (
+                len(routes) % 2 == 0
+                and destination
+                == str(
+                    _get(routes[len(routes) - 2], "origin_icao", "") or ""
+                ).strip().upper()
+            )
+        )
+
+        if is_round_trip_end:
+            completed_round_trips += 1
+            chains.append(list(routes))
+            if completed_round_trips >= max_round_trips or len(routes) >= max_routes:
+                break
 
         previous = route
 
-    return []
+    if not chains and routes:
+        final_dest = str(_get(routes[-1], "destination_icao", "") or "").strip().upper()
+        if final_dest in hubs or final_dest == start_origin or len(routes) % 2 == 0:
+            chains.append(list(routes))
+
+    return chains
+
+
+def _build_connected_route_chain(
+    schedules,
+    start_index,
+    hub_icao,
+    max_round_trips=3,
+    max_routes=6,
+):
+    chains = _build_connected_route_chains(
+        schedules,
+        start_index,
+        hub_icao,
+        max_round_trips=max_round_trips,
+        max_routes=max_routes,
+    )
+    return chains[-1] if chains else []
 
 
 def _route_ids(routes):
@@ -840,28 +976,40 @@ class RouteStartSelect(discord.ui.Select):
         page_items = choices[page * 25:(page + 1) * 25]
         options = []
 
+        is_cargo = is_cargo_registration(_registration(aircraft))
         for start_index, routes in page_items:
-            route_kind = (
-                f"{len(routes)} cargo leg(s) · "
-                if is_cargo_registration(_registration(aircraft))
-                else (
-                    f"{len(routes)} route(s) · "
-                    f"Returns to one of {_aircraft_hub(aircraft)} · "
+            num_legs = len(routes)
+            if is_cargo:
+                prefix = f"{num_legs} cargo leg(s) · "
+            else:
+                num_rt = num_legs // 2 if num_legs % 2 == 0 else None
+                rt_desc = (
+                    f"{num_rt} round trip{'s' if num_rt > 1 else ''}"
+                    if num_rt
+                    else f"{num_legs} leg{'s' if num_legs > 1 else ''}"
                 )
-            )
+                prefix = f"{rt_desc} ({num_legs} legs) · "
+
+            label = _route_option_label_chain(routes)
+            if not is_cargo and num_legs % 2 == 0:
+                num_rt = num_legs // 2
+                tag = f"[{num_rt} RT] "
+                if not label.startswith("["):
+                    label = f"{tag}{label}"
+
             options.append(
                 discord.SelectOption(
-                    label=_route_option_label_chain(routes),
+                    label=label[:100],
                     description=(
-                        route_kind + _route_chain_description(routes)
+                        prefix + _route_chain_description(routes)
                     )[:100],
-                    value=str(start_index),
+                    value=f"{start_index}:{len(routes)}",
                 )
             )
 
         super().__init__(
             placeholder=(
-                f"Choose your starting route "
+                f"Choose your route "
                 f"(page {page + 1}/{max(1, (len(choices) + 24) // 25)})…"
             ),
             min_values=1,
@@ -877,9 +1025,30 @@ class RouteStartSelect(discord.ui.Select):
             )
             return
 
-        try:
-            start_index = int(self.values[0])
-        except (TypeError, ValueError):
+        val = str(self.values[0])
+        start_index = -1
+        leg_count = None
+        if ":" in val:
+            parts = val.split(":", 1)
+            try:
+                start_index = int(parts[0])
+                leg_count = int(parts[1])
+            except (TypeError, ValueError):
+                pass
+        else:
+            try:
+                start_index = int(val)
+            except (TypeError, ValueError):
+                pass
+
+        _debug_log(
+            "RouteStartSelect.callback: user=%s raw_value=%r parsed start_index=%s leg_count=%s",
+            interaction.user.id,
+            self.values[0],
+            start_index,
+            leg_count,
+        )
+        if start_index < 0:
             await interaction.response.send_message(
                 "Invalid route selection. Run `/request-flight` again.",
                 ephemeral=True,
@@ -891,6 +1060,7 @@ class RouteStartSelect(discord.ui.Select):
                 routes
                 for index, routes in self.choices
                 if index == start_index
+                and (leg_count is None or len(routes) == leg_count)
             ),
             None,
         )
@@ -1034,7 +1204,8 @@ class CopilotCallsignModal(discord.ui.Modal, title="Set Co-pilot"):
 
         try:
             copilot = await model.get_pilot_by_callsign(callsign)
-        except Exception:
+        except Exception as exc:
+
             log.exception("Co-pilot lookup failed for %s", callsign)
             await interaction.response.send_message(
                 "Could not look up that callsign. Try again later.",
@@ -1086,7 +1257,8 @@ class CopilotCallsignModal(discord.ui.Modal, title="Set Co-pilot"):
 
             try:
                 await view.message.edit(embed=embed, view=view)
-            except Exception:
+            except Exception as exc:
+
                 log.exception("Could not update confirmation embed")
 
         confirmation_view = CopilotConfirmationView(view)
@@ -1198,6 +1370,14 @@ class ClaimRouteView(discord.ui.View):
         failed_route = None
         schedule_order_note = ""
         registration = _registration(self.aircraft)
+        _debug_log(
+            "ClaimRouteView.confirm: triggered by discord_user=%s pilot_if_user_id=%s copilot_if_user_id=%s aircraft=%s routes_to_assign=%s",
+            interaction.user.id,
+            self.pilot_if_user_id,
+            self.copilot_if_user_id,
+            registration,
+            _route_ids(self.routes_to_assign),
+        )
         hub = _aircraft_hub(self.aircraft)
         hubs = _aircraft_hubs(self.aircraft)
         airline = _airline_name(self.aircraft)
@@ -1219,7 +1399,8 @@ class ClaimRouteView(discord.ui.View):
                     organization_schedules = (
                         await self.cog.get_organization_schedules(client)
                     )
-                except Exception:
+                except Exception as exc:
+
                     log.exception(
                         "Could not verify organization-wide aircraft bookings"
                     )
@@ -1240,10 +1421,17 @@ class ClaimRouteView(discord.ui.View):
                 )
 
                 if len(pilot_bookings - {aircraft_id}) >= MAX_BOOKED_AIRCRAFT:
+                    _debug_log(
+                        "ClaimRouteView.confirm: pilot %s reached booking limit %d/%d (%s)",
+                        self.pilot_if_user_id,
+                        len(pilot_bookings - {aircraft_id}),
+                        MAX_BOOKED_AIRCRAFT,
+                        sorted(pilot_bookings),
+                    )
                     await interaction.edit_original_response(
                         content=(
                             "⛔ **Aircraft booking limit reached.** You already have "
-                            "2 other aircraft with unflown outbound routes assigned. "
+                            f"{MAX_BOOKED_AIRCRAFT} other aircraft with unflown outbound routes assigned. "
                             "Flights that have taken off and return legs do not count. "
                             "Contact a Live Admin if you believe this is incorrect."
                         ),
@@ -1272,7 +1460,7 @@ class ClaimRouteView(discord.ui.View):
                         await interaction.edit_original_response(
                             content=(
                                 "⛔ **Co-pilot aircraft booking limit reached.** "
-                                f"{self.copilot_callsign} already has 2 other aircraft "
+                                f"{self.copilot_callsign} already has {MAX_BOOKED_AIRCRAFT} other aircraft "
                                 "with unflown outbound routes assigned. Flights that "
                                 "have taken off and return legs do not count. Choose "
                                 "another co-pilot or contact a Live Admin."
@@ -1360,20 +1548,32 @@ class ClaimRouteView(discord.ui.View):
                     -1,
                 )
 
-                current_routes = (
-                    _build_cargo_route_chain(schedules, start_index)
+                valid_chains = (
+                    [_build_cargo_route_chain(schedules, start_index)]
                     if cargo_aircraft
-                    else _build_connected_route_chain(
+                    else _build_connected_route_chains(
                         schedules,
                         start_index,
                         hubs,
                     )
                 )
 
-                if (
-                    not current_routes
-                    or _route_ids(current_routes) != _route_ids(self.routes_to_assign)
-                ):
+                target_ids = _route_ids(self.routes_to_assign)
+                matched_chain = next(
+                    (
+                        chain
+                        for chain in valid_chains
+                        if _route_ids(chain) == target_ids
+                    ),
+                    None,
+                )
+
+                if not matched_chain:
+                    _debug_log(
+                        "ClaimRouteView.confirm: matched_chain not found! target_ids=%s valid_chains=%s",
+                        target_ids,
+                        [_route_ids(c) for c in valid_chains],
+                    )
                     if cargo_aircraft:
                         changed_route_message = (
                             "The selected cargo legs changed or are no longer "
@@ -1394,7 +1594,15 @@ class ClaimRouteView(discord.ui.View):
                     return
 
                 insertion_index, after_id = _assigned_schedule_prefix(schedules)
-                route_ids = _route_ids(current_routes)
+                route_ids = _route_ids(matched_chain)
+                _debug_log(
+                    "ClaimRouteView.confirm: aircraft=%s (%s) matched_chain=%s insertion_index=%s after_id=%s",
+                    registration,
+                    aircraft_id,
+                    route_ids,
+                    insertion_index,
+                    after_id,
+                )
                 already_positioned = (
                     _route_ids(
                         schedules[
@@ -1414,7 +1622,8 @@ class ClaimRouteView(discord.ui.View):
                                 route_id,
                                 after_id=next_after_id,
                             )
-                        except Exception:
+                        except Exception as exc:
+
                             log.exception(
                                 "Could not reorder schedule %s for aircraft %s",
                                 route_id,
@@ -1472,7 +1681,8 @@ class ClaimRouteView(discord.ui.View):
                                 force=True,
                             )
                         )
-                    except Exception:
+                    except Exception as exc:
+
                         log.exception(
                             "Could not verify reordered schedules for aircraft %s",
                             aircraft_id,
@@ -1519,7 +1729,14 @@ class ClaimRouteView(discord.ui.View):
                     "already-assigned routes."
                 )
 
-                for current in current_routes:
+                _debug_log(
+                    "ClaimRouteView.confirm: starting crew assignment loop for %d route(s) on %s (pilot=%s, copilot=%s)",
+                    len(matched_chain),
+                    registration,
+                    self.pilot_if_user_id,
+                    self.copilot_if_user_id,
+                )
+                for current in matched_chain:
                     failed_route = current
 
                     if _is_unavailable_status(current) or (_get(current, "crew", []) or []):
@@ -1528,15 +1745,14 @@ class ClaimRouteView(discord.ui.View):
                     if assigned and not _connected_routes(assigned[-1], current):
                         break
 
-                    if (
-                        not cargo_aircraft
-                        and assigned
-                        and str(
-                            _get(assigned[-1], "destination_icao", "") or ""
-                        ).strip().upper() in hubs
-                    ):
+                    if len(assigned) >= len(self.routes_to_assign):
                         break
 
+                    _debug_log(
+                        "ClaimRouteView.confirm: assigning captain %s to route %s",
+                        self.pilot_if_user_id,
+                        _get(current, "id"),
+                    )
                     updated = await client.assign_crew(
                         str(_get(current, "id")),
                         self.pilot_if_user_id,
@@ -1557,7 +1773,8 @@ class ClaimRouteView(discord.ui.View):
                                     force=True,
                                 )
                             )
-                        except Exception:
+                        except Exception as exc:
+
                             log.exception(
                                 "Could not verify pilot assignment for route %s",
                                 _get(current, "id"),
@@ -1581,9 +1798,20 @@ class ClaimRouteView(discord.ui.View):
                     )
 
                     if not pilot_assigned:
+                        _debug_log(
+                            "ClaimRouteView.confirm: pilot %s NOT confirmed in crew for route %s (crew=%s)",
+                            self.pilot_if_user_id,
+                            _get(current, "id"),
+                            crew,
+                        )
                         break
 
                     if self.copilot_if_user_id:
+                        _debug_log(
+                            "ClaimRouteView.confirm: assigning co-pilot %s to route %s",
+                            self.copilot_if_user_id,
+                            _get(current, "id"),
+                        )
                         updated = await client.assign_crew(
                             str(_get(current, "id")),
                             self.copilot_if_user_id,
@@ -1604,7 +1832,8 @@ class ClaimRouteView(discord.ui.View):
                                         force=True,
                                     )
                                 )
-                            except Exception:
+                            except Exception as exc:
+
                                 log.exception(
                                     "Could not verify co-pilot assignment for route %s",
                                     _get(current, "id"),
@@ -1641,14 +1870,15 @@ class ClaimRouteView(discord.ui.View):
                     assigned.append(current)
                     failed_route = None
 
-                    if (
-                        str(
-                            _get(current, "destination_icao", "") or ""
-                        ).strip().upper() in hubs
-                    ):
+                    if len(assigned) >= len(self.routes_to_assign):
                         break
 
             if not assigned:
+                _debug_log(
+                    "ClaimRouteView.confirm: no routes assigned for aircraft=%s pilot=%s",
+                    registration,
+                    self.pilot_if_user_id,
+                )
                 await interaction.edit_original_response(
                     content=(
                         "I couldn't verify any route assignments. Contact a Live Admin "
@@ -1686,19 +1916,15 @@ class ClaimRouteView(discord.ui.View):
                     f"Co-pilot: {mention} · **{self.copilot_callsign}**\n"
                 )
 
-            if interaction.channel is None:
-                await interaction.edit_original_response(
-                    content=(
-                        "Routes were assigned, but I couldn't access this channel "
-                        "to post confirmation. Contact staff."
-                    ),
-                    embed=None,
-                    view=None,
-                )
-                return
+            leg_blocks = _route_leg_blocks(
+                self.cog.bot,
+                self.aircraft,
+                self.pilot,
+                assigned,
+            )
 
-            await interaction.channel.send(
-                f"✅ **Flight assigned to <@{interaction.user.id}>!**\n"
+            dispatch_message = (
+                f"✅ **Flight assignment confirmation**\n"
                 f"Pilot: **{pilot_name}**\n"
                 f"{copilot_line}"
                 f"Aircraft: **{registration}** ({_model_label(self.aircraft)})\n"
@@ -1707,27 +1933,89 @@ class ClaimRouteView(discord.ui.View):
                     if cargo_aircraft
                     else f"Airline hub: **{airline} · {hub}**\n"
                 )
-                + f"Route(s):\n{route_lines}\n"
+                + f"\n{leg_blocks}\n\n"
                 + f"Schedule: {schedule_order_note}\n\n"
-                + (f"{simbrief_lines}\n\n" if simbrief_lines else "")
-                + f"**Rules**\n{FLIGHT_RULES}",
-                suppress_embeds=True,
-                allowed_mentions=discord.AllowedMentions(
-                    users=True,
-                    roles=False,
-                    everyone=False,
-                ),
+
+                + f"**Rules**\n{FLIGHT_RULES}"
             )
+
+            dm_sent = False
+            try:
+                _debug_log("ClaimRouteView.confirm: sending dispatch DM to pilot %s (len=%d)", interaction.user.id, len(dispatch_message))
+                await _send_dm_chunks(interaction.user, dispatch_message, suppress_embeds=True)
+                _debug_log("ClaimRouteView.confirm: dispatch DM sent to pilot %s", interaction.user.id)
+                # (chunked DM sent above)
+
+                _ = (True,
+                )
+                dm_sent = True
+            except (discord.Forbidden, discord.HTTPException) as dm_exc:
+                _debug_log(
+                    "ClaimRouteView.confirm: pilot DM failed for %s: %s: %s",
+                    interaction.user.id,
+                    type(dm_exc).__name__,
+                    dm_exc,
+                )
+                log.warning("Could not send flight dispatch DM to pilot %s", interaction.user.id)
+
+            if self.copilot:
+                copilot_discord_id = (
+                    self.copilot.get("discordid")
+                    or self.copilot.get("discord_id")
+                )
+                if copilot_discord_id and str(copilot_discord_id).isdigit():
+                    try:
+                        copilot_user = self.cog.bot.get_user(int(copilot_discord_id))
+                        if copilot_user is None:
+                            copilot_user = await self.cog.bot.fetch_user(int(copilot_discord_id))
+                        if copilot_user:
+                            _debug_log("ClaimRouteView.confirm: sending dispatch DM to co-pilot %s (len=%d)", copilot_discord_id, len(dispatch_message))
+                            await _send_dm_chunks(copilot_user, dispatch_message, suppress_embeds=True)
+                            _debug_log("ClaimRouteView.confirm: dispatch DM sent to co-pilot %s", copilot_discord_id)
+            
+                            _ = (True,
+                            )
+                    except (discord.Forbidden, discord.HTTPException) as dm_exc:
+                        _debug_log(
+                            "ClaimRouteView.confirm: co-pilot DM failed for %s: %s: %s",
+                            copilot_discord_id,
+                            type(dm_exc).__name__,
+                            dm_exc,
+                        )
+                        log.warning("Could not send flight dispatch DM to co-pilot %s", copilot_discord_id)
 
             if failed_route is not None:
                 result = (
-                    f"⚠️ {len(assigned)} route(s) were assigned, but the next route "
+                    f"⚠️ **Flight partially assigned to <@{interaction.user.id}>!** "
+                    f"{len(assigned)} route(s) were assigned, but the next route "
                     "couldn't be confirmed. Contact staff before retrying."
+                )
+            elif dm_sent:
+                result = (
+                    f"✅ **Flight assigned to <@{interaction.user.id}>!** "
+                    f"Aircraft: **{registration}** ({len(assigned)} route(s)). "
+                    "Dispatch briefing, SimBrief, and FlightAware links have been sent to your **DMs**."
                 )
             else:
                 result = (
-                    f"✅ All {len(assigned)} selected route(s) were verified and posted."
+                    f"✅ **Flight assigned to <@{interaction.user.id}>!** "
+                    f"Aircraft: **{registration}** ({len(assigned)} route(s)). "
+                    "⚠️ Could not send your dispatch briefing via DM (your DMs appear to be closed). "
+                    "Please enable direct messages to receive dispatch briefings."
                 )
+
+            if interaction.channel is not None:
+                try:
+                    await interaction.channel.send(
+                        result,
+                        allowed_mentions=discord.AllowedMentions(
+                            users=True,
+                            roles=False,
+                            everyone=False,
+                        ),
+                    )
+                except discord.HTTPException:
+                    pass
 
             await interaction.edit_original_response(
                 content=result,
@@ -1735,8 +2023,16 @@ class ClaimRouteView(discord.ui.View):
                 view=None,
             )
 
-        except Exception:
+        except Exception as exc:
+
             log.exception("Failed to assign Infinite Flight schedule crew")
+            _debug_log(
+                "ClaimRouteView.confirm: exception (aircraft=%s, pilot=%s, assigned=%d)",
+                registration,
+                self.pilot_if_user_id,
+                len(assigned),
+                exc=exc,
+            )
 
             message = (
                 f"⚠️ {len(assigned)} route(s) may have been assigned. Check the schedule "
@@ -1754,7 +2050,8 @@ class ClaimRouteView(discord.ui.View):
                     embed=None,
                     view=None,
                 )
-            except Exception:
+            except Exception as exc:
+
                 log.exception("Could not update assignment response")
         finally:
             self.cog._booking_lock.release()
@@ -1928,7 +2225,8 @@ class RequestFlightCog(commands.Cog):
             if fleet_service is not None:
                 try:
                     await fleet_service.enrich_fleet(self._aircraft_cache)
-                except Exception:
+                except Exception as exc:
+
                     log.exception(
                         "Could not enrich request-flight aircraft with VA database models."
                     )
@@ -1988,7 +2286,9 @@ class RequestFlightCog(commands.Cog):
                 schedules = await client.list_aircraft_schedules(aircraft_id)
 
             except Exception as exc:
+
                 error_name = type(exc).__name__.lower()
+                _debug_log("get_schedules failed for aircraft_id=%s", aircraft_id, exc=exc)
                 error_text = str(exc)
 
                 if "ratelimit" in error_name or "429" in error_text:
@@ -2089,6 +2389,7 @@ class RequestFlightCog(commands.Cog):
                                 force=False,
                             )
                         except Exception as exc:
+
                             log.warning(
                                 "Could not refresh schedules for aircraft %s (%s)",
                                 aircraft_id,
@@ -2251,7 +2552,8 @@ class RequestFlightCog(commands.Cog):
                 )
 
             await interaction.followup.send(embed=embed, ephemeral=True)
-        except Exception:
+        except Exception as exc:
+
             log.exception(
                 "Could not load current assignments for Discord user %s",
                 interaction.user.id,
@@ -2266,6 +2568,7 @@ class RequestFlightCog(commands.Cog):
         description="Choose an aircraft and a scheduled route chain to request",
     )
     async def request_flight(self, interaction: discord.Interaction):
+        _debug_log("/request-flight invoked by discord_user=%s (%s)", interaction.user.id, interaction.user)
         await interaction.response.defer(
             ephemeral=True,
             thinking=True,
@@ -2322,7 +2625,8 @@ class RequestFlightCog(commands.Cog):
                         profile_data = await if_api_manager.get_user_by_ifc_username(
                             community_username
                         )
-                    except Exception:
+                    except Exception as exc:
+
                         log.exception(
                             "Could not resolve the Community profile for pilot %s",
                             pilot.get("callsign", "unknown"),
@@ -2434,8 +2738,10 @@ class RequestFlightCog(commands.Cog):
                 ephemeral=True,
             )
 
-        except Exception:
+        except Exception as exc:
+
             log.exception("Could not load aircraft for /request-flight")
+            _debug_log("/request-flight failed", exc=exc)
 
             await interaction.followup.send(
                 "I couldn't load Qatari Virtual's aircraft. Please try again shortly.",
@@ -2443,7 +2749,7 @@ class RequestFlightCog(commands.Cog):
             )
 
     async def show_aircraft_route(self, interaction, pilot, aircraft):
-        """Load an aircraft schedule and let the pilot select a valid starting route."""
+        _debug_log("show_aircraft_route: start for pilot=%s aircraft=%s", pilot.get("callsign"), _registration(aircraft))
         await interaction.response.defer(
             ephemeral=True,
             thinking=False,
@@ -2516,21 +2822,32 @@ class RequestFlightCog(commands.Cog):
                 ):
                     continue
 
-                chain = (
-                    _build_cargo_route_chain(schedules, index)
+                chains = (
+                    [_build_cargo_route_chain(schedules, index)]
                     if cargo_aircraft
-                    else _build_connected_route_chain(schedules, index, hubs)
+                    else _build_connected_route_chains(schedules, index, hubs)
                 )
+                chains = [c for c in chains if c]
 
-                if chain:
-                    choices.append((index, chain))
+                if chains:
+                    for chain in chains:
+                        choices.append((index, chain))
                     seen_start_routes.add(route_key)
+                    longest_chain = max(chains, key=len)
                     included_route_ids.update(
                         str(_get(chain_route, "id"))
-                        for chain_route in chain
+                        for chain_route in longest_chain
                         if _get(chain_route, "id") not in (None, "")
                     )
 
+            _debug_log(
+                "show_aircraft_route: %s (%s) active_schedules=%d choices=%d -> %s",
+                registration,
+                aircraft_id,
+                len(schedules),
+                len(choices),
+                [(idx, len(ch), _route_ids(ch)) for idx, ch in choices],
+            )
             if not choices:
                 if cargo_aircraft:
                     no_routes_message = (
@@ -2607,7 +2924,7 @@ class RequestFlightCog(commands.Cog):
             embed.add_field(
                 name="Aircraft booking limit",
                 value=(
-                    "Maximum **2 aircraft with unflown outbound routes per pilot**. "
+                    "Maximum **3 aircraft with unflown outbound routes per pilot**. "
                     "Once a route takes off, its aircraft no longer counts. Return "
                     "legs do not count toward the limit."
                 ),
@@ -2629,12 +2946,19 @@ class RequestFlightCog(commands.Cog):
             )
 
         except Exception as exc:
+
             log.exception(
                 "Could not inspect selected aircraft (registration=%s, aircraft_id=%s)",
                 _registration(aircraft),
                 _get(aircraft, "id"),
             )
 
+            _debug_log(
+                "show_aircraft_route failed (registration=%s, aircraft_id=%s)",
+                _registration(aircraft),
+                _get(aircraft, "id"),
+                exc=exc,
+            )
             error_text = str(exc)
 
             if "cooldown is active" in error_text.lower():
@@ -2664,7 +2988,7 @@ class RequestFlightCog(commands.Cog):
         start_index,
         routes,
     ):
-        """Show confirmation for the route chain the pilot selected."""
+        _debug_log("show_route_confirmation: start_index=%s routes=%s", start_index, _route_ids(routes))
         try:
             registration = _registration(aircraft)
             airline = _airline_name(aircraft)
@@ -2690,17 +3014,27 @@ class RequestFlightCog(commands.Cog):
                 )
                 return
 
-            current_chain = (
-                _build_cargo_route_chain(schedules, start_index)
+            valid_chains = (
+                [_build_cargo_route_chain(schedules, start_index)]
                 if cargo_aircraft
-                else _build_connected_route_chain(
+                else _build_connected_route_chains(
                     schedules,
                     start_index,
                     hubs,
                 )
             )
 
-            if not current_chain or _route_ids(current_chain) != _route_ids(routes):
+            target_ids = _route_ids(routes)
+            matched_chain = next(
+                (
+                    chain
+                    for chain in valid_chains
+                    if _route_ids(chain) == target_ids
+                ),
+                None,
+            )
+
+            if not matched_chain:
                 await interaction.response.send_message(
                     "The selected route chain is no longer valid. Please choose a route again.",
                     ephemeral=True,
@@ -2780,8 +3114,10 @@ class RequestFlightCog(commands.Cog):
 
             view.message = interaction.message
 
-        except Exception:
+        except Exception as exc:
+
             log.exception("Could not display route confirmation")
+            _debug_log("show_route_confirmation failed for start_index=%s", start_index, exc=Exception("see traceback above"))
             if not interaction.response.is_done():
                 await interaction.response.send_message(
                     "I couldn't prepare that route confirmation. Please try again.",
