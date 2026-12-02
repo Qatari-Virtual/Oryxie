@@ -29,6 +29,7 @@ class StoppedFlightModel:
                 two_hour_sent TINYINT(1) NOT NULL DEFAULT 0,
                 three_hour_sent TINYINT(1) NOT NULL DEFAULT 0,
                 four_hour_sent TINYINT(1) NOT NULL DEFAULT 0,
+                resumed_notice_sent TINYINT(1) NOT NULL DEFAULT 0,
                 claim_user_id VARCHAR(64) NULL,
                 alert_channel_id VARCHAR(32) NULL,
                 alert_message_id VARCHAR(32) NULL,
@@ -93,6 +94,7 @@ class StoppedFlightModel:
         "two_hour_sent",
         "three_hour_sent",
         "four_hour_sent",
+        "resumed_notice_sent",
         "claim_user_id",
         "alert_channel_id",
         "alert_message_id",
@@ -131,6 +133,11 @@ class StoppedFlightModel:
             (
                 "eta_warning_last_attempt_at",
                 "DATETIME NULL",
+            ),
+            (
+                "resumed_notice_sent",
+                "TINYINT(1) NOT NULL DEFAULT 0",
+                # datetime null placeholder
             ),
         )
         for column_name, column_definition in columns:
