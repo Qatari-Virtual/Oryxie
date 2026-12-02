@@ -126,7 +126,7 @@ sequenceDiagram
             alt In holding/stopped > threshold
                 Task->>Discord: Send 30-min ETA warning DM to pilot
                 Task->>DB: record_warning_sent()
-            else Incident abandoned (> 4 hours)
+            else Incident abandoned (> 6 hours)
                 Task->>Discord: Post staff alert in STOPPED_FLIGHT_STAFF_CHANNEL_ID
                 Task->>Discord: Trigger recovery wave DMs to eligible Fleet role
             end

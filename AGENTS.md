@@ -106,7 +106,7 @@ Oryxie enforces a strict multi-tier architecture. Never blur layer boundaries:
      ```bash
      pytest
      ```
-   - Write unit tests in `tests/` for new business logic or bug fixes using mocks for external APIs and Discord objects.
+   - Do not create new test files unless explicitly requested by the user.
 6. **Persistent Task & Progress Logging (Markdown Handoff)**:
    - When working on any multi-step feature, epic, or plan (such as files in `docs/*-plan.md`), continuously record everything you do in a Markdown tracking file so a fresh conversation can resume with full history if the current chat overloads.
    - Update the active plan/progress `.md` file in `docs/` (or create `docs/<feature>-progress.md` if none exists) **after each completed task/module and before finishing your turn**:
