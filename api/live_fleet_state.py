@@ -1680,7 +1680,7 @@ class LiveFleetService:
                         state.is_actively_flying = not state.is_on_ground
                         state.is_parked = state.is_on_ground
                         state.is_stopped = False
-                            state.is_stopped = False
+                        state.is_stopped = False
                         state.is_stopped = False
                         state.is_stopped = False
                         if v2_flight.get("isConnected") is False and not state.is_on_ground:
