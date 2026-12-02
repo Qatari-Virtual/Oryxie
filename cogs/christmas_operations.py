@@ -899,9 +899,14 @@ class ChristmasOperationsCog(commands.Cog):
     def _build_board_embed(self, summary: Dict[str, Any]) -> discord.Embed:
         cfg = self.bot.christmas_service.load_config()
         branding = cfg.get("ui_branding") or {}
-        title = str(branding.get("board_title") or "⚡ CHRISTMAS OPS 2026 // COMMAND BOARD")
-        color = _parse_hex_color(branding.get("board_color_hex"), 0x5865F2)
+        title = str(branding.get("board_title") or "🎄 QRV CHRISTMAS OPERATIONS 2026")
+        color = _parse_hex_color(branding.get("board_color_hex"), 0x8A1538)
         bar_emojis = branding.get("bar_emojis")
+        has_custom_bar = isinstance(bar_emojis, dict) and any(bar_emojis.values())
+
+        bot_emojis = getattr(self.bot, "emojis", None)
+        qata = discord.utils.get(bot_emojis, name="qata") if isinstance(bot_emojis, (list, tuple, set)) else None
+        qata_emoji = str(qata) if qata else "✈️"
 
         target = int(summary.get("target_pax") or 5000)
         east_collected = int(summary.get("east_collected") or 0)
@@ -914,89 +919,99 @@ class ChristmasOperationsCog(commands.Cog):
 
         overall_pct = (west_delivered / target * 100.0) if target > 0 else 0.0
         east_pct = (east_collected / target * 100.0) if target > 0 else 0.0
+        west_pct = (west_delivered / target * 100.0) if target > 0 else 0.0
         remaining_pax = max(0, target - west_delivered)
+
+        def _fmt_bar(pct: float) -> str:
+            raw = _progress_bar(pct, length=12, emojis=bar_emojis if has_custom_bar else None)
+            return raw if has_custom_bar else f"`{raw}`"
 
         embed = discord.Embed(
             title=title,
             description=(
-                "**STATUS:** 🟢 `ACTIVE` • **18-Day Airlift Operations**\n"
-                "Click **🛫 Dispatch Flight** to book a charter leg from `OTHH`, and file via **`/cpsc`** after landing."
+                f"{qata_emoji} **18-Day Holiday Airlift • East Collection → Doha (`OTHH`) → West Distribution**\n"
+                "Fly passengers from **East → OTHH** to fill the transfer pool, then deliver them **OTHH → West**!"
             ),
             color=color,
         )
-        if branding.get("banner_url") or branding.get("board_banner_url"):
+        if branding.get("board_banner_url") or branding.get("banner_url"):
             embed.set_image(url=branding.get("board_banner_url") or branding.get("banner_url"))
         if branding.get("board_thumbnail_url"):
             embed.set_thumbnail(url=branding["board_thumbnail_url"])
 
-        # Main Progress Stat Card (Mockup C style)
-        bar_str = _progress_bar(overall_pct, length=12, emojis=bar_emojis)
-        formatted_bar = bar_str if bar_emojis else f"`{bar_str}`"
-
+        # Overall Airlift Goal
         embed.add_field(
-            name="🎯 Mission Progress",
+            name="🎯 Overall Airlift Goal",
             value=(
-                f"# {overall_pct:.1f}%\n"
-                f"**AIRLIFT COMPLETE**\n"
-                f"{formatted_bar}\n"
-                f"`TARGET: {target:,} PAX` • `DELIVERED: {west_delivered:,}` • `REMAINING: {remaining_pax:,}`"
+                f"{_fmt_bar(overall_pct)} **{overall_pct:.1f}%**\n"
+                f"**{west_delivered:,} / {target:,} PAX** delivered West • **{remaining_pax:,} PAX** remaining"
             ),
             inline=False,
         )
 
-        # 3 Phase Cards
+        # East Collection, OTHH Transfer Pool, West Delivered
         embed.add_field(
-            name="🔵 Phase 1: Collection",
+            name=f"{qata_emoji} East Collection (→ OTHH)",
             value=(
-                f"Collected: **{east_collected:,}** ({east_pct:.1f}%)\n"
-                f"In Transit: **{east_reserved:,}**\n"
-                f"Remaining: **{east_available:,}**"
+                f"{_fmt_bar(east_pct)} **{east_pct:.1f}%**\n"
+                f"Collected: **{east_collected:,}** • In Transit: **{east_reserved:,}** • Remaining: **{east_available:,}**"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="🕌 OTHH Transfer Pool",
+            value=(
+                f"Available to Dispatch West: **{othh_available:,} PAX**\n"
+                f"Reserved Outbound: **{othh_reserved:,} PAX** • Total at Hub: **{othh_pool:,} PAX**"
             ),
             inline=True,
         )
         embed.add_field(
-            name="🟡 Hub: Transit (OTHH)",
+            name="🎄 West Delivered (OTHH →)",
             value=(
-                f"Available: **{othh_available:,} PAX**\n"
-                f"Reserved: **{othh_reserved:,} PAX**\n"
-                f"Total Pool: **{othh_pool:,} PAX**"
-            ),
-            inline=True,
-        )
-        embed.add_field(
-            name="🟢 Phase 2: Delivered West",
-            value=(
-                f"Delivered: **{west_delivered:,} PAX**\n"
-                f"Target: **{target:,} PAX**\n"
-                f"Remaining: **{remaining_pax:,} PAX**"
+                f"{_fmt_bar(west_pct)} **{west_pct:.1f}%**\n"
+                f"Delivered: **{west_delivered:,} / {target:,} PAX**"
             ),
             inline=True,
         )
 
-        # Operational Fleet Status
+        # Live Fleet & Operational Instructions
         embed.add_field(
-            name="✈️ Fleet Operations",
+            name="🛫 How to Operate & Live Fleet",
             value=(
-                f"> 🛫 **{summary.get('active_dispatches', 0)}** Active Dispatches ({summary.get('active_legs', 0)} legs)\n"
-                f"> 🔄 **{summary.get('open_return_legs', 0)}** Open Return Legs • 📋 **{summary.get('pending_pireps', 0)}** Pending PIREPs"
+                f"• Click **🛫 Dispatch Flight** below to book a 2-leg charter from `OTHH`.\n"
+                f"• File your PIREP via **`/cpsc`** after landing (fixed **3x** multiplier).\n"
+                f"• Active Dispatches: **{summary.get('active_dispatches', 0)}** ({summary.get('active_legs', 0)} legs) • "
+                f"Open Returns: **{summary.get('open_return_legs', 0)}** • Pending PIREPs: **{summary.get('pending_pireps', 0)}**"
             ),
             inline=False,
         )
 
-        # Top Ticket Holders Squadron Leaderboard
+        # Christmas Ticket Information
+        embed.add_field(
+            name="🎟️ Christmas Tickets & Cookies",
+            value=(
+                "🎫 **1 Passenger = 1 Christmas Ticket**\n"
+                "🎁 Earn tickets on passenger-carrying flights.\n"
+                "🚫 Empty positioning and return flights do not earn tickets.\n\n"
+                "🍪 Collect Christmas Cookies through the Cookie Dropper "
+                "and explore the Christmas Shop for seasonal rewards!"
+            ),
+            inline=False,
+        )
+
+        # Top Ticket Holders Leaderboard
         top_holders = summary.get("top_holders") or []
         if top_holders:
             medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
-            lb_lines = []
-            for idx, row in enumerate(top_holders[:5]):
-                medal = medals[idx] if idx < len(medals) else f"#{idx+1}"
-                lb_lines.append(
-                    f"`#{idx+1}` {medal} **{row['callsign']}** — `{int(row['total_balance']):,} Tickets`"
-                )
-            embed.add_field(name="🎟️ Squadron Leaderboard", value="\n".join(lb_lines), inline=False)
+            lb_lines = [
+                f"{medals[idx] if idx < len(medals) else f'#{idx+1}'} **{row['callsign']}** — `{int(row['total_balance']):,} Tickets`"
+                for idx, row in enumerate(top_holders[:5])
+            ]
+            embed.add_field(name="🏆 Top Ticket Holders", value="\n".join(lb_lines), inline=False)
 
         now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        embed.set_footer(text=f"⚡ Auto-synced with CrewCenter PIREPs • Last synced {now_utc}")
+        embed.set_footer(text=f"🎄 QRV Christmas Operations 2026 • Every Passenger Counts! ✈️ • Last synced {now_utc}")
         return embed
 
     async def refresh_live_board(self) -> Optional[discord.Message]:

@@ -25,19 +25,12 @@ log = logging.getLogger(__name__)
 
 
 def _debug_log(message, *args, exc=None):
-    """Emit debug/error logs to both logger (discord.log) and stdout (pm2 logs)."""
+    """Emit debug/error logs via standard logging (no stdout spam)."""
     formatted = message % args if args else str(message)
-    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     if exc is not None:
-        tb = traceback.format_exc()
-        print(
-            f"[{ts} UTC] [ERROR][request_flight] {formatted} | {type(exc).__name__}: {exc}\n{tb}",
-            flush=True,
-        )
         log.exception(formatted)
     else:
-        print(f"[{ts} UTC] [DEBUG][request_flight] {formatted}", flush=True)
-        log.info(formatted)
+        log.debug(formatted)
 
 
 async def _send_dm_chunks(user, content, suppress_embeds=True, limit=1950):
@@ -1383,7 +1376,9 @@ class ClaimRouteView(discord.ui.View):
         airline = _airline_name(self.aircraft)
         cargo_aircraft = is_cargo_registration(registration)
 
-        await self.cog._booking_lock.acquire()
+        booking_lock = self.cog._get_booking_lock(str(_get(self.aircraft, "id")))
+        confirm_started = time.monotonic()
+        await booking_lock.acquire()
         try:
             manager = getattr(self.cog.bot, "if_live_manager", None)
 
@@ -2054,7 +2049,14 @@ class ClaimRouteView(discord.ui.View):
 
                 log.exception("Could not update assignment response")
         finally:
-            self.cog._booking_lock.release()
+            if booking_lock.locked():
+                booking_lock.release()
+            log.info(
+                "RequestFlight confirm finished for %s in %.2fs (assigned=%d)",
+                registration,
+                time.monotonic() - confirm_started,
+                len(assigned),
+            )
 
     @discord.ui.button(
         label="Cancel",
@@ -2164,6 +2166,10 @@ class RequestFlightCog(commands.Cog):
         self._scan_lock = asyncio.Lock()
         self._rate_limit_until = 0.0
         self._booking_lock = asyncio.Lock()
+        self._booking_locks = {}
+
+    def _get_booking_lock(self, aircraft_id: str) -> asyncio.Lock:
+        return self._booking_locks.setdefault(str(aircraft_id), asyncio.Lock())
 
     async def get_organization_schedules(self, client):
         """Fetch every organization schedule for an authoritative booking check."""

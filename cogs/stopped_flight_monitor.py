@@ -29,19 +29,12 @@ log = logging.getLogger(__name__)
 
 
 def _debug_log(message, *args, exc=None):
-    """Emit debug/error logs to both logger (discord.log) and stdout (pm2 logs)."""
+    """Emit debug/error logs via standard logging (no stdout spam)."""
     formatted = message % args if args else str(message)
-    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     if exc is not None:
-        tb = traceback.format_exc()
-        print(
-            f"[{ts} UTC] [ERROR][stopped_flight_monitor] {formatted} | {type(exc).__name__}: {exc}\n{tb}",
-            flush=True,
-        )
         log.exception(formatted)
     else:
-        print(f"[{ts} UTC] [DEBUG][stopped_flight_monitor] {formatted}", flush=True)
-        log.info(formatted)
+        log.debug(formatted)
 
 ORG_ID = os.getenv("IF_ORGANIZATION_ID", "").strip()
 GUILD_ID = int(os.getenv("GUILD_ID", "0") or 0)
@@ -1108,6 +1101,8 @@ class StoppedFlightMonitor(commands.Cog):
         self._status_log_initialized = False
         self._live_flight_trackers = {}
         self._flight_plan_cache = {}
+        self._pending_stopped_confirmations = set()
+        self._pending_status_changes = {}
         self.monitor_stopped_flights.start()
 
     def cog_unload(self):
@@ -1615,8 +1610,10 @@ class StoppedFlightMonitor(commands.Cog):
                     try:
                         position = positions.get(aircraft_id)
                         if position is None:
-                            position = await client.get_aircraft_position(aircraft_id)
-                            positions[aircraft_id] = position
+                            position = await client.get_aircraft_position(aircraft_id) if schedules_by_aircraft.get(aircraft_id) else None
+                            if position is None:
+                    continue
+                positions[aircraft_id] = position
                         await self._process_schedule(
                             client,
                             model,
@@ -1925,12 +1922,14 @@ class StoppedFlightMonitor(commands.Cog):
             position = positions.get(aircraft_id)
             if position is None:
                 try:
-                    position = await client.get_aircraft_position(aircraft_id)
+                    position = await client.get_aircraft_position(aircraft_id) if schedules_by_aircraft.get(aircraft_id) else None
                 except Exception:
                     log.exception(
                         "Could not load position for aircraft status log %s",
                         aircraft_id,
                     )
+                    continue
+                if position is None:
                     continue
                 positions[aircraft_id] = position
             registration = str(
@@ -2000,6 +1999,17 @@ class StoppedFlightMonitor(commands.Cog):
             if prev_status is None and norm_reg in previous_by_reg:
                 prev_status = previous_by_reg[norm_reg]
             if prev_status is None or prev_status != status_text:
+                if status_text.startswith("STOPPED IN AIR") or "LOCATION UNKNOWN" in status_text:
+                    pending = getattr(self, "_pending_status_changes", None)
+                    if pending is None:
+                        pending = {}
+                        self._pending_status_changes = pending
+                    if pending.get(aircraft_id) != status_text:
+                        pending[aircraft_id] = status_text
+                        continue
+                    pending.pop(aircraft_id, None)
+                elif hasattr(self, "_pending_status_changes"):
+                    self._pending_status_changes.pop(aircraft_id, None)
                 changed.append((aircraft_id, registration, status_text))
         if not changed:
             return positions
@@ -2280,7 +2290,18 @@ class StoppedFlightMonitor(commands.Cog):
                 expected_lifecycle=row["lifecycle"],
             )
 
+        if not stopped_airborne and hasattr(self, "_pending_stopped_confirmations"):
+            self._pending_stopped_confirmations.discard(schedule_id)
         if stopped_airborne and not row["stopped_since"]:
+            pending_stops = getattr(self, "_pending_stopped_confirmations", None)
+            if pending_stops is None:
+                pending_stops = set()
+                self._pending_stopped_confirmations = pending_stops
+            if schedule_id not in pending_stops:
+                pending_stops.add(schedule_id)
+                log.debug("Awaiting 2nd poll confirmation for stopped aircraft %s (%s)", schedule_id, registration)
+                return
+            pending_stops.discard(schedule_id)
             log.info(
                 "Detected stopped airborne aircraft! Setting stopped_since for schedule %s (%s, registration %s)",
                 schedule_id,
@@ -2314,6 +2335,23 @@ class StoppedFlightMonitor(commands.Cog):
                 await self._announce_new_stopped_aircraft(row)
         elif row["stopped_since"] and not stopped_airborne:
             if row["lifecycle"] == "available":
+                updated_rows = await model.update_incident(
+                    schedule_id,
+                    {"lifecycle": "resumed", "resumed_notice_sent": 1},
+                    expected_lifecycle="available",
+                )
+                if updated_rows and not row.get("resumed_notice_sent"):
+                    await self._expire_claim_messages(
+                        model,
+                        schedule_id,
+                        "Aircraft resumed; this claim is no longer available.",
+                        reply_text=(
+                            "This claim is no longer available because the aircraft resumed. "
+                            "The original pilot should be noted for any 50/50 PIREP tracking."
+                        ),
+                    )
+                return
+            if False:
                 await model.update_incident(
                     schedule_id,
                     {"lifecycle": "resumed"},
@@ -2600,6 +2638,18 @@ class StoppedFlightMonitor(commands.Cog):
         original_ids = json.loads(row["original_crew_json"] or "[]")
         current_ids = {_crew_user_id(member) for member in _crew_members(schedule)}
         try:
+            manager = getattr(self.bot, "if_live_manager", None)
+            if manager and hasattr(manager, "get_live_fleet") and asyncio.iscoroutinefunction(manager.get_live_fleet):
+                fresh_snapshot = await manager.get_live_fleet(ORG_ID, force_refresh=True, pilot_id=TOKEN_OWNER_ID)
+                fresh_ac = fresh_snapshot.get(str(row["aircraft_id"])) if fresh_snapshot else None
+                if fresh_ac is not None and not fresh_ac.is_stopped:
+                    log.info(
+                        "Aborted 6-hour unassignment for %s (%s): fresh live check shows aircraft is no longer stopped (%s).",
+                        row.get("registration"),
+                        schedule_id,
+                        fresh_ac.formatted_status,
+                    )
+                    return None
             if executive_ids is None:
                 executive_ids = await self._executive_crew_ids(original_ids)
             removable_ids = [
@@ -2846,7 +2896,7 @@ class StoppedFlightMonitor(commands.Cog):
                 [],
                 notes=[
                     "Could not post the public recovery alert. The bot will retry "
-                    "on the next monitor cycle; recovery DMs are scheduled at two hours."
+                    "on the next monitor cycle; recovery DMs are scheduled at 7 hours."
                 ],
             )
             return False
@@ -3360,6 +3410,7 @@ class StoppedFlightMonitor(commands.Cog):
                     else "The previous crew was removed. "
                 )
                 original_pilot_callsign = await self._original_pilot_callsign(row)
+                message = None
                 # Recovery DM wave commented out to avoid DM spam
                 # message = await member.send(
                 #     f"**Stopped flight available now**\n"
@@ -3407,8 +3458,13 @@ class StoppedFlightMonitor(commands.Cog):
                         if claimant and str(claimant).isdigit()
                         else "This flight has already been booked."
                     )
-                    await self._edit_claim_message(
-                        str(message.channel.id), str(message.id), booked_text
+                    if message is not None:
+                        await self._edit_claim_message(
+                            str(message.channel.id), str(message.id), booked_text
+                        )
+                    if False:
+                        (
+                        0
                     )
                     break
             except (discord.Forbidden, discord.HTTPException):
@@ -3560,7 +3616,7 @@ class StoppedFlightMonitor(commands.Cog):
         channel = self.bot.get_channel(STAFF_CHANNEL_ID)
         if channel is None:
             channel = await self.bot.fetch_channel(STAFF_CHANNEL_ID)
-        hours = max(4, int(elapsed.total_seconds() // 3600))
+        hours = max(6, int(elapsed.total_seconds() // 3600))
         await channel.send(
             f"**Stopped flight unresolved for {hours} hours**\n"
             f"Aircraft: **{row['registration']}** · Flight: **{row['callsign']}**\n"
@@ -3660,12 +3716,46 @@ class StoppedFlightMonitor(commands.Cog):
                 continue
             if state == STOPPED_POSITION_STATE:
                 continue
+            updated_closed = await model.update_incident(
+                schedule_id,
+                {"lifecycle": "completed"},
+                expected_lifecycle=row["lifecycle"],
+            )
+            if updated_closed and row["lifecycle"] == "available":
+                await self._expire_claim_messages(
+                    model,
+                    schedule_id,
+                    "This flight is no longer available to claim.",
+                    reply_text=(
+                        "This claim expired because the aircraft is no longer available to claim."
+                    ),
+                )
+            continue
+            if False:
+                continue
             await model.update_incident(
                 schedule_id,
                 {"lifecycle": "completed"},
                 expected_lifecycle=row["lifecycle"],
             )
             if row["lifecycle"] == "available":
+                updated_rows = await model.update_incident(
+                    schedule_id,
+                    {"lifecycle": "resumed", "resumed_notice_sent": 1},
+                    expected_lifecycle="available",
+                )
+                if updated_rows and not row.get("resumed_notice_sent"):
+                    await self._expire_claim_messages(
+                        model,
+                        schedule_id,
+                        "Aircraft resumed; this claim is no longer available.",
+                        reply_text=(
+                            "This claim is no longer available because the aircraft resumed. "
+                            "The original pilot should be noted for any 50/50 PIREP tracking."
+                        ),
+                    )
+                return
+            if False:
                 await self._expire_claim_messages(
                     model,
                     schedule_id,
@@ -3943,6 +4033,8 @@ class StoppedFlightMonitor(commands.Cog):
             return []
         if not hasattr(self, "_flight_plan_cache"):
             self._flight_plan_cache = {}
+        self._pending_stopped_confirmations = set()
+        self._pending_status_changes = {}
         cached = self._flight_plan_cache.get(v2_flight_id)
         if cached is not None:
             return cached
