@@ -386,6 +386,7 @@ class ChristmasService:
         target_pax = int(cfg.get("target_pax") or 5000)
         pool = await self.bot.christmas_model.get_pool_summary(target_pax)
         stats = await self.bot.christmas_model.get_board_stats()
+        recent_dispatches = await self.bot.christmas_model.get_recent_dispatches(limit=3)
         top_holders = await self.bot.event_transaction_model.get_strict_top_holders(
             limit=5,
             event_name=self._event_name(),
@@ -394,6 +395,7 @@ class ChristmasService:
         return {
             **pool,
             **stats,
+            "recent_dispatches": recent_dispatches,
             "top_holders": top_holders,
             "west_min_ratio": float(cfg.get("west_min_pool_ratio") or 0.90),
         }
@@ -1491,6 +1493,7 @@ class ChristmasService:
             if status == 2:
                 await self.bot.christmas_model.clear_pirep_link(sched_id)
                 summary["rejected_legs"] += 1
+                summary["board_needs_refresh"] = True
                 summary["log_events"].append(
                     f"❌ **PIREP Rejected:** `{dispatch_code}` Leg {leg_num} (`PIREP #{pirep_id}`) "
                     "was rejected — link cleared so the pilot can fix and re-run `/cpsc`."
