@@ -594,6 +594,7 @@ class EventsModel:
               ON e.week_id = c.week_id AND e.event_id = c.event_id
             SET c.claim_status = 'cancelled',
                 c.active_claim = NULL,
+                c.coordinator_claim_slot = NULL,
                 c.reminder_status = IF(
                     c.reminder_status IN ('pending', 'sending'),
                     'cancelled',
@@ -1089,6 +1090,8 @@ class EventsModel:
                                FROM events_weekly_claims coordinator_claim
                                WHERE coordinator_claim.week_id = e.week_id
                                  AND coordinator_claim.claimed_by = %s
+                                 AND coordinator_claim.claim_status = 'claimed'
+                                 AND coordinator_claim.active_claim = 1
                                  AND coordinator_claim.coordinator_claim_slot = 1
                            ) THEN 1 ELSE 2 END
                          ELSE NULL END
@@ -1105,6 +1108,8 @@ class EventsModel:
                           FROM events_weekly_claims coordinator_claim
                           WHERE coordinator_claim.week_id = e.week_id
                             AND coordinator_claim.claimed_by = %s
+                            AND coordinator_claim.claim_status = 'claimed'
+                            AND coordinator_claim.active_claim = 1
                       ) < 2
                   )
                 """,
@@ -1229,6 +1234,7 @@ class EventsModel:
               ON e.week_id = c.week_id AND e.event_id = c.event_id
             SET c.claim_status = 'cancelled',
                 c.active_claim = NULL,
+                c.coordinator_claim_slot = NULL,
                 c.reminder_status = IF(
                     c.reminder_status = 'sent', 'sent', 'cancelled'
                 ),

@@ -299,17 +299,25 @@ class ClaimCancelView(discord.ui.View):
                 utc_now(),
             )
         except Exception:
-            logger.exception("Could not cancel event claim %s.", claim_id)
+            logger.exception(
+                "Could not cancel event claim %s (week=%s, event=%s, actor=%s).",
+                claim_id,
+                claim["week_id"],
+                claim["event_id"],
+                interaction.user.id,
+            )
             await interaction.followup.send(
                 "The claim could not be cancelled. Please try again later.",
                 ephemeral=True,
             )
+            self.stop()
             return
         if not cancelled:
             await interaction.followup.send(
                 "That claim is no longer active or does not belong to you.",
                 ephemeral=True,
             )
+            self.stop()
             return
         lead_updated = await self.cog.service.sync_announcement_event_lead(
             claim["week_id"], str(claim["event_id"])
@@ -321,20 +329,40 @@ class ClaimCancelView(discord.ui.View):
             saved_claim = await self.cog.model.get_claim_by_id(claim_id)
             if not saved_claim:
                 raise RuntimeError("The cancelled claim record could not be retrieved.")
-            await self.cog.service.send_claim_cancellation_notification(saved_claim)
+            delivered = await self.cog.service.send_claim_cancellation_notification(
+                saved_claim
+            )
         except Exception:
             logger.exception(
-                "Claim %s was cancelled; public notice will be retried.",
+                "Claim %s was cancelled (week=%s, event=%s, actor=%s, "
+                "lead_updated=%s); public notice will be retried.",
                 claim_id,
+                claim["week_id"],
+                claim["event_id"],
+                interaction.user.id,
+                lead_updated,
             )
+            delivered = False
+
+        logger.info(
+            "Event claim %s cancelled (week=%s, event=%s, actor=%s, "
+            "lead_updated=%s, thread_notified=%s).",
+            claim_id,
+            claim["week_id"],
+            claim["event_id"],
+            interaction.user.id,
+            lead_updated,
+            delivered,
+        )
+        if not delivered:
             await interaction.followup.send(
                 f"Claim cancelled for **{claim['event_name']}**. The public thread "
                 "notice is queued for automatic retry."
                 + (
                     ""
                     if lead_updated
-                    else " The announcement Lead field could not be updated; "
-                    "please notify a manager."
+                    else " The Google Sheets/announcement Lead field is also queued "
+                    "for retry; please notify a manager if it does not update."
                 ),
                 ephemeral=True,
             )
@@ -346,8 +374,8 @@ class ClaimCancelView(discord.ui.View):
         )
         if not lead_updated:
             confirmation += (
-                " The announcement Lead field could not be updated; "
-                "please notify a manager."
+                " The Google Sheets/announcement Lead field is queued for retry; "
+                "please notify a manager if it does not update."
             )
         await interaction.followup.send(confirmation, ephemeral=True)
         self.stop()
