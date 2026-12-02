@@ -74,6 +74,7 @@ class EventsService:
         self._announcement_lead_locks: dict[str, asyncio.Lock] = {}
         self._last_sent_claim_notification_audit: Optional[datetime] = None
         self._sync_backoff: dict[tuple[str, str], tuple[int, datetime]] = {}
+        self._cancellation_backoff: dict[int, tuple[int, datetime]] = {}
         self._active_claim_sends: set[int] = set()
         self._sending_claim_seen_at: dict[int, datetime] = {}
         self._sent_saturday_reminders: set[str] = set()
@@ -866,7 +867,14 @@ class EventsService:
         channel_id = publication.get("channel_id")
         if not current_thread_id or not channel_id:
             return None, ClaimNotificationResult.QUEUED_FOR_RETRY
-        thread = await self._fetch_thread(str(current_thread_id))
+        thread, thread_missing = await self._fetch_thread_with_status(
+            str(current_thread_id)
+        )
+        if thread_missing:
+            await self.model.clear_missing_thread(
+                str(claim["week_id"]), int(current_thread_id)
+            )
+            return None, ClaimNotificationResult.QUEUED_FOR_RETRY
         if thread is None:
             return None, ClaimNotificationResult.QUEUED_FOR_RETRY
         if (
@@ -899,10 +907,28 @@ class EventsService:
             )
             return None, ClaimNotificationResult.QUEUED_FOR_RETRY
         announcement_thread = getattr(announcement, "thread", None)
-        if (
-            not isinstance(announcement_thread, discord.Thread)
-            or str(announcement_thread.id) != str(current_thread_id)
-        ):
+        attached_matches = (
+            isinstance(announcement_thread, discord.Thread)
+            and str(announcement_thread.id) == str(current_thread_id)
+        )
+        bot_user = getattr(self.bot, "user", None)
+        announcement_author_id = getattr(
+            getattr(announcement, "author", None), "id", None
+        )
+        bot_authored = (
+            bot_user is None
+            or announcement_author_id == getattr(bot_user, "id", None)
+        )
+        expected_reference = f"{_THREAD_REFERENCE_PREFIX}<#{current_thread_id}>"
+        referenced_in_announcement = (
+            announcement_thread is None
+            and bot_authored
+            and any(
+                line.strip() == expected_reference
+                for line in (getattr(announcement, "content", None) or "").splitlines()
+            )
+        )
+        if not attached_matches and not referenced_in_announcement:
             logger.warning(
                 "Publication %s thread %s is not attached to its saved "
                 "announcement %s; notifications remain pending.",
@@ -1134,27 +1160,47 @@ class EventsService:
                     result.value,
                 )
         for claim in await self.model.pending_claim_cancellations():
+            claim_id = int(claim["id"])
+            backoff = self._cancellation_backoff.get(claim_id)
+            if backoff is not None and now < backoff[1]:
+                continue
             if not await self.sync_announcement_event_lead(
                 claim["week_id"], str(claim["event_id"])
             ):
                 logger.warning(
                     "Could not clear the announcement Lead field for "
                     "cancelled claim %s.",
-                    claim["id"],
+                    claim_id,
                 )
             try:
                 delivered = await self.send_claim_cancellation_notification(
                     claim
                 )
                 if not delivered:
-                    logger.warning(
-                        "Claim cancellation notice for claim %s remains pending.",
-                        claim["id"],
+                    failures = (backoff[0] + 1) if backoff else 1
+                    delay_seconds = min(900, 60 * (2 ** min(failures - 1, 4)))
+                    self._cancellation_backoff[claim_id] = (
+                        failures,
+                        now + timedelta(seconds=delay_seconds),
                     )
+                    logger.warning(
+                        "Claim cancellation notice for claim %s remains pending "
+                        "(next retry in %ss).",
+                        claim_id,
+                        delay_seconds,
+                    )
+                else:
+                    self._cancellation_backoff.pop(claim_id, None)
             except Exception:
+                failures = (backoff[0] + 1) if backoff else 1
+                delay_seconds = min(900, 60 * (2 ** min(failures - 1, 4)))
+                self._cancellation_backoff[claim_id] = (
+                    failures,
+                    now + timedelta(seconds=delay_seconds),
+                )
                 logger.exception(
                     "A pending claim cancellation notice will be retried for claim %s.",
-                    claim["id"],
+                    claim_id,
                 )
 
     async def send_claim_cancellation_notification(self, claim: Dict) -> bool:
@@ -1937,11 +1983,18 @@ class EventsService:
             ) from exc
 
     async def _fetch_thread(self, thread_id: str):
+        thread, _ = await self._fetch_thread_with_status(thread_id)
+        return thread
+
+    async def _fetch_thread_with_status(self, thread_id: str):
         try:
-            return await self.bot.fetch_channel(int(thread_id))
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return await self.bot.fetch_channel(int(thread_id)), False
+        except discord.NotFound:
+            logger.warning("Saved event thread %s was not found.", thread_id)
+            return None, True
+        except (discord.Forbidden, discord.HTTPException):
             logger.exception("Could not fetch event thread %s.", thread_id)
-            return None
+            return None, False
 
     async def _find_bot_message(self, channel, content: str) -> Optional[int]:
         async for message in channel.history(limit=50):

@@ -624,5 +624,229 @@ class SaturdaySchedulingAndReminderTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await svc.send_saturday_publication_reminder_if_due(sat_1600))
 
 
+class ThreadVerificationAndCancellationRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reused_thread_after_replaced_announcement_is_verified_and_notified(self):
+        cfg = _make_config()
+        thread = MagicMock(spec=discord.Thread)
+        thread.id = 1576670722359824607
+        thread.parent_id = cfg.announcement_channel_id
+        thread.send = AsyncMock(return_value=MagicMock(id=9991))
+
+        async def empty_history(**kwargs):
+            if False:
+                yield None
+
+        thread.history = empty_history
+
+        announcement = MagicMock()
+        announcement.id = 1577311441080422411
+        announcement.author = MagicMock(id=1)
+        announcement.thread = None
+        announcement.content = (
+            "**EVENTS December 1st - December 7th**\n\n"
+            "Weekly discussion: <#1576670722359824607>"
+        )
+
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id = cfg.announcement_channel_id
+        channel.fetch_message = AsyncMock(return_value=announcement)
+
+        bot = MagicMock()
+        bot.user = MagicMock(id=1)
+        bot.get_channel.return_value = channel
+        bot.fetch_channel = AsyncMock(return_value=thread)
+
+        model = MagicMock()
+        model.get_week = AsyncMock(
+            return_value={
+                "week_id": "2026-W49",
+                "status": "published",
+                "channel_id": str(cfg.announcement_channel_id),
+                "message_id": "1577311441080422411",
+                "thread_id": "1576670722359824607",
+            }
+        )
+        model.try_start_claim_cancellation = AsyncMock(return_value=True)
+        model.mark_claim_cancellation_sent = AsyncMock()
+
+        svc = EventsService(bot, model, cfg)
+        claim = {
+            "id": 15,
+            "week_id": "2026-W49",
+            "event_id": "ev1",
+            "event_name": "Doha Express",
+            "event_date": date(2026, 12, 5),
+            "claimed_by": "999",
+            "cancelled_by": "999",
+            "selected_time": "1800Z",
+            "thread_id": "1576670722359824607",
+        }
+        delivered = await svc.send_claim_cancellation_notification(claim)
+        self.assertTrue(delivered)
+        thread.send.assert_awaited_once()
+        model.mark_claim_cancellation_sent.assert_awaited_once_with(15, 9991)
+
+    async def test_unrelated_unreferenced_thread_is_rejected_and_deleted_thread_cleared(self):
+        cfg = _make_config()
+        thread = MagicMock(spec=discord.Thread)
+        thread.id = 1576670722359824607
+        thread.parent_id = cfg.announcement_channel_id
+
+        announcement = MagicMock()
+        announcement.id = 1577311441080422411
+        announcement.thread = None
+        announcement.content = "**EVENTS** (no thread link)"
+
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id = cfg.announcement_channel_id
+        channel.fetch_message = AsyncMock(return_value=announcement)
+
+        bot = MagicMock()
+        bot.get_channel.return_value = channel
+        bot.fetch_channel = AsyncMock(return_value=thread)
+
+        model = MagicMock()
+        model.get_week = AsyncMock(
+            return_value={
+                "week_id": "2026-W49",
+                "status": "published",
+                "channel_id": str(cfg.announcement_channel_id),
+                "message_id": "1577311441080422411",
+                "thread_id": "1576670722359824607",
+            }
+        )
+        model.record_claim_cancellation_thread_issue = AsyncMock(return_value=True)
+        model.clear_missing_thread = AsyncMock(return_value=True)
+
+        svc = EventsService(bot, model, cfg)
+        claim = {
+            "id": 15,
+            "week_id": "2026-W49",
+            "event_id": "ev1",
+            "thread_id": "1576670722359824607",
+        }
+        self.assertFalse(await svc.send_claim_cancellation_notification(claim))
+        model.record_claim_cancellation_thread_issue.assert_awaited_once()
+
+        # Confirmed deleted thread (discord.NotFound) clears stale thread_id
+        bot.fetch_channel = AsyncMock(
+            side_effect=discord.NotFound(MagicMock(status=404), "Unknown Channel")
+        )
+        self.assertFalse(await svc.send_claim_cancellation_notification(claim))
+        model.clear_missing_thread.assert_awaited_once_with(
+            "2026-W49", 1576670722359824607
+        )
+
+        # Transient HTTPException and Forbidden must NOT clear thread_id
+        model.clear_missing_thread.reset_mock()
+        bot.fetch_channel = AsyncMock(
+            side_effect=discord.HTTPException(MagicMock(status=503), "Unavailable")
+        )
+        self.assertFalse(await svc.send_claim_cancellation_notification(claim))
+        bot.fetch_channel = AsyncMock(
+            side_effect=discord.Forbidden(MagicMock(status=403), "Forbidden")
+        )
+        self.assertFalse(await svc.send_claim_cancellation_notification(claim))
+        model.clear_missing_thread.assert_not_awaited()
+
+    async def test_cancellation_backoff_dedup_and_older_pending_delivery(self):
+        cfg = _make_config()
+        thread = MagicMock(spec=discord.Thread)
+        thread.id = 1576670722359824607
+        thread.parent_id = cfg.announcement_channel_id
+        thread.send = AsyncMock(return_value=MagicMock(id=9992))
+
+        existing_msg = MagicMock()
+        existing_msg.id = 8881
+        existing_msg.author = MagicMock(id=1)
+
+        announcement = MagicMock()
+        announcement.id = 1577311441080422411
+        announcement.author = MagicMock(id=1)
+        announcement.thread = thread
+
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id = cfg.announcement_channel_id
+        channel.fetch_message = AsyncMock(return_value=announcement)
+
+        bot = MagicMock()
+        bot.user = MagicMock(id=1)
+        bot.get_channel.return_value = channel
+        bot.fetch_channel = AsyncMock(return_value=thread)
+
+        older_claim = {
+            "id": 15,
+            "week_id": "2026-W47",
+            "event_id": "ev1",
+            "event_name": "Older Event",
+            "event_date": date(2026, 11, 20),
+            "claimed_by": "999",
+            "cancelled_by": "999",
+            "selected_time": "1800Z",
+            "thread_id": "1576670722359824607",
+        }
+
+        model = MagicMock()
+        model.sending_claim_notification_ids = AsyncMock(return_value=[])
+        model.sent_claim_notification_ids = AsyncMock(return_value=[])
+        model.pending_claim_notifications = AsyncMock(return_value=[])
+        model.pending_claim_cancellations = AsyncMock(return_value=[older_claim])
+        model.sync_announcement_event_lead = AsyncMock(return_value=True)
+        model.is_claim_sync_pending = AsyncMock(return_value=False)
+        model.get_week = AsyncMock(
+            return_value={
+                "week_id": "2026-W47",
+                "status": "published",
+                "channel_id": str(cfg.announcement_channel_id),
+                "message_id": "1577311441080422411",
+                "thread_id": "1576670722359824607",
+            }
+        )
+        model.try_start_claim_cancellation = AsyncMock(return_value=True)
+        model.mark_claim_cancellation_sent = AsyncMock()
+        model.record_claim_cancellation_thread_issue = AsyncMock(return_value=True)
+
+        svc = EventsService(bot, model, cfg)
+        svc._last_sent_claim_notification_audit = datetime(
+            2026, 12, 2, 12, 0, tzinfo=timezone.utc
+        )
+
+        # First run fails thread fetch (transient) -> backoff recorded
+        bot.fetch_channel = AsyncMock(
+            side_effect=discord.HTTPException(MagicMock(status=503), "Unavailable")
+        )
+        t0 = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+        with patch("services.events.event_service.utc_now", return_value=t0):
+            await svc.deliver_pending_claim_notifications()
+        self.assertIn(15, svc._cancellation_backoff)
+        self.assertEqual(svc._cancellation_backoff[15][0], 1)
+
+        # Immediate second run within 60s -> skipped by backoff
+        bot.fetch_channel = AsyncMock(return_value=thread)
+        with patch(
+            "services.events.event_service.utc_now",
+            return_value=t0 + timedelta(seconds=30),
+        ):
+            await svc.deliver_pending_claim_notifications()
+        model.try_start_claim_cancellation.assert_not_awaited()
+
+        # After 60s, existing message in history deduplicates and marks sent without thread.send
+        content, _ = build_claim_cancellation_parts(cfg, older_claim)
+        existing_msg.content = content
+
+        async def matching_history(**kwargs):
+            yield existing_msg
+
+        thread.history = matching_history
+        with patch(
+            "services.events.event_service.utc_now",
+            return_value=t0 + timedelta(seconds=61),
+        ):
+            await svc.deliver_pending_claim_notifications()
+        thread.send.assert_not_awaited()
+        model.mark_claim_cancellation_sent.assert_awaited_once_with(15, 8881)
+        self.assertNotIn(15, svc._cancellation_backoff)
+
+
 if __name__ == "__main__":
     unittest.main()
