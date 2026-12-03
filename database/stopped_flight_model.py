@@ -102,6 +102,7 @@ class StoppedFlightModel:
 
     def __init__(self, db_manager: DatabaseManager):
         self.db = db_manager
+        self.has_resumed_notice_column = False
 
     async def ensure_tables(self) -> None:
         for table_name in (
@@ -123,6 +124,12 @@ class StoppedFlightModel:
                         "database/stopped_flight_monitor_mysql_schema.sql."
                     )
         await self._ensure_eta_warning_columns()
+        self.has_resumed_notice_column = bool(
+            await self.db.fetch_one(
+                "SHOW COLUMNS FROM if_stopped_flight_incidents LIKE %s",
+                ("resumed_notice_sent",),
+            )
+        )
 
     async def _ensure_eta_warning_columns(self) -> None:
         columns = (
@@ -141,6 +148,8 @@ class StoppedFlightModel:
             ),
         )
         for column_name, column_definition in columns:
+            if column_name == "resumed_notice_sent":
+                continue
             if not await self.db.fetch_one(
                 "SHOW COLUMNS FROM if_stopped_flight_incidents LIKE %s",
                 (column_name,),
