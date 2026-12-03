@@ -465,11 +465,18 @@ class IFLiveClient:
                         return _parse_if_response(body)
                     raise IFLiveError(200, -1, raw_text[:300])
 
-                if response.status == 429 and attempt < max_retries - 1:
+                if response.status == 429:
                     retry_seconds = self._parse_retry_after(response, body)
-                    log.warning("IF API rate limited on %s, waiting %.1fs before retry...", url, retry_seconds)
-                    await asyncio.sleep(retry_seconds)
-                    continue
+                    if attempt < max_retries - 1 and retry_seconds <= 10.0:
+                        log.warning("IF API rate limited on %s, waiting %.1fs before retry...", url, retry_seconds)
+                        await asyncio.sleep(retry_seconds)
+                        continue
+                    log.warning("IF API rate limited on %s (retry in %.1fs); aborting wait and raising.", url, retry_seconds)
+                    raise IFLiveRateLimitError(
+                        429,
+                        429,
+                        f"Rate limited on {url}; try again in {int(retry_seconds)} seconds",
+                    )
 
                 exc_cls = _STATUS_ERROR_MAP.get(response.status, IFLiveError)
                 error_code = body.get("errorCode", response.status) if isinstance(body, dict) else response.status

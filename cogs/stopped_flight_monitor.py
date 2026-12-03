@@ -1103,6 +1103,7 @@ class StoppedFlightMonitor(commands.Cog):
         self._flight_plan_cache = {}
         self._pending_stopped_confirmations = set()
         self._pending_status_changes = {}
+        self._resumed_notices_sent = set()
         self.monitor_stopped_flights.start()
 
     def cog_unload(self):
@@ -1610,7 +1611,7 @@ class StoppedFlightMonitor(commands.Cog):
                     try:
                         position = positions.get(aircraft_id)
                         if position is None:
-                            position = await client.get_aircraft_position(aircraft_id) if schedules_by_aircraft.get(aircraft_id) else None
+                            position = None  # rely on LiveFleetService targeted cache/cooldown to avoid 429 storms
                             if position is None:
                                 continue
                             positions[aircraft_id] = position
@@ -1922,7 +1923,7 @@ class StoppedFlightMonitor(commands.Cog):
             position = positions.get(aircraft_id)
             if position is None:
                 try:
-                    position = await client.get_aircraft_position(aircraft_id) if schedules_by_aircraft.get(aircraft_id) else None
+                    position = None  # rely on LiveFleetService targeted cache/cooldown to avoid 429 storms
                 except Exception:
                     log.exception(
                         "Could not load position for aircraft status log %s",
@@ -2335,12 +2336,20 @@ class StoppedFlightMonitor(commands.Cog):
                 await self._announce_new_stopped_aircraft(row)
         elif row["stopped_since"] and not stopped_airborne:
             if row["lifecycle"] == "available":
+                update_values = {"lifecycle": "resumed"}
+                if getattr(model, "has_resumed_notice_column", False):
+                    update_values["resumed_notice_sent"] = 1
                 updated_rows = await model.update_incident(
                     schedule_id,
-                    {"lifecycle": "resumed", "resumed_notice_sent": 1},
+                    update_values,
                     expected_lifecycle="available",
                 )
-                if updated_rows and not row.get("resumed_notice_sent"):
+                sent_cache = getattr(self, "_resumed_notices_sent", None)
+                if sent_cache is None:
+                    sent_cache = set()
+                    self._resumed_notices_sent = sent_cache
+                if updated_rows and schedule_id not in sent_cache and not row.get("resumed_notice_sent"):
+                    sent_cache.add(schedule_id)
                     await self._expire_claim_messages(
                         model,
                         schedule_id,
@@ -2350,22 +2359,6 @@ class StoppedFlightMonitor(commands.Cog):
                             "The original pilot should be noted for any 50/50 PIREP tracking."
                         ),
                     )
-                return
-            if False:
-                await model.update_incident(
-                    schedule_id,
-                    {"lifecycle": "resumed"},
-                    expected_lifecycle="available",
-                )
-                await self._expire_claim_messages(
-                    model,
-                    schedule_id,
-                    "Aircraft resumed; this claim is no longer available.",
-                    reply_text=(
-                        "This claim is no longer available because the aircraft resumed. "
-                        "The original pilot should be noted for any 50/50 PIREP tracking."
-                    ),
-                )
                 return
             await model.update_incident(
                 schedule_id,
@@ -3462,10 +3455,6 @@ class StoppedFlightMonitor(commands.Cog):
                         await self._edit_claim_message(
                             str(message.channel.id), str(message.id), booked_text
                         )
-                    if False:
-                        (
-                        0
-                    )
                     break
             except (discord.Forbidden, discord.HTTPException):
                 log.warning(
@@ -3731,39 +3720,6 @@ class StoppedFlightMonitor(commands.Cog):
                     ),
                 )
             continue
-            if False:
-                continue
-            await model.update_incident(
-                schedule_id,
-                {"lifecycle": "completed"},
-                expected_lifecycle=row["lifecycle"],
-            )
-            if row["lifecycle"] == "available":
-                updated_rows = await model.update_incident(
-                    schedule_id,
-                    {"lifecycle": "resumed", "resumed_notice_sent": 1},
-                    expected_lifecycle="available",
-                )
-                if updated_rows and not row.get("resumed_notice_sent"):
-                    await self._expire_claim_messages(
-                        model,
-                        schedule_id,
-                        "Aircraft resumed; this claim is no longer available.",
-                        reply_text=(
-                            "This claim is no longer available because the aircraft resumed. "
-                            "The original pilot should be noted for any 50/50 PIREP tracking."
-                        ),
-                    )
-                return
-            if False:
-                await self._expire_claim_messages(
-                    model,
-                    schedule_id,
-                    "This flight is no longer available to claim.",
-                    reply_text=(
-                        "This claim expired because the aircraft is no longer available to claim."
-                    ),
-                )
 
     async def _claim_member(self, interaction):
         guild = interaction.guild or self.bot.get_guild(GUILD_ID)
@@ -4033,8 +3989,6 @@ class StoppedFlightMonitor(commands.Cog):
             return []
         if not hasattr(self, "_flight_plan_cache"):
             self._flight_plan_cache = {}
-        self._pending_stopped_confirmations = set()
-        self._pending_status_changes = {}
         cached = self._flight_plan_cache.get(v2_flight_id)
         if cached is not None:
             return cached

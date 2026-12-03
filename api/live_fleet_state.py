@@ -51,6 +51,7 @@ TTL_ORGANIZATION_AIRCRAFT = 300.0   # 5 minutes
 TTL_ORGANIZATION_SCHEDULES = 60.0   # 60 seconds (open schedules list)
 TTL_ORGANIZATION_MEMBERS = 900.0     # 15 minutes
 TTL_AIRCRAFT_POSITIONS = 30.0       # 30 seconds
+TTL_PARKED_POSITIONS = 180.0        # 3 minutes for stationary scheduled aircraft
 MAX_CACHE_EXPIRY_SECONDS = 3600.0   # 1 hour maximum lifetime
 
 
@@ -505,6 +506,7 @@ class LiveFleetService:
 
         self._lock = asyncio.Lock()
         self._members_lock = asyncio.Lock()
+        self._v3_positions_cooldown_until: float = 0.0
 
     def get_cache_stats(self) -> Dict[str, Any]:
         """Return current cache usage and refetch statistics."""
@@ -523,6 +525,7 @@ class LiveFleetService:
         self._v3_positions.clear()
         self._v3_position_timestamps.clear()
         self._v3_positions_fetched_at = 0.0
+        self._v3_positions_cooldown_until = 0.0
         self._schedules_fetched_at = 0.0
         self._org_members = None
         self._org_members_fetched_at = 0.0
@@ -548,9 +551,10 @@ class LiveFleetService:
         self,
         client,
         target_ids: Set[str],
+        ttl_by_id: Optional[Dict[str, float]] = None,
         force: bool = False,
     ) -> Dict[str, IFAircraftPosition]:
-        """Fetch v3 positions only for targeted aircraft IDs (respecting 30s TTL and 1h max age)."""
+        """Fetch v3 positions only for targeted aircraft IDs (respecting TTL, rate-limit cooldown, and 1h max age)."""
         now = time.monotonic()
         for stale_id in [
             aid for aid, ts in self._v3_position_timestamps.items()
@@ -559,30 +563,45 @@ class LiveFleetService:
             self._v3_positions.pop(stale_id, None)
             self._v3_position_timestamps.pop(stale_id, None)
 
+        if now < self._v3_positions_cooldown_until:
+            return self._v3_positions
+
+        ttl_map = ttl_by_id or {}
         due_ids = [
             aid for aid in target_ids
             if force or aid not in self._v3_positions
-            or (now - self._v3_position_timestamps.get(aid, 0.0) >= TTL_AIRCRAFT_POSITIONS)
+            or (now - self._v3_position_timestamps.get(aid, 0.0) >= ttl_map.get(aid, TTL_AIRCRAFT_POSITIONS))
         ]
         if not due_ids:
             return self._v3_positions
 
-        sem = asyncio.Semaphore(4)
+        # Prioritize active/stopped (30s TTL) first and stagger large batches (max 6 per cycle)
+        due_ids.sort(key=lambda aid: (ttl_map.get(aid, TTL_AIRCRAFT_POSITIONS), aid))
+        if not force and len(due_ids) > 6:
+            due_ids = due_ids[:6]
+
+        sem = asyncio.Semaphore(2)
         rate_limited = False
 
         async def _fetch_one(ac_id: str):
             nonlocal rate_limited
-            if rate_limited:
+            if rate_limited or time.monotonic() < self._v3_positions_cooldown_until:
                 return ac_id, None
             async with sem:
-                if rate_limited:
+                if rate_limited or time.monotonic() < self._v3_positions_cooldown_until:
                     return ac_id, None
                 try:
                     self.api_call_counts["v3_positions"] += 1
                     return ac_id, await client.get_aircraft_position(ac_id)
                 except IFLiveRateLimitError as e:
                     rate_limited = True
-                    log.warning("Rate limited fetching v3 position for %s (%s); preserving <1h cached positions.", ac_id, e)
+                    m = re.search(r"(\d+)\s*second", str(e))
+                    cooldown = float(m.group(1)) + 2.0 if m else 60.0
+                    self._v3_positions_cooldown_until = max(
+                        self._v3_positions_cooldown_until,
+                        time.monotonic() + cooldown,
+                    )
+                    log.warning("Rate limited fetching v3 position for %s (%s); cooling down %.0fs and preserving <1h cached positions.", ac_id, e, cooldown)
                     return ac_id, None
                 except Exception as e:
                     log.debug("Could not fetch v3 position for %s: %s", ac_id, e)
@@ -1283,25 +1302,37 @@ class LiveFleetService:
 
                 prev_snapshot = self._cached_snapshot
                 target_pos_ids: Set[str] = set()
+                ttl_by_id: Dict[str, float] = {}
                 for ac in fleet:
                     aid = str(ac.id)
                     if aid in matched_v2_by_aircraft:
                         continue
                     ac_schs = schedules_by_aircraft.get(aid, [])
-                    has_active_or_crewed = any(
-                        (
-                            (sch.get("status") if isinstance(sch, dict) else getattr(sch, "status", None)) in (6, 7, 10)
-                            or bool(sch.get("crew") if isinstance(sch, dict) else getattr(sch, "crew", None))
-                        )
+                    has_in_flight_sch = any(
+                        (sch.get("status") if isinstance(sch, dict) else getattr(sch, "status", None)) in (6, 7, 10)
+                        for sch in ac_schs
+                    )
+                    has_crewed_sch = any(
+                        bool(sch.get("crew") if isinstance(sch, dict) else getattr(sch, "crew", None))
                         for sch in ac_schs
                     )
                     prev_ac = prev_snapshot.aircraft_by_id.get(aid) if prev_snapshot else None
                     was_airborne_or_stopped = bool(prev_ac and (prev_ac.is_stopped or prev_ac.is_actively_flying))
                     cold_small_fleet = (aid not in self._v3_positions and len(fleet) <= 20)
-                    if has_active_or_crewed or was_airborne_or_stopped or cold_small_fleet:
+                    if has_in_flight_sch or has_crewed_sch or was_airborne_or_stopped or cold_small_fleet:
                         target_pos_ids.add(aid)
+                        ttl_by_id[aid] = (
+                            TTL_AIRCRAFT_POSITIONS
+                            if (has_in_flight_sch or was_airborne_or_stopped)
+                            else TTL_PARKED_POSITIONS
+                        )
 
-                v3_positions = await self._get_targeted_v3_positions(client, target_pos_ids, force=force_refresh)
+                v3_positions = await self._get_targeted_v3_positions(
+                    client,
+                    target_pos_ids,
+                    ttl_by_id=ttl_by_id,
+                    force=force_refresh,
+                )
                 for pos in v3_positions.values():
                     if pos and pos.last_pilot_id:
                         p_uid = str(pos.last_pilot_id).strip()
@@ -1313,7 +1344,6 @@ class LiveFleetService:
                 for ac in fleet:
                     ac_id = str(ac.id)
                     reg = str(ac.registration or "Unknown").strip().upper()
-                    # build state for all aircraft (including matched_v2_by_aircraft)
                     reg_tokens = clean_callsign_tokens(reg)
                     pos = v3_positions.get(ac_id)
                     if ac_id in matched_v2_by_aircraft:
@@ -1457,7 +1487,6 @@ class LiveFleetService:
 
                         pos = v3_positions.get(ac_id)
                         reg = str(ac.registration or "Unknown").strip().upper()
-                    # build state for all aircraft (including matched_v2_by_aircraft)
                         reg_tokens = clean_callsign_tokens(reg)
 
                         # OLD CODE:
@@ -1596,7 +1625,6 @@ class LiveFleetService:
                 for ac in fleet:
                     ac_id = str(ac.id)
                     reg = str(ac.registration or "Unknown").strip().upper()
-                    # build state for all aircraft (including matched_v2_by_aircraft)
                     pos = v3_positions.get(ac_id)
                     if not pos:
                         continue
@@ -1637,7 +1665,6 @@ class LiveFleetService:
                 for ac in fleet:
                     ac_id = str(ac.id)
                     reg = str(ac.registration or "Unknown").strip().upper()
-                    # build state for all aircraft (including matched_v2_by_aircraft)
                     pos = v3_positions.get(ac_id)
                     v2_flight = _find_v2_flight(ac_id, pos, reg)
                     route_pt = route_last_points.get(ac_id)
@@ -1683,9 +1710,6 @@ class LiveFleetService:
                         state.is_on_ground = bool(state.speed < 50)
                         state.is_actively_flying = not state.is_on_ground
                         state.is_parked = state.is_on_ground
-                        state.is_stopped = False
-                        state.is_stopped = False
-                        state.is_stopped = False
                         state.is_stopped = False
                         if v2_flight.get("isConnected") is False and not state.is_on_ground:
                             state.is_actively_flying = False
