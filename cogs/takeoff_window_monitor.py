@@ -440,13 +440,22 @@ class TakeoffWindowMonitor(commands.Cog):
             log.exception("Could not obtain live fleet snapshot for takeoff window monitor")
             return
 
+        if not getattr(fleet_snapshot, "flights_fetch_ok", True):
+            log.warning("Skipping takeoff window monitor cycle: multiplayer flights fetch was incomplete.")
+            return
+
         active_tracked_schedule_ids = set()
         now = _utcnow()
 
         async with await manager.get_client(TOKEN_OWNER_ID) as client:
             for ac in fleet_snapshot:
                 # Use live_fleet_state as the single source of truth for parked status
-                if not getattr(ac, "is_parked", False):
+                if (
+                    not getattr(ac, "is_parked", False)
+                    or getattr(ac, "is_actively_flying", False)
+                    or getattr(ac, "is_stopped", False)
+                    or (getattr(ac, "is_in_multiplayer", False) and float(getattr(ac, "speed", 0.0) or 0.0) >= 15.0)
+                ):
                     continue
 
                 registration = str(getattr(ac, "registration", "") or "").strip().upper()
@@ -471,6 +480,13 @@ class TakeoffWindowMonitor(commands.Cog):
                 crew = _crew_members(first_leg)
                 crew_ids = list(dict.fromkeys(filter(None, map(_crew_user_id, crew))))
                 if not crew_ids:
+                    continue
+
+                if (
+                    _status(first_leg) in {4, 6, 7, 10}
+                    or _get(first_leg, "actual_departure_utc")
+                    or _get(first_leg, "actualDepartureUtc")
+                ):
                     continue
 
                 active_tracked_schedule_ids.add(schedule_id)
@@ -572,6 +588,33 @@ class TakeoffWindowMonitor(commands.Cog):
                     elapsed >= timedelta(hours=limit_hours)
                     and not state.get("unassigned")
                 ):
+                    try:
+                        fresh_snapshot = await manager.get_live_fleet(ORG_ID, force_refresh=True, pilot_id=TOKEN_OWNER_ID)
+                        if not getattr(fresh_snapshot, "flights_fetch_ok", True):
+                            log.warning("Skipping takeoff-window removal for %s (%s): fresh multiplayer check failed.", registration, schedule_id)
+                            continue
+                        fresh_ac = fresh_snapshot.get(aircraft_id) if fresh_snapshot else None
+                        if fresh_ac is not None and (
+                            not getattr(fresh_ac, "is_parked", False)
+                            or getattr(fresh_ac, "is_actively_flying", False)
+                            or getattr(fresh_ac, "is_stopped", False)
+                            or (getattr(fresh_ac, "is_in_multiplayer", False) and float(getattr(fresh_ac, "speed", 0.0) or 0.0) >= 15.0)
+                        ):
+                            log.info("Aborted takeoff-window removal for %s (%s): aircraft is active/not parked (%s).", registration, schedule_id, getattr(fresh_ac, "formatted_status", "unknown"))
+                            continue
+                        fresh_schedules = await client.list_aircraft_schedules(aircraft_id)
+                        fresh_leg = next((s for s in (fresh_schedules or []) if str(_get(s, "id") or "") == schedule_id), None)
+                        if (
+                            not fresh_leg
+                            or _status(fresh_leg) in {4, 6, 7, 9, 10, 11}
+                            or _get(fresh_leg, "actual_departure_utc")
+                            or _get(fresh_leg, "actualDepartureUtc")
+                        ):
+                            log.info("Aborted takeoff-window removal for %s (%s): schedule is already active/departed/closed (status=%s).", registration, schedule_id, _status(fresh_leg) if fresh_leg else None)
+                            continue
+                    except Exception:
+                        log.exception("Skipping takeoff-window removal for %s (%s): revalidation failed.", registration, schedule_id)
+                        continue
                     executive_ids = await self._executive_crew_ids(crew_ids)
                     removable_ids = [uid for uid in crew_ids if uid not in executive_ids]
                     delivered_unassign = []

@@ -734,6 +734,7 @@ class CpscConfirmView(discord.ui.View):
             f"📝 **`/cpsc` PIREP Filed:** `{res['flight_num']}` (`{res['origin_icao']} → {res['destination_icao']}`) "
             f"— `PIREP #{res['pirep_id']}` by `{p1['callsign']}`"
         )
+        await self.cog.refresh_live_board()
 
     @discord.ui.button(label="✏️ Edit Duration", style=discord.ButtonStyle.secondary)
     async def edit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -899,16 +900,15 @@ class ChristmasOperationsCog(commands.Cog):
     def _build_board_embed(self, summary: Dict[str, Any]) -> discord.Embed:
         cfg = self.bot.christmas_service.load_config()
         branding = cfg.get("ui_branding") or {}
-        title = str(branding.get("board_title") or "🎄 QRV CHRISTMAS OPERATIONS 2026")
+        title = str(
+            branding.get("board_title")
+            or "<:Christmas:1453377550716895463> QATAR VIRTUAL | CHRISTMAS AIRLIFT 2026"
+        )
         color = _parse_hex_color(branding.get("board_color_hex"), 0x8A1538)
         bar_emojis = branding.get("bar_emojis")
         has_custom_bar = isinstance(bar_emojis, dict) and any(bar_emojis.values())
-
-        bot_emojis = getattr(self.bot, "emojis", None)
-        qata = discord.utils.get(bot_emojis, name="qata") if isinstance(bot_emojis, (list, tuple, set)) else None
-        qata_emoji = str(qata) if qata else "✈️"
-
-        target = int(summary.get("target_pax") or 5000)
+        hub = str(cfg.get("hub_icao") or "OTHH").strip().upper()
+        target = int(summary.get("target_pax") or cfg.get("target_pax") or 0)
         east_collected = int(summary.get("east_collected") or 0)
         east_reserved = int(summary.get("east_reserved") or 0)
         east_available = int(summary.get("east_available") or 0)
@@ -919,7 +919,6 @@ class ChristmasOperationsCog(commands.Cog):
 
         overall_pct = (west_delivered / target * 100.0) if target > 0 else 0.0
         east_pct = (east_collected / target * 100.0) if target > 0 else 0.0
-        west_pct = (west_delivered / target * 100.0) if target > 0 else 0.0
         remaining_pax = max(0, target - west_delivered)
 
         def _fmt_bar(pct: float) -> str:
@@ -929,8 +928,9 @@ class ChristmasOperationsCog(commands.Cog):
         embed = discord.Embed(
             title=title,
             description=(
-                f"{qata_emoji} **18-Day Holiday Airlift • East Collection → Doha (`OTHH`) → West Distribution**\n"
-                "Fly passengers from **East → OTHH** to fill the transfer pool, then deliver them **OTHH → West**!"
+                "🎅 **CHRISTMAS AIRLIFT** 🎄\n"
+                f"East Collection → Doha (`{hub}`) → West Delivery\n"
+                "Dispatch below; file each leg with `/cpsc` after landing."
             ),
             color=color,
         )
@@ -939,79 +939,45 @@ class ChristmasOperationsCog(commands.Cog):
         if branding.get("board_thumbnail_url"):
             embed.set_thumbnail(url=branding["board_thumbnail_url"])
 
-        # Overall Airlift Goal
         embed.add_field(
-            name="🎯 Overall Airlift Goal",
+            name="🎯 ✦ West delivery · Overall goal",
             value=(
-                f"{_fmt_bar(overall_pct)} **{overall_pct:.1f}%**\n"
-                f"**{west_delivered:,} / {target:,} PAX** delivered West • **{remaining_pax:,} PAX** remaining"
+                f"**{west_delivered:,} / {target:,} PAX delivered** · **{overall_pct:.1f}%**\n"
+                f"{_fmt_bar(overall_pct)}\n"
+                f"**{remaining_pax:,} PAX** remaining to the target"
             ),
             inline=False,
         )
 
-        # East Collection, OTHH Transfer Pool, West Delivered
         embed.add_field(
-            name=f"{qata_emoji} East Collection (→ OTHH)",
+            name="🎄 Collection & transfer",
             value=(
-                f"{_fmt_bar(east_pct)} **{east_pct:.1f}%**\n"
-                f"Collected: **{east_collected:,}** • In Transit: **{east_reserved:,}** • Remaining: **{east_available:,}**"
-            ),
-            inline=False,
-        )
-        embed.add_field(
-            name="🕌 OTHH Transfer Pool",
-            value=(
-                f"Available to Dispatch West: **{othh_available:,} PAX**\n"
-                f"Reserved Outbound: **{othh_reserved:,} PAX** • Total at Hub: **{othh_pool:,} PAX**"
-            ),
-            inline=True,
-        )
-        embed.add_field(
-            name="🎄 West Delivered (OTHH →)",
-            value=(
-                f"{_fmt_bar(west_pct)} **{west_pct:.1f}%**\n"
-                f"Delivered: **{west_delivered:,} / {target:,} PAX**"
-            ),
-            inline=True,
-        )
-
-        # Live Fleet & Operational Instructions
-        embed.add_field(
-            name="🛫 How to Operate & Live Fleet",
-            value=(
-                f"• Click **🛫 Dispatch Flight** below to book a 2-leg charter from `OTHH`.\n"
-                f"• File your PIREP via **`/cpsc`** after landing (fixed **3x** multiplier).\n"
-                f"• Active Dispatches: **{summary.get('active_dispatches', 0)}** ({summary.get('active_legs', 0)} legs) • "
-                f"Open Returns: **{summary.get('open_return_legs', 0)}** • Pending PIREPs: **{summary.get('pending_pireps', 0)}**"
+                f"**East collection → {hub}**\n"
+                f"{_fmt_bar(east_pct)} **{east_pct:.1f}%** · **{east_collected:,} PAX** collected\n"
+                f"Allocated, not yet credited: **{east_reserved:,} PAX**\n"
+                f"Available to collect: **{east_available:,} PAX**\n\n"
+                f"**{hub} transfer pool**\n"
+                f"**{othh_available:,} PAX** available for West dispatch\n"
+                f"At hub: **{othh_pool:,} PAX** · Reserved outbound: **{othh_reserved:,} PAX**"
             ),
             inline=False,
         )
 
-        # Christmas Ticket Information
+        ticket_rate = int(cfg.get("ticket_per_pax") or 1)
+        ticket_unit = "ChristmasTicket" if ticket_rate == 1 else "ChristmasTickets"
+        multiplier_label = self.bot.christmas_service.get_christmas_multiplier()["multiplier_label"]
         embed.add_field(
-            name="🎟️ Christmas Tickets & Cookies",
+            name="🎟️ Passenger rewards · 🍪",
             value=(
-                "🎫 **1 Passenger = 1 Christmas Ticket**\n"
-                "🎁 Earn tickets on passenger-carrying flights.\n"
-                "🚫 Empty positioning and return flights do not earn tickets.\n\n"
-                "🍪 Collect Christmas Cookies through the Cookie Dropper "
-                "and explore the Christmas Shop for seasonal rewards!"
+                f"**{ticket_rate:,} {ticket_unit} per passenger** · credited after PIREP approval\n"
+                f"CrewCenter multiplier: **{multiplier_label}** · dual-crew ticket rewards are split evenly\n"
+                "Empty positioning and return legs earn no passenger tickets."
             ),
             inline=False,
         )
-
-        # Top Ticket Holders Leaderboard
-        top_holders = summary.get("top_holders") or []
-        if top_holders:
-            medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
-            lb_lines = [
-                f"{medals[idx] if idx < len(medals) else f'#{idx+1}'} **{row['callsign']}** — `{int(row['total_balance']):,} Tickets`"
-                for idx, row in enumerate(top_holders[:5])
-            ]
-            embed.add_field(name="🏆 Top Ticket Holders", value="\n".join(lb_lines), inline=False)
 
         now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        embed.set_footer(text=f"🎄 QRV Christmas Operations 2026 • Every Passenger Counts! ✈️ • Last synced {now_utc}")
+        embed.set_footer(text=f"Qatar Virtual · Christmas Operations 2026 · 🎄 Updated {now_utc}")
         return embed
 
     async def refresh_live_board(self) -> Optional[discord.Message]:
