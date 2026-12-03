@@ -45,7 +45,7 @@ log = logging.getLogger(__name__)
 
 # Mandatory minimum caching intervals per Infinite Flight rules
 TTL_SESSIONS_SECONDS = 600.0        # 10 minutes
-TTL_FLIGHTS_SECONDS = 20.0          # 20 seconds (>= 15s rule)
+TTL_FLIGHTS_SECONDS = 30.0          # 30 seconds (>= 15s rule)
 TTL_ROUTES_SECONDS = 60.0           # 60 seconds (>= 15s rule)
 TTL_ORGANIZATION_AIRCRAFT = 300.0   # 5 minutes
 TTL_ORGANIZATION_SCHEDULES = 60.0   # 60 seconds (open schedules list)
@@ -971,6 +971,8 @@ class LiveFleetService:
                         sname = session.get("name", "Unknown")
                         if not sid:
                             return True, []
+                        if session.get("worldType") == 0 or session.get("userCount") == 0:
+                            return True, []
                         try:
                             self.api_call_counts["v2_flights"] += 1
                             flights = await client.get_session_flights(sid)
@@ -987,8 +989,10 @@ class LiveFleetService:
                             return False, []
 
                     results = await asyncio.gather(*(_fetch_v3_session(s) for s in self._v2_sessions))
-                    any_ok = any(ok for ok, _ in results)
-                    if not any_ok:
+                    all_ok = all(ok for ok, _ in results)
+                    if not all_ok:
+                        if self.v2_api:
+                            raise RuntimeError("Incomplete v3 session flights fetch; falling back to v2")
                         return self._v2_flights, False
 
                     flights_map: Dict[str, Dict[str, Any]] = {}
@@ -1741,6 +1745,12 @@ class LiveFleetService:
                         state.latitude = float(pos.latitude)
                         state.longitude = float(pos.longitude)
                         state.altitude = float(pos.altitude)
+                        if not flights_fetch_ok:
+                            prev_ac = prev_snapshot.aircraft_by_id.get(ac_id) if prev_snapshot else None
+                            state.is_parked = bool(prev_ac and prev_ac.is_parked)
+                            state.is_on_ground = state.is_parked
+                            state.is_stopped = bool(prev_ac and prev_ac.is_stopped)
+                            state.is_actively_flying = bool(prev_ac and prev_ac.is_actively_flying)
                         state.speed = float(pos.speed)
                         state.heading = float(pos.heading)
 

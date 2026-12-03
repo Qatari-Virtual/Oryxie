@@ -1612,8 +1612,8 @@ class StoppedFlightMonitor(commands.Cog):
                         if position is None:
                             position = await client.get_aircraft_position(aircraft_id) if schedules_by_aircraft.get(aircraft_id) else None
                             if position is None:
-                    continue
-                positions[aircraft_id] = position
+                                continue
+                            positions[aircraft_id] = position
                         await self._process_schedule(
                             client,
                             model,
