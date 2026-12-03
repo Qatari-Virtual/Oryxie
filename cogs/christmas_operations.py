@@ -902,7 +902,7 @@ class ChristmasOperationsCog(commands.Cog):
         branding = cfg.get("ui_branding") or {}
         title = str(
             branding.get("board_title")
-            or "<:Christmas:1453377550716895463> QATAR VIRTUAL | CHRISTMAS AIRLIFT 2026"
+            or "<:Christmas:1453377550716895463> QATAR VIRTUAL | CHRISTMAS OPERATIONS 2026"
         )
         color = _parse_hex_color(branding.get("board_color_hex"), 0x8A1538)
         bar_emojis = branding.get("bar_emojis")
@@ -928,7 +928,7 @@ class ChristmasOperationsCog(commands.Cog):
         embed = discord.Embed(
             title=title,
             description=(
-                "🎅 **CHRISTMAS AIRLIFT** 🎄\n"
+                "🎅 **CHRISTMAS OPERATIONS 2026** 🎄\n"
                 f"East Collection → Doha (`{hub}`) → West Delivery\n"
                 "Dispatch below; file each leg with `/cpsc` after landing."
             ),
