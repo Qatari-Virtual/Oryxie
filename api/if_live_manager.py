@@ -822,6 +822,14 @@ class IFLiveManager:
         """Fetch or return cached snapshot of the organization's fleet states."""
         return await self.fleet_service.get_live_fleet(organization_id, force_refresh=force_refresh, pilot_id=pilot_id)
 
+    async def revalidate_aircraft(self, aircraft_id: str, organization_id: str | None = None, pilot_id: int = 1):
+        """Lightweight single-aircraft revalidation without forcing a full-fleet refresh."""
+        return await self.fleet_service.revalidate_aircraft(
+            aircraft_id,
+            organization_id=organization_id,
+            pilot_id=pilot_id,
+        )
+
     async def get_organization_members_lifts(self, organization_id: str | None = None, force_refresh: bool = False, pilot_id: int = 1):
         """Fetch or return 15-minute cached organization member lift counts."""
         return await self.fleet_service.get_organization_members_lifts(

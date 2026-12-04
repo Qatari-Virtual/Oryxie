@@ -132,6 +132,9 @@ EVENING_SESSION_HOUR_AST = int(os.getenv("REENGAGEMENT_EVENING_HOUR_AST", "20") 
 WAVE_INTERVAL_MINUTES = 60
 SESSION_COOLDOWN_HOURS = 8
 MAX_WAVES = 3
+ENABLE_PILOT_REENGAGEMENT_DMS = os.getenv(
+    "ENABLE_PILOT_REENGAGEMENT_DMS", "false"
+).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _utcnow() -> datetime:
@@ -699,6 +702,8 @@ class PilotReengagementCog(commands.Cog):
 
     async def _process_reengagement_cycle(self):
         """Main processing loop: handles Wave 2/3 follow-ups, and launches Wave 1 at session times."""
+        if not ENABLE_PILOT_REENGAGEMENT_DMS:
+            return
         manager = getattr(self.bot, "if_live_manager", None)
         model = getattr(self.bot, "reengagement_model", None)
         if not manager or not model:
@@ -709,6 +714,9 @@ class PilotReengagementCog(commands.Cog):
         # 1. Check live fleet state
         try:
             fleet_snapshot = await manager.get_live_fleet(ORG_ID, pilot_id=TOKEN_OWNER_ID)
+            if not getattr(fleet_snapshot, "flights_fetch_ok", True):
+                log.warning("Skipping re-engagement cycle: multiplayer flights fetch was incomplete.")
+                return
             ready_aircraft = self._get_ready_now_aircraft(fleet_snapshot)
         except Exception:
             log.exception("Error checking live fleet in re-engagement cycle")
