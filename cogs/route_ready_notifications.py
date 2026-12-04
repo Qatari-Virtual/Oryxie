@@ -164,40 +164,21 @@ class RouteReadyNotifications(commands.Cog):
 
         try:
             await self._ensure_tables(db)
-            if hasattr(manager, "get_live_fleet"):
-                fleet_snapshot = await manager.get_live_fleet(
-                    ORG_ID, pilot_id=TOKEN_OWNER_ID
-                )
-                schedules = list(getattr(fleet_snapshot, "all_schedules", []) or [])
+            async with await manager.get_client(TOKEN_OWNER_ID) as client:
+                schedules = await self._get_organization_schedules(client)
+                aircraft = await client.list_organization_aircraft(ORG_ID)
                 registrations = {
-                    ac.aircraft_id: ac.registration
-                    for ac in fleet_snapshot
+                    str(_get(item, "id")): str(_get(item, "registration") or "")
+                    for item in aircraft or []
+                    if _get(item, "id") not in (None, "")
                 }
-                async with await manager.get_client(TOKEN_OWNER_ID) as client:
-                    await self._process_schedules(
-                        client,
-                        db,
-                        pilots_model,
-                        schedules,
-                        registrations,
-                        fleet_snapshot=fleet_snapshot,
-                    )
-            else:
-                async with await manager.get_client(TOKEN_OWNER_ID) as client:
-                    schedules = await self._get_organization_schedules(client)
-                    aircraft = await client.list_organization_aircraft(ORG_ID)
-                    registrations = {
-                        str(_get(item, "id")): str(_get(item, "registration") or "")
-                        for item in aircraft or []
-                        if _get(item, "id") not in (None, "")
-                    }
-                    await self._process_schedules(
-                        client,
-                        db,
-                        pilots_model,
-                        schedules,
-                        registrations,
-                    )
+                await self._process_schedules(
+                    client,
+                    db,
+                    pilots_model,
+                    schedules,
+                    registrations,
+                )
         except Exception:
             log.exception("Route-ready notification polling failed.")
 
@@ -250,7 +231,6 @@ class RouteReadyNotifications(commands.Cog):
         pilots_model,
         schedules,
         registrations,
-        fleet_snapshot=None,
     ):
         state_rows = await db.fetch_all(
             "SELECT schedule_id, last_status FROM if_route_ready_schedule_state"
@@ -311,14 +291,6 @@ class RouteReadyNotifications(commands.Cog):
         positions = {}
         for aircraft_id, arrived, next_route, if_user_ids in candidates:
             position = positions.get(aircraft_id)
-            if position is None and fleet_snapshot is not None:
-                ac_state = fleet_snapshot.get(aircraft_id)
-                if ac_state is not None and (
-                    getattr(ac_state, "v3_updated_at", None) is not None
-                    or getattr(ac_state, "is_in_multiplayer", False)
-                ):
-                    position = ac_state
-                    positions[aircraft_id] = position
             if position is None:
                 position = await client.get_aircraft_position(aircraft_id)
                 positions[aircraft_id] = position

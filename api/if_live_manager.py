@@ -465,18 +465,11 @@ class IFLiveClient:
                         return _parse_if_response(body)
                     raise IFLiveError(200, -1, raw_text[:300])
 
-                if response.status == 429:
+                if response.status == 429 and attempt < max_retries - 1:
                     retry_seconds = self._parse_retry_after(response, body)
-                    if attempt < max_retries - 1 and retry_seconds <= 10.0:
-                        log.warning("IF API rate limited on %s, waiting %.1fs before retry...", url, retry_seconds)
-                        await asyncio.sleep(retry_seconds)
-                        continue
-                    log.warning("IF API rate limited on %s (retry in %.1fs); aborting wait and raising.", url, retry_seconds)
-                    raise IFLiveRateLimitError(
-                        429,
-                        429,
-                        f"Rate limited on {url}; try again in {int(retry_seconds)} seconds",
-                    )
+                    log.warning("IF API rate limited on %s, waiting %.1fs before retry...", url, retry_seconds)
+                    await asyncio.sleep(retry_seconds)
+                    continue
 
                 exc_cls = _STATUS_ERROR_MAP.get(response.status, IFLiveError)
                 error_code = body.get("errorCode", response.status) if isinstance(body, dict) else response.status
@@ -554,44 +547,6 @@ class IFLiveClient:
         return result is True
 
 
-    # --- PublicApi v3 Public Data Endpoints ---
-
-    async def get_sessions(self) -> list[dict]:
-        result = await self._request("GET", "/sessions")
-        return list(result or [])
-
-    async def get_session_flights(self, session_id: str) -> list[dict]:
-        result = await self._request("GET", f"/sessions/{session_id}/flights")
-        return list(result or [])
-
-    async def get_flight_route(self, session_id: str, flight_id: str) -> list[dict]:
-        result = await self._request("GET", f"/sessions/{session_id}/flights/{flight_id}/route")
-        return list(result or [])
-
-    async def get_flight_plan(self, session_id: str, flight_id: str) -> dict | None:
-        result = await self._request("GET", f"/sessions/{session_id}/flights/{flight_id}/flightplan")
-        return result if isinstance(result, dict) else None
-
-    async def get_flight_plans_batch(self, session_id: str, flight_ids: list[str]) -> list[dict | None]:
-        """Fetch up to 10 flight plans per request via POST /sessions/{sessionId}/flights/flightplans."""
-        clean_ids = [str(fid).strip() for fid in (flight_ids or []) if str(fid).strip()]
-        if not clean_ids:
-            return []
-        results: list[dict | None] = []
-        for idx in range(0, len(clean_ids), 10):
-            chunk = clean_ids[idx : idx + 10]
-            batch_res = await self._request(
-                "POST",
-                f"/sessions/{session_id}/flights/flightplans",
-                json={"flightIds": chunk},
-            )
-            if isinstance(batch_res, list):
-                results.extend(batch_res)
-            else:
-                results.extend([None] * len(chunk))
-        return results
-
-
 class IFLiveManager:
     def __init__(self, bot):
         self.bot = bot
@@ -601,11 +556,6 @@ class IFLiveManager:
         self.auth_base_url = os.getenv("IF_AUTH_BASE_URL", "https://api.infiniteflight.com/auth/v2").rstrip("/")
         self.api_base_url = os.getenv("IF_API_BASE_URL", "https://api.infiniteflight.com/public/v3").rstrip("/")
         self.scopes = os.getenv("IF_SCOPES", DEFAULT_SCOPES)
-        self.s2s_client_id = os.getenv("IF_S2S_CLIENT_ID", "").strip()
-        self.s2s_client_secret = os.getenv("IF_S2S_CLIENT_SECRET", "").strip()
-        self._s2s_access_token: str | None = None
-        self._s2s_expires_at: datetime | None = None
-        self._s2s_lock = asyncio.Lock()
         self._auth_session: aiohttp.ClientSession | None = None
         self._token_lock = asyncio.Lock()
 
@@ -786,32 +736,6 @@ class IFLiveManager:
             scope=token_data.get("scope", token_row.get("scope", "")),
         )
 
-    @property
-    def has_s2s_credentials(self) -> bool:
-        """True when confidential server-to-server client credentials are configured."""
-        return bool(self.s2s_client_id and self.s2s_client_secret)
-
-    async def get_public_client(self, pilot_id: int = 1) -> IFLiveClient:
-        """Return a v3 client for public endpoints (S2S client_credentials if configured, else user token)."""
-        if self.s2s_client_id and self.s2s_client_secret:
-            if self._s2s_access_token is None or self._is_token_expiring(self._s2s_expires_at):
-                async with self._s2s_lock:
-                    if self._s2s_access_token is None or self._is_token_expiring(self._s2s_expires_at):
-                        body = {
-                            "grant_type": "client_credentials",
-                            "client_id": self.s2s_client_id,
-                            "client_secret": self.s2s_client_secret,
-                        }
-                        token_data = await self._token_request(body)
-                        self._s2s_access_token = token_data["access_token"]
-                        expires_in = int(token_data.get("expires_in", 1800))
-                        self._s2s_expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
-            return IFLiveClient(
-                self._s2s_access_token,
-                base_url=self.api_base_url,
-            )
-        return await self.get_client(pilot_id)
-
     async def revoke(self, pilot_id: int) -> None:
         await self.bot.if_live_tokens_model.delete_token(pilot_id)
 
@@ -826,14 +750,6 @@ class IFLiveManager:
     async def get_live_fleet(self, organization_id: str | None = None, force_refresh: bool = False, pilot_id: int = 1):
         """Fetch or return cached snapshot of the organization's fleet states."""
         return await self.fleet_service.get_live_fleet(organization_id, force_refresh=force_refresh, pilot_id=pilot_id)
-
-    async def revalidate_aircraft(self, aircraft_id: str, organization_id: str | None = None, pilot_id: int = 1):
-        """Lightweight single-aircraft revalidation without forcing a full-fleet refresh."""
-        return await self.fleet_service.revalidate_aircraft(
-            aircraft_id,
-            organization_id=organization_id,
-            pilot_id=pilot_id,
-        )
 
     async def get_organization_members_lifts(self, organization_id: str | None = None, force_refresh: bool = False, pilot_id: int = 1):
         """Fetch or return 15-minute cached organization member lift counts."""
