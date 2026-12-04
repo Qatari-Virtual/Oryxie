@@ -29,7 +29,6 @@ class StoppedFlightModel:
                 two_hour_sent TINYINT(1) NOT NULL DEFAULT 0,
                 three_hour_sent TINYINT(1) NOT NULL DEFAULT 0,
                 four_hour_sent TINYINT(1) NOT NULL DEFAULT 0,
-                resumed_notice_sent TINYINT(1) NOT NULL DEFAULT 0,
                 claim_user_id VARCHAR(64) NULL,
                 alert_channel_id VARCHAR(32) NULL,
                 alert_message_id VARCHAR(32) NULL,
@@ -94,7 +93,6 @@ class StoppedFlightModel:
         "two_hour_sent",
         "three_hour_sent",
         "four_hour_sent",
-        "resumed_notice_sent",
         "claim_user_id",
         "alert_channel_id",
         "alert_message_id",
@@ -102,7 +100,6 @@ class StoppedFlightModel:
 
     def __init__(self, db_manager: DatabaseManager):
         self.db = db_manager
-        self.has_resumed_notice_column = False
 
     async def ensure_tables(self) -> None:
         for table_name in (
@@ -124,12 +121,6 @@ class StoppedFlightModel:
                         "database/stopped_flight_monitor_mysql_schema.sql."
                     )
         await self._ensure_eta_warning_columns()
-        self.has_resumed_notice_column = bool(
-            await self.db.fetch_one(
-                "SHOW COLUMNS FROM if_stopped_flight_incidents LIKE %s",
-                ("resumed_notice_sent",),
-            )
-        )
 
     async def _ensure_eta_warning_columns(self) -> None:
         columns = (
@@ -141,15 +132,8 @@ class StoppedFlightModel:
                 "eta_warning_last_attempt_at",
                 "DATETIME NULL",
             ),
-            (
-                "resumed_notice_sent",
-                "TINYINT(1) NOT NULL DEFAULT 0",
-                # datetime null placeholder
-            ),
         )
         for column_name, column_definition in columns:
-            if column_name == "resumed_notice_sent":
-                continue
             if not await self.db.fetch_one(
                 "SHOW COLUMNS FROM if_stopped_flight_incidents LIKE %s",
                 (column_name,),
