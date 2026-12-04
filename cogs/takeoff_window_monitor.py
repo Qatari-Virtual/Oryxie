@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional, Set
 import discord
 from discord.ext import commands, tasks
 
-from api.if_live_manager import ScheduledFlightStatus
+from api.if_live_manager import IFLiveRateLimitError, ScheduledFlightStatus
 from cogs.airline_hubs import hubs_for_registration, takeoff_window_hours
 from cogs.dm_logging import post_dm_report
 
@@ -589,11 +589,21 @@ class TakeoffWindowMonitor(commands.Cog):
                     and not state.get("unassigned")
                 ):
                     try:
-                        fresh_snapshot = await manager.get_live_fleet(ORG_ID, force_refresh=True, pilot_id=TOKEN_OWNER_ID)
-                        if not getattr(fresh_snapshot, "flights_fetch_ok", True):
-                            log.warning("Skipping takeoff-window removal for %s (%s): fresh multiplayer check failed.", registration, schedule_id)
-                            continue
-                        fresh_ac = fresh_snapshot.get(aircraft_id) if fresh_snapshot else None
+                        if hasattr(manager, "revalidate_aircraft"):
+                            fresh_ac, fresh_schedules, ok = await manager.revalidate_aircraft(
+                                aircraft_id, ORG_ID, pilot_id=TOKEN_OWNER_ID
+                            )
+                            if not ok:
+                                log.warning("Skipping takeoff-window removal for %s (%s): fresh multiplayer check failed.", registration, schedule_id)
+                                continue
+                        else:
+                            fresh_snapshot = await manager.get_live_fleet(ORG_ID, pilot_id=TOKEN_OWNER_ID)
+                            if not getattr(fresh_snapshot, "flights_fetch_ok", True):
+                                log.warning("Skipping takeoff-window removal for %s (%s): fresh multiplayer check failed.", registration, schedule_id)
+                                continue
+                            fresh_ac = fresh_snapshot.get(aircraft_id) if fresh_snapshot else None
+                            fresh_schedules = await client.list_aircraft_schedules(aircraft_id)
+
                         if fresh_ac is not None and (
                             not getattr(fresh_ac, "is_parked", False)
                             or getattr(fresh_ac, "is_actively_flying", False)
@@ -602,7 +612,6 @@ class TakeoffWindowMonitor(commands.Cog):
                         ):
                             log.info("Aborted takeoff-window removal for %s (%s): aircraft is active/not parked (%s).", registration, schedule_id, getattr(fresh_ac, "formatted_status", "unknown"))
                             continue
-                        fresh_schedules = await client.list_aircraft_schedules(aircraft_id)
                         fresh_leg = next((s for s in (fresh_schedules or []) if str(_get(s, "id") or "") == schedule_id), None)
                         if (
                             not fresh_leg
@@ -612,6 +621,9 @@ class TakeoffWindowMonitor(commands.Cog):
                         ):
                             log.info("Aborted takeoff-window removal for %s (%s): schedule is already active/departed/closed (status=%s).", registration, schedule_id, _status(fresh_leg) if fresh_leg else None)
                             continue
+                    except IFLiveRateLimitError as exc:
+                        log.warning("Rate limited revalidating %s (%s) for takeoff-window removal: %s", registration, schedule_id, exc)
+                        break
                     except Exception:
                         log.exception("Skipping takeoff-window removal for %s (%s): revalidation failed.", registration, schedule_id)
                         continue
@@ -619,6 +631,7 @@ class TakeoffWindowMonitor(commands.Cog):
                     removable_ids = [uid for uid in crew_ids if uid not in executive_ids]
                     delivered_unassign = []
                     failed_unassign = []
+                    hit_rate_limit = False
 
                     if removable_ids:
                         for if_user_id in removable_ids:
@@ -641,12 +654,22 @@ class TakeoffWindowMonitor(commands.Cog):
                                     delivered_unassign.append(d)
                                 if f:
                                     failed_unassign.append(f)
+                            except IFLiveRateLimitError as exc:
+                                log.warning(
+                                    "Rate limited removing crew %s from schedule %s on %s: %s",
+                                    if_user_id, schedule_id, registration, exc
+                                )
+                                hit_rate_limit = True
+                                break
                             except Exception:
                                 log.exception(
                                     "Could not remove crew %s from schedule %s on %s",
                                     if_user_id, schedule_id, registration
                                 )
                                 failed_unassign.append(f"IF user `{if_user_id}`: removal call failed.")
+
+                    if hit_rate_limit:
+                        break
 
                     state["unassigned"] = 1
                     state["unassigned_at"] = now

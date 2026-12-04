@@ -507,6 +507,25 @@ class LiveFleetService:
         self._lock = asyncio.Lock()
         self._members_lock = asyncio.Lock()
         self._v3_positions_cooldown_until: float = 0.0
+        self._fleet_list_cooldown_until: float = 0.0
+        self._schedules_cooldown_until: float = 0.0
+        self._members_cooldown_until: float = 0.0
+        self._sessions_cooldown_until: float = 0.0
+        self._flights_cooldown_until: float = 0.0
+
+    @staticmethod
+    def _parse_cooldown_seconds(exc: Exception, default: float = 60.0) -> float:
+        m = re.search(r"(\d+)\s*second", str(exc))
+        return max(5.0, float(m.group(1)) + 2.0) if m else default
+
+    @staticmethod
+    def _is_ignored_session(session: Dict[str, Any]) -> bool:
+        if not isinstance(session, dict) or not session.get("id"):
+            return True
+        if session.get("worldType") == 0 or session.get("userCount") == 0:
+            return True
+        sname = str(session.get("name") or "").strip().lower()
+        return sname in {"staging", "beta"} or "staging" in sname
 
     def get_cache_stats(self) -> Dict[str, Any]:
         """Return current cache usage and refetch statistics."""
@@ -526,6 +545,11 @@ class LiveFleetService:
         self._v3_position_timestamps.clear()
         self._v3_positions_fetched_at = 0.0
         self._v3_positions_cooldown_until = 0.0
+        self._fleet_list_cooldown_until = 0.0
+        self._schedules_cooldown_until = 0.0
+        self._members_cooldown_until = 0.0
+        self._sessions_cooldown_until = 0.0
+        self._flights_cooldown_until = 0.0
         self._schedules_fetched_at = 0.0
         self._org_members = None
         self._org_members_fetched_at = 0.0
@@ -538,14 +562,29 @@ class LiveFleetService:
 
     async def _get_fleet_list(self, client, org_id: str, force: bool = False) -> List[IFAircraft]:
         now = time.monotonic()
-        if not force and self._fleet_list is not None and (now - self._fleet_list_fetched_at < TTL_ORGANIZATION_AIRCRAFT):
-            return self._fleet_list
+        cache_age = now - self._fleet_list_fetched_at
+        if self._fleet_list is not None and cache_age < MAX_CACHE_EXPIRY_SECONDS:
+            if now < self._fleet_list_cooldown_until:
+                return self._fleet_list
+            if not force and cache_age < TTL_ORGANIZATION_AIRCRAFT:
+                return self._fleet_list
 
-        self.api_call_counts["v3_aircraft"] += 1
-        fleet = await client.list_organization_aircraft(org_id)
-        self._fleet_list = fleet or []
-        self._fleet_list_fetched_at = now
-        return self._fleet_list
+        try:
+            self.api_call_counts["v3_aircraft"] += 1
+            fleet = await client.list_organization_aircraft(org_id)
+            self._fleet_list = fleet or []
+            self._fleet_list_fetched_at = time.monotonic()
+            return self._fleet_list
+        except IFLiveRateLimitError as e:
+            cooldown = self._parse_cooldown_seconds(e)
+            self._fleet_list_cooldown_until = max(
+                self._fleet_list_cooldown_until,
+                time.monotonic() + cooldown,
+            )
+            if self._fleet_list is not None and (time.monotonic() - self._fleet_list_fetched_at < MAX_CACHE_EXPIRY_SECONDS):
+                log.warning("Rate limited fetching org aircraft (%s); using <1h cached fleet list for %.0fs.", e, cooldown)
+                return self._fleet_list
+            raise
 
     async def _get_targeted_v3_positions(
         self,
@@ -671,25 +710,40 @@ class LiveFleetService:
 
     async def _get_organization_schedules(self, client, org_id: str, force: bool = False) -> List[Any]:
         now = time.monotonic()
-        if not force and self._schedules and (now - self._schedules_fetched_at < TTL_ORGANIZATION_SCHEDULES):
-            return self._schedules
+        cache_age = now - self._schedules_fetched_at
+        if self._schedules and cache_age < MAX_CACHE_EXPIRY_SECONDS:
+            if now < self._schedules_cooldown_until:
+                return self._schedules
+            if not force and cache_age < TTL_ORGANIZATION_SCHEDULES:
+                return self._schedules
 
         schedules = []
         page_number = 1
         total_pages = 1
-        while page_number <= total_pages:
-            self.api_call_counts["v3_schedules"] += 1
-            page = await client.list_organization_schedules(
-                org_id, page=page_number, page_size=100
+        try:
+            while page_number <= total_pages:
+                self.api_call_counts["v3_schedules"] += 1
+                page = await client.list_organization_schedules(
+                    org_id, page=page_number, page_size=100
+                )
+                if page is None or not hasattr(page, "items"):
+                    raise RuntimeError("Infinite Flight returned an invalid schedule page")
+                schedules.extend(page.items or [])
+                total_pages = max(1, int(page.total_pages or 1))
+                page_number += 1
+        except IFLiveRateLimitError as e:
+            cooldown = self._parse_cooldown_seconds(e)
+            self._schedules_cooldown_until = max(
+                self._schedules_cooldown_until,
+                time.monotonic() + cooldown,
             )
-            if page is None or not hasattr(page, "items"):
-                raise RuntimeError("Infinite Flight returned an invalid schedule page")
-            schedules.extend(page.items or [])
-            total_pages = max(1, int(page.total_pages or 1))
-            page_number += 1
+            if self._schedules and (time.monotonic() - self._schedules_fetched_at < MAX_CACHE_EXPIRY_SECONDS):
+                log.warning("Rate limited fetching org schedules (%s); using <1h cached schedules for %.0fs.", e, cooldown)
+                return self._schedules
+            raise
 
         self._schedules = schedules
-        self._schedules_fetched_at = now
+        self._schedules_fetched_at = time.monotonic()
         return self._schedules
 
     @staticmethod
@@ -930,6 +984,8 @@ class LiveFleetService:
         cached, age = self._get_cached_org_members_locked(now, force=force)
         if cached is not None:
             return self._org_members
+        if now < self._members_cooldown_until and self._org_members is not None and age is not None and age < MAX_CACHE_EXPIRY_SECONDS:
+            return self._org_members
 
         if hasattr(client, "list_organization_members"):
             try:
@@ -945,6 +1001,11 @@ class LiveFleetService:
                 log.warning("Could not fetch organization members: %s", e)
                 if isinstance(e, IFLiveForbiddenError):
                     self._members_forbidden_until = time.monotonic() + TTL_ORGANIZATION_MEMBERS
+                elif isinstance(e, IFLiveRateLimitError):
+                    self._members_cooldown_until = max(
+                        self._members_cooldown_until,
+                        time.monotonic() + self._parse_cooldown_seconds(e),
+                    )
                 if (
                     isinstance(e, (IFLiveAuthError, IFLiveForbiddenError))
                     or age is None
@@ -958,11 +1019,15 @@ class LiveFleetService:
         self,
         force: bool = False,
         pilot_id: int = 1,
+        min_ttl: float = TTL_FLIGHTS_SECONDS,
     ) -> Tuple[Dict[str, Dict[str, Any]], bool]:
         """Fetch active multiplayer flights via v3 public endpoints (parallel per session) with v2 fallback."""
         now = time.monotonic()
-        if not force and self._v2_flights and (now - self._v2_flights_fetched_at < TTL_FLIGHTS_SECONDS):
+        effective_ttl = max(15.0, min_ttl)
+        if not force and self._v2_flights and (now - self._v2_flights_fetched_at < effective_ttl):
             return self._v2_flights, True
+        if now < self._flights_cooldown_until:
+            return self._v2_flights, False
 
         use_v3_public = False
         pub_client = None
@@ -977,21 +1042,28 @@ class LiveFleetService:
         if use_v3_public and pub_client is not None:
             try:
                 async with pub_client as client:
-                    if force or not self._v2_sessions or (now - self._v2_sessions_fetched_at >= TTL_SESSIONS_SECONDS):
-                        self.api_call_counts["v2_sessions"] += 1
-                        self._v2_sessions = await client.get_sessions() or []
-                        self._v2_sessions_fetched_at = now
+                    sessions_stale = (now - self._v2_sessions_fetched_at >= TTL_SESSIONS_SECONDS)
+                    if (not self._v2_sessions or sessions_stale) and now >= self._sessions_cooldown_until:
+                        try:
+                            self.api_call_counts["v2_sessions"] += 1
+                            self._v2_sessions = await client.get_sessions() or []
+                            self._v2_sessions_fetched_at = time.monotonic()
+                        except IFLiveRateLimitError as exc:
+                            self._sessions_cooldown_until = max(
+                                self._sessions_cooldown_until,
+                                time.monotonic() + self._parse_cooldown_seconds(exc),
+                            )
+                            if not self._v2_sessions:
+                                raise
 
                     if not self._v2_sessions:
                         return self._v2_flights, False
 
                     async def _fetch_v3_session(session):
+                        if self._is_ignored_session(session):
+                            return True, []
                         sid = session.get("id")
                         sname = session.get("name", "Unknown")
-                        if not sid:
-                            return True, []
-                        if session.get("worldType") == 0 or session.get("userCount") == 0:
-                            return True, []
                         try:
                             self.api_call_counts["v2_flights"] += 1
                             flights = await client.get_session_flights(sid)
@@ -1003,6 +1075,13 @@ class LiveFleetService:
                                     f["source"] = "v3"
                                     tagged.append(f)
                             return True, tagged
+                        except IFLiveRateLimitError as exc:
+                            self._flights_cooldown_until = max(
+                                self._flights_cooldown_until,
+                                time.monotonic() + self._parse_cooldown_seconds(exc),
+                            )
+                            log.warning("Could not fetch v3 flights for session %s: %s", sname, exc)
+                            return False, []
                         except Exception as exc:
                             log.warning("Could not fetch v3 flights for session %s: %s", sname, exc)
                             return False, []
@@ -1030,12 +1109,13 @@ class LiveFleetService:
         if not self.v2_api:
             return self._v2_flights, False
 
-        if force or not self._v2_sessions or (now - self._v2_sessions_fetched_at >= TTL_SESSIONS_SECONDS):
+        sessions_stale = (now - self._v2_sessions_fetched_at >= TTL_SESSIONS_SECONDS)
+        if (not self._v2_sessions or sessions_stale) and now >= self._sessions_cooldown_until:
             try:
                 self.api_call_counts["v2_sessions"] += 1
                 resp = await self.v2_api.get_sessions()
                 self._v2_sessions = resp.get("result", []) if resp else []
-                self._v2_sessions_fetched_at = now
+                self._v2_sessions_fetched_at = time.monotonic()
             except Exception as e:
                 log.warning("Could not fetch v2 sessions: %s", e)
 
@@ -1043,10 +1123,10 @@ class LiveFleetService:
             return self._v2_flights, False
 
         async def _fetch_v2_session(session):
+            if self._is_ignored_session(session):
+                return True, []
             sid = session.get("id")
             sname = session.get("name", "Unknown")
-            if not sid:
-                return True, []
             try:
                 self.api_call_counts["v2_flights"] += 1
                 resp = await self.v2_api.get_flights(sid)
@@ -1065,8 +1145,8 @@ class LiveFleetService:
                 return False, []
 
         results = await asyncio.gather(*(_fetch_v2_session(s) for s in self._v2_sessions))
-        any_ok = any(ok for ok, _ in results)
-        if not any_ok:
+        all_ok = all(ok for ok, _ in results)
+        if not all_ok:
             return self._v2_flights, False
 
         flights_map = {}
@@ -1258,11 +1338,11 @@ class LiveFleetService:
                 for aid, sch_list in schedules_by_aircraft.items():
                     sch_list.sort(key=_get_seq)
 
-                # Build lookup indexes for matching v2 multiplayer flights to organization aircraft
+                # Build lookup indexes for matching v2 fallback multiplayer flights to organization aircraft
                 v2_by_user: Dict[str, List[Dict[str, Any]]] = {}
                 v2_by_callsign: Dict[str, List[Dict[str, Any]]] = {}
                 for f in v2_flights.values() if isinstance(v2_flights, dict) else []:
-                    if isinstance(f, dict):
+                    if isinstance(f, dict) and f.get("source") != "v3":
                         uid = str(f.get("userId") or "").strip()
                         if uid:
                             v2_by_user.setdefault(uid, []).append(f)
@@ -1431,7 +1511,7 @@ class LiveFleetService:
                 # to the aircraft that best matches the aircraft model, flight phase, and route.
                 unclaimed_flights = [
                     f for f in (v2_flights.values() if isinstance(v2_flights, dict) else [])
-                    if isinstance(f, dict) and f.get("flightId") and f.get("flightId") not in claimed_v2_flight_ids
+                    if isinstance(f, dict) and f.get("source") != "v3" and f.get("flightId") and f.get("flightId") not in claimed_v2_flight_ids
                 ]
 
                 # Precompute pilot UIDs for each unmatched aircraft
@@ -1734,12 +1814,15 @@ class LiveFleetService:
                         # Note: if flights_fetch_ok is False, hold previous state instead of marking STOPPED.
                         if flights_fetch_ok:
                             state.is_stopped = True
+                            state.is_actively_flying = False
+                            state.is_parked = False
+                            state.is_on_ground = False
                         else:
                             prev_ac = prev_snapshot.aircraft_by_id.get(ac_id) if prev_snapshot else None
                             state.is_stopped = bool(prev_ac and prev_ac.is_stopped)
-                        state.is_actively_flying = False
-                        state.is_parked = False
-                        state.is_on_ground = False
+                            state.is_actively_flying = bool(prev_ac and prev_ac.is_actively_flying)
+                            state.is_parked = bool(prev_ac and prev_ac.is_parked)
+                            state.is_on_ground = bool(prev_ac and prev_ac.is_on_ground)
 
                         if route_pt is not None:
                             # True final position from v2 route breadcrumb
@@ -1869,3 +1952,145 @@ class LiveFleetService:
                 )
                 self._cached_snapshot = snapshot
                 return snapshot
+
+    async def revalidate_aircraft(
+        self,
+        aircraft_id: str,
+        organization_id: Optional[str] = None,
+        pilot_id: int = 1,
+    ) -> Tuple[Optional[LiveAircraftState], List[Any], bool]:
+        """Lightweight single-aircraft revalidation without forcing a full-fleet refresh.
+
+        Refreshes multiplayer flights (with >=15s TTL), fetches only this aircraft's
+        v3 position (respecting cooldowns and >=15s TTL) and its schedules, and returns
+        (fresh_state, fresh_schedules, flights_fetch_ok).
+        """
+        ac_id = str(aircraft_id or "").strip()
+        if not ac_id:
+            return None, [], False
+
+        org_id = (organization_id or os.getenv("IF_ORGANIZATION_ID", "")).strip()
+        v2_flights, flights_fetch_ok = await self._get_active_multiplayer_flights(
+            force=False,
+            pilot_id=pilot_id,
+            min_ttl=15.0,
+        )
+        if not flights_fetch_ok:
+            return None, [], False
+
+        prev_ac = (
+            self._cached_snapshot.aircraft_by_id.get(ac_id)
+            if self._cached_snapshot
+            else None
+        )
+        ac_meta = None
+        if self._fleet_list:
+            ac_meta = next((item for item in self._fleet_list if str(item.id) == ac_id), None)
+
+        reg = str(
+            (ac_meta.registration if ac_meta else None)
+            or (prev_ac.registration if prev_ac else None)
+            or "Unknown"
+        ).strip().upper()
+
+        async with await self.v3_manager.get_client(pilot_id) as client:
+            fresh_schedules = await client.list_aircraft_schedules(ac_id) or []
+
+            # Direct v3 UUID match first, then known flight ID fallback in v2
+            v2_flight = None
+            cand = v2_flights.get(ac_id) if isinstance(v2_flights, dict) else None
+            if isinstance(cand, dict) and cand.get("source") == "v3":
+                v2_flight = cand
+            elif isinstance(v2_flights, dict):
+                known_fid = self._aircraft_flight_ids.get(ac_id)
+                if known_fid and known_fid in v2_flights and isinstance(v2_flights[known_fid], dict):
+                    v2_flight = v2_flights[known_fid]
+
+            now = time.monotonic()
+            pos = self._v3_positions.get(ac_id)
+            pos_age = now - self._v3_position_timestamps.get(ac_id, 0.0)
+            if v2_flight is None and (pos is None or pos_age >= 15.0) and now >= self._v3_positions_cooldown_until:
+                try:
+                    self.api_call_counts["v3_positions"] += 1
+                    pos = await client.get_aircraft_position(ac_id)
+                    if pos is not None:
+                        self._v3_positions[ac_id] = pos
+                        self._v3_position_timestamps[ac_id] = time.monotonic()
+                except IFLiveRateLimitError as e:
+                    cooldown = self._parse_cooldown_seconds(e)
+                    self._v3_positions_cooldown_until = max(
+                        self._v3_positions_cooldown_until,
+                        time.monotonic() + cooldown,
+                    )
+                    log.warning("Rate limited revalidating v3 position for %s (%s); cooling down %.0fs.", ac_id, e, cooldown)
+                    raise
+
+        state = LiveAircraftState(
+            aircraft_id=ac_id,
+            content_aircraft_id=str(
+                (ac_meta.aircraft_id if ac_meta else None)
+                or (prev_ac.content_aircraft_id if prev_ac else "")
+            ),
+            registration=reg,
+            organization_id=str(
+                (ac_meta.organization_id if ac_meta else None)
+                or (prev_ac.organization_id if prev_ac else org_id)
+            ),
+            status=int(ac_meta.status) if ac_meta else (prev_ac.status if prev_ac else 0),
+            visibility=int(ac_meta.visibility) if ac_meta else (prev_ac.visibility if prev_ac else 1),
+            schedules=list(fresh_schedules),
+        )
+        if pos:
+            state.last_pilot_id = str(pos.last_pilot_id) if pos.last_pilot_id else None
+            state.last_pilot_username = str(pos.last_pilot_username) if pos.last_pilot_username else None
+            state.v3_updated_at = parse_utc(pos.updated_at)
+            state.persistence_state = int(pos.state)
+
+        if v2_flight is not None:
+            state.is_in_multiplayer = True
+            state.v2_flight_id = str(v2_flight.get("flightId") or "")
+            state.multiplayer_session_id = v2_flight.get("session_id")
+            state.multiplayer_session_name = v2_flight.get("session_name")
+            state.multiplayer_callsign = v2_flight.get("callsign")
+            state.multiplayer_is_connected = v2_flight.get("isConnected")
+            state.latitude = float(v2_flight.get("latitude", 0.0))
+            state.longitude = float(v2_flight.get("longitude", 0.0))
+            state.altitude = float(v2_flight.get("altitude", 0.0))
+            state.speed = float(v2_flight.get("speed", 0.0))
+            state.heading = float(v2_flight.get("heading", 0.0))
+            state.vertical_speed = float(v2_flight.get("verticalSpeed", 0.0))
+            state.is_on_ground = bool(state.speed < 50)
+            state.is_actively_flying = not state.is_on_ground
+            state.is_parked = state.is_on_ground
+            state.is_stopped = False
+            if v2_flight.get("isConnected") is False and not state.is_on_ground:
+                state.is_actively_flying = False
+                state.is_parked = False
+                state.is_stopped = True
+        elif pos and (
+            not bool(pos.is_on_ground)
+            or int(pos.state) == int(AircraftPersistenceState.IN_FLIGHT)
+            or int(pos.state) == int(AircraftPersistenceState.STOPPED)
+            or (ac_meta is not None and int(ac_meta.status) == int(AircraftPersistenceState.STOPPED))
+        ):
+            state.is_stopped = True
+            state.is_actively_flying = False
+            state.is_parked = False
+            state.is_on_ground = False
+            state.latitude = float(pos.latitude)
+            state.longitude = float(pos.longitude)
+            state.altitude = float(pos.altitude)
+            state.speed = 0.0
+            state.heading = float(pos.heading)
+        elif pos:
+            state.is_parked = True
+            state.is_on_ground = True
+            state.is_stopped = False
+            state.is_actively_flying = False
+            state.latitude = float(pos.latitude)
+            state.longitude = float(pos.longitude)
+            state.altitude = float(pos.altitude)
+            state.speed = float(pos.speed)
+            state.heading = float(pos.heading)
+
+        return state, list(fresh_schedules), True
