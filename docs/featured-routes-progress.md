@@ -72,4 +72,6 @@ separate `featured_routes` database schema.
   smoke check passed, `git diff --check` passed, and no test files or pytest
   cache were created.
 - Updated the config with the newly supplied channel and distinct Manager and
-  Executive role IDs. The validation and requested push to `dev` are pending.
+  Executive role IDs. Committed the implementation as `6b441fa`, merged the
+  latest `origin/dev` without rewriting that commit, and pushed the combined
+  branch to `origin/dev` as `ad0a143`.
