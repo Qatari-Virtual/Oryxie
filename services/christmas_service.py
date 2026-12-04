@@ -896,6 +896,42 @@ class ChristmasService:
             "ticket_reward": ticket_reward,
         }
 
+    async def fetch_leg_v3_completed_flights(
+        self,
+        if_org_aircraft_id: Optional[str],
+        *,
+        limit: int = 4,
+        page_size: int = 10,
+    ) -> Dict[str, Any]:
+        """Fetch latest completed IF PublicApi v3 flights for a dispatched aircraft."""
+        org_ac_id = str(if_org_aircraft_id or "").strip()
+        if not org_ac_id:
+            return {"success": False, "flights": [], "error": "Aircraft UUID unavailable."}
+        filing = getattr(self.bot, "pirep_filing_service", None)
+        if filing is None or not hasattr(filing, "fetch_aircraft_completed_flights"):
+            return {"success": False, "flights": [], "error": "PIREP filing service unavailable."}
+        return await filing.fetch_aircraft_completed_flights(
+            org_ac_id,
+            limit=limit,
+            page_size=page_size,
+        )
+
+    async def resolve_copilot_from_v3_crew(
+        self,
+        crew: List[Dict[str, Any]],
+        caller_pilot_id: int,
+    ) -> Optional[Dict[str, Any]]:
+        """Resolve a co-pilot from IF v3 flight crew excluding the filing Captain."""
+        filing = getattr(self.bot, "pirep_filing_service", None)
+        if filing is None or not hasattr(filing, "resolve_pilots_from_if_crew") or not crew:
+            return None
+        resolved = await filing.resolve_pilots_from_if_crew(crew)
+        for key in ("pilot_1", "pilot_2"):
+            candidate = resolved.get(key)
+            if candidate and int(candidate["id"]) != int(caller_pilot_id):
+                return candidate
+        return None
+
     async def detect_leg_duration(
         self,
         pilot_discord_id: int,
@@ -957,8 +993,10 @@ class ChristmasService:
         leg: Dict[str, Any],
         total_minutes: int,
         copilot_override: Optional[Dict[str, Any]] = None,
+        flight_date: Optional[str] = None,
+        clear_copilot: bool = False,
     ) -> Dict[str, Any]:
-        """Submit Christmas PIREP(s) via CrewCenter and link Pilot 1's pirep_id (Option A)."""
+        """Submit Christmas PIREP(s) via CrewCenter and link Pilot 1's pirep_id."""
         cc_api = getattr(self.bot, "cc_api_manager", None)
         if cc_api is None:
             return {"ok": False, "error": "CrewCenter API is unavailable."}
@@ -983,19 +1021,24 @@ class ChristmasService:
                 "ok": False,
                 "error": (
                     f"Only the Captain (`{captain}`) on `{fresh_leg['dispatch_code']}` "
-                    "submits `/cpsc` for this leg (which files for both crew members)."
+                    "submits the PIREP for this leg (which files for both crew members)."
                 ),
             }
         if leg_pilot_id is None:
             await self.bot.christmas_model.set_leg_pilot_if_missing(schedule_id, caller_id)
             fresh_leg["pilot_id"] = caller_id
 
-        if copilot_override is not None:
+        if clear_copilot:
+            await self.bot.christmas_model.update_leg_copilot(schedule_id, None)
+            copilot_id: Optional[int] = None
+            copilot_discord_id: Optional[int] = None
+            copilot_callsign = ""
+        elif copilot_override is not None:
             if int(copilot_override["id"]) == caller_id:
                 return {"ok": False, "error": "You cannot set yourself as co-pilot."}
             await self.bot.christmas_model.update_leg_copilot(schedule_id, int(copilot_override["id"]))
-            copilot_id: Optional[int] = int(copilot_override["id"])
-            copilot_discord_id: Optional[int] = (
+            copilot_id = int(copilot_override["id"])
+            copilot_discord_id = (
                 int(copilot_override["discordid"])
                 if str(copilot_override.get("discordid") or "").isdigit()
                 else None
@@ -1028,7 +1071,15 @@ class ChristmasService:
         )
         origin = str(fresh_leg["origin_icao"]).upper()
         dest = str(fresh_leg["destination_icao"]).upper()
-        date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        raw_date = str(flight_date or "").strip()
+        if raw_date:
+            try:
+                datetime.strptime(raw_date, "%Y-%m-%d")
+                date_str = raw_date
+            except ValueError:
+                date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        else:
+            date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
         mult_info = self.get_christmas_multiplier()
         mult_code = mult_info["multiplier"]
@@ -1496,7 +1547,7 @@ class ChristmasService:
                 summary["board_needs_refresh"] = True
                 summary["log_events"].append(
                     f"❌ **PIREP Rejected:** `{dispatch_code}` Leg {leg_num} (`PIREP #{pirep_id}`) "
-                    "was rejected — link cleared so the pilot can fix and re-run `/cpsc`."
+                    "was rejected — link cleared so the pilot can fix and re-file via **📝 PIREPs**."
                 )
                 continue
 
