@@ -1811,6 +1811,13 @@ class StoppedFlightMonitor(commands.Cog):
                             f"{demand_level} Demand · {flight_count_label} "
                             f"{flight_word} in 7 days"
                         )
+                except IFLiveRateLimitError as exc:
+                    log.warning(
+                        "Rate limited checking 7-day demand for aircraft %s: %s",
+                        aircraft["aircraft_id"],
+                        exc,
+                    )
+                    demand_label = "Demand unknown"
                 except Exception:
                     log.exception(
                         "Could not determine recent demand for aircraft %s",

@@ -111,7 +111,28 @@ _AIRLINE_ICAO_IATA = {
     "AFR": "AF",
     "KL": "KLM",
     "KLM": "KL",
+    "CX": "CPA",
+    "CPA": "CX",
+    "IB": "IBE",
+    "IBE": "IB",
+    "JL": "JAL",
+    "JAL": "JL",
+    "QF": "QFA",
+    "QFA": "QF",
+    "AA": "AAL",
+    "AAL": "AA",
+    "LA": "LAN",
+    "LAN": "LA",
+    "JJ": "TAM",
+    "TAM": "JJ",
 }
+
+_VA_AND_PARTNER_PREFIXES = (
+    "QTR", "QRV", "QR", "QATAR", "A7", "IF",
+    "BAW", "BA", "CPA", "CX", "IBE", "IB",
+    "JAL", "JL", "QFA", "QF", "AAL", "AA",
+    "TAM", "LAN", "LA", "JJ",
+)
 
 
 def clean_callsign_tokens(raw: str) -> Set[str]:
@@ -257,6 +278,77 @@ def _route_corridor_score(
     return score
 
 
+def _content_id_matches(ac_content_id: str, flight: Dict[str, Any]) -> Optional[bool]:
+    """Check whether IFAircraft.aircraftId matches FlightEntry.aircraftId or FlightEntry.liveryId.
+
+    Per Infinite Flight PublicApi v3 docs, IFAircraft.aircraftId can hold either
+    an aircraft model UUID or a livery UUID. Returns True on match, False on mismatch,
+    or None if either side has no content identifier to compare.
+    """
+    content_id = str(ac_content_id or "").strip()
+    if not content_id:
+        return None
+    cand_type = str(flight.get("aircraftId") or "").strip()
+    cand_livery = str(flight.get("liveryId") or "").strip()
+    if not cand_type and not cand_livery:
+        return None
+    return content_id == cand_type or content_id == cand_livery
+
+
+def _classify_multiplayer_flight(state: "LiveAircraftState", flight: Dict[str, Any]) -> None:
+    """Populate LiveAircraftState telemetry and classification from a FlightEntry dict."""
+    state.is_in_multiplayer = True
+    state.v2_flight_id = str(flight.get("flightId") or "")
+    state.multiplayer_session_id = flight.get("session_id")
+    state.multiplayer_session_name = flight.get("session_name")
+    state.multiplayer_callsign = flight.get("callsign")
+    state.multiplayer_is_connected = flight.get("isConnected")
+    raw_pilot_state = flight.get("pilotState")
+    try:
+        state.multiplayer_pilot_state = int(raw_pilot_state) if raw_pilot_state is not None else None
+    except (TypeError, ValueError):
+        state.multiplayer_pilot_state = None
+
+    state.latitude = float(flight.get("latitude", 0.0))
+    state.longitude = float(flight.get("longitude", 0.0))
+    state.altitude = float(flight.get("altitude", 0.0))
+    state.speed = float(flight.get("speed", 0.0))
+    state.heading = float(flight.get("heading", 0.0))
+    state.vertical_speed = float(flight.get("verticalSpeed", 0.0))
+
+    # Ground vs airborne: FlightEntry has no isOnGround field.
+    # Airliners cannot fly under 50 kts; PilotState.AwayParked (2) also indicates parked on ground.
+    is_away_parked = state.multiplayer_pilot_state == 2 and state.speed < 80
+    state.is_on_ground = bool(state.speed < 50 or is_away_parked)
+    state.is_actively_flying = not state.is_on_ground
+    state.is_parked = state.is_on_ground
+    state.is_stopped = False
+    if flight.get("isConnected") is False and not state.is_on_ground:
+        state.is_actively_flying = False
+        state.is_parked = False
+        state.is_stopped = True
+    if flight.get("userId"):
+        state.last_pilot_id = str(flight["userId"])
+    if flight.get("username"):
+        state.last_pilot_username = str(flight["username"])
+
+
+def _is_airborne_persistence(pos: Optional[IFAircraftPosition]) -> bool:
+    """Return True if v3 AircraftPosition indicates an airborne or stopped-in-air aircraft."""
+    if pos is None:
+        return False
+    state_val = int(pos.state)
+    if state_val == int(AircraftPersistenceState.STOPPED):
+        return True
+    if state_val in (
+        int(AircraftPersistenceState.ON_GROUND),
+        int(AircraftPersistenceState.CANCELLED),
+        int(AircraftPersistenceState.MAINTENANCE),
+    ):
+        return False
+    return (not bool(pos.is_on_ground)) or state_val == int(AircraftPersistenceState.IN_FLIGHT)
+
+
 @dataclass
 class LiveAircraftState:
     """Consolidated live representation of an organization aircraft."""
@@ -293,6 +385,7 @@ class LiveAircraftState:
     multiplayer_session_name: Optional[str] = None
     multiplayer_callsign: Optional[str] = None
     multiplayer_is_connected: Optional[bool] = None
+    multiplayer_pilot_state: Optional[int] = None
 
     # Stopped / AP+ detection
     is_stopped: bool = False              # True if stopped in air (AP+ TOD or paused)
@@ -384,6 +477,7 @@ class LiveAircraftState:
                 )
             ),
             "is_on_ground": self.is_on_ground,
+            "pilot_state": self.multiplayer_pilot_state,
             "last_pilot_id": self.last_pilot_id,
             "last_pilot_username": self.last_pilot_username,
             "updated_at": (
@@ -512,6 +606,7 @@ class LiveFleetService:
         self._members_cooldown_until: float = 0.0
         self._sessions_cooldown_until: float = 0.0
         self._flights_cooldown_until: float = 0.0
+        self._aircraft_flights_cooldown_until: float = 0.0
 
     @staticmethod
     def _parse_cooldown_seconds(exc: Exception, default: float = 60.0) -> float:
@@ -526,6 +621,42 @@ class LiveFleetService:
             return True
         sname = str(session.get("name") or "").strip().lower()
         return sname in {"staging", "beta"} or "staging" in sname
+
+    @staticmethod
+    def _is_position_confirmed_stopped(
+        pos: Any,
+        ac_status: Optional[int] = None,
+        route_pt: Optional[Dict[str, Any]] = None,
+        stale_minutes: float = 5.0,
+    ) -> bool:
+        """Return True only when an airborne position is confirmed stopped (not actively updating).
+
+        Note: Only AircraftPosition.state uses AircraftPersistenceState (4 = STOPPED).
+        Aircraft.status uses PersistentAircraftRecordStatus (0 = Active, 1 = Deleted).
+        """
+        if pos is None:
+            return False
+        state_val = int(pos.state)
+        if state_val == int(AircraftPersistenceState.STOPPED):
+            return True
+        if bool(pos.is_on_ground) or state_val in (
+            int(AircraftPersistenceState.ON_GROUND),
+            int(AircraftPersistenceState.CANCELLED),
+            int(AircraftPersistenceState.MAINTENANCE),
+        ):
+            return False
+
+        now = utcnow()
+        cutoff = timedelta(minutes=stale_minutes)
+        route_dt = parse_utc(route_pt.get("date")) if isinstance(route_pt, dict) else None
+        if route_dt is not None:
+            return (now - route_dt) >= cutoff
+
+        v3_dt = parse_utc(getattr(pos, "updated_at", None))
+        if v3_dt is not None:
+            return (now - v3_dt) >= cutoff
+
+        return state_val == int(AircraftPersistenceState.IN_FLIGHT) or not bool(pos.is_on_ground)
 
     def get_cache_stats(self) -> Dict[str, Any]:
         """Return current cache usage and refetch statistics."""
@@ -550,6 +681,7 @@ class LiveFleetService:
         self._members_cooldown_until = 0.0
         self._sessions_cooldown_until = 0.0
         self._flights_cooldown_until = 0.0
+        self._aircraft_flights_cooldown_until = 0.0
         self._schedules_fetched_at = 0.0
         self._org_members = None
         self._org_members_fetched_at = 0.0
@@ -1031,7 +1163,16 @@ class LiveFleetService:
 
         use_v3_public = False
         pub_client = None
-        if hasattr(self.v3_manager, "get_public_client"):
+        has_s2s = bool(
+            getattr(self.v3_manager, "has_s2s_credentials", False)
+            or (
+                getattr(self.v3_manager, "s2s_client_id", "")
+                and getattr(self.v3_manager, "s2s_client_secret", "")
+            )
+        )
+        # Preserve the 20 req/min user token for /live/... endpoints:
+        # only poll public /sessions/* via v3 when S2S (100 req/min) is configured or v2_api is absent.
+        if (has_s2s or not self.v2_api) and hasattr(self.v3_manager, "get_public_client"):
             try:
                 pub_client = await self.v3_manager.get_public_client(pilot_id)
                 if hasattr(pub_client, "get_sessions") and hasattr(pub_client, "get_session_flights"):
@@ -1205,14 +1346,40 @@ class LiveFleetService:
         client: Any,
         aircraft_id: str,
         pilot_user_id: Optional[str] = None,
+        allow_v3_flight_history: bool = True,
+        active_flights: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
         # 1. In-memory cache from active or recent multiplayer detection
         cached = self._aircraft_flight_ids.get(aircraft_id)
         if cached:
             return cached
 
-        # 2. Check organization flight history for this aircraft
-        if hasattr(client, "list_aircraft_flights"):
+        # 2. Check pilot's recent flights via 100 req/min v2 API ONLY if the flight is currently in active_flights
+        if pilot_user_id and self.v2_api and isinstance(active_flights, dict):
+            try:
+                resp = None
+                if hasattr(self.v2_api, "get_user_flights"):
+                    resp = await self.v2_api.get_user_flights(pilot_user_id)
+                elif hasattr(self.v2_api, "get_user_flights_page"):
+                    resp = await self.v2_api.get_user_flights_page(pilot_user_id)
+                if isinstance(resp, dict):
+                    res = resp.get("result")
+                    data = res.get("data") if isinstance(res, dict) else res
+                    if isinstance(data, list):
+                        for f in data[:5]:
+                            fid = str(f.get("id") or f.get("flightId") or "").strip()
+                            if fid and fid in active_flights:
+                                self._aircraft_flight_ids[aircraft_id] = fid
+                                return fid
+            except Exception as e:
+                log.debug("Could not resolve flight_id from get_user_flights for %s: %s", pilot_user_id, e)
+
+        # 3. Check organization flight history for this aircraft only when explicitly permitted
+        if (
+            allow_v3_flight_history
+            and hasattr(client, "list_aircraft_flights")
+            and time.monotonic() >= self._aircraft_flights_cooldown_until
+        ):
             try:
                 page = await client.list_aircraft_flights(aircraft_id, page=1, page_size=1)
                 items = (
@@ -1232,31 +1399,17 @@ class LiveFleetService:
                     if fid:
                         self._aircraft_flight_ids[aircraft_id] = fid
                         return fid
+            except IFLiveRateLimitError as e:
+                cooldown = self._parse_cooldown_seconds(e)
+                self._aircraft_flights_cooldown_until = max(
+                    self._aircraft_flights_cooldown_until,
+                    time.monotonic() + cooldown,
+                )
+                log.warning("Rate limited resolving flight_id for %s (%s); cooling down %.0fs.", aircraft_id, e, cooldown)
             except Exception as e:
                 log.debug("Could not resolve flight_id from list_aircraft_flights for %s: %s", aircraft_id, e)
 
-        # 3. Check pilot's recent flights via public v2 API
-        if pilot_user_id and self.v2_api:
-            try:
-                resp = None
-                if hasattr(self.v2_api, "get_user_flights"):
-                    resp = await self.v2_api.get_user_flights(pilot_user_id)
-                elif hasattr(self.v2_api, "get_user_flights_page"):
-                    resp = await self.v2_api.get_user_flights_page(pilot_user_id)
-                if isinstance(resp, dict):
-                    res = resp.get("result")
-                    data = res.get("data") if isinstance(res, dict) else res
-                    if isinstance(data, list) and data:
-                        f = data[0]
-                        fid = str(f.get("id") or f.get("flightId") or "").strip()
-                        if fid:
-                            self._aircraft_flight_ids[aircraft_id] = fid
-                            return fid
-            except Exception as e:
-                log.debug("Could not resolve flight_id from get_user_flights for %s: %s", pilot_user_id, e)
-
-        # Fallback to aircraft_id directly in case test mocks or legacy setups used it
-        return aircraft_id
+        return None
 
     async def _get_v2_last_route_point(self, flight_id: str, force: bool = False) -> Optional[Dict[str, Any]]:
         if not self.v2_api or not flight_id:
@@ -1338,11 +1491,11 @@ class LiveFleetService:
                 for aid, sch_list in schedules_by_aircraft.items():
                     sch_list.sort(key=_get_seq)
 
-                # Build lookup indexes for matching v2 fallback multiplayer flights to organization aircraft
+                # Build lookup indexes for matching multiplayer flights (v3 & v2) to organization aircraft
                 v2_by_user: Dict[str, List[Dict[str, Any]]] = {}
                 v2_by_callsign: Dict[str, List[Dict[str, Any]]] = {}
                 for f in v2_flights.values() if isinstance(v2_flights, dict) else []:
-                    if isinstance(f, dict) and f.get("source") != "v3":
+                    if isinstance(f, dict):
                         uid = str(f.get("userId") or "").strip()
                         if uid:
                             v2_by_user.setdefault(uid, []).append(f)
@@ -1373,12 +1526,28 @@ class LiveFleetService:
                 matched_v2_by_aircraft: Dict[str, Dict[str, Any]] = {}
                 claimed_v2_flight_ids: Set[str] = set()
 
-                # Direct 1:1 UUID match for v3 public flights (aircraft.id == flightId)
+                # Direct 1:1 UUID match for public flights across both v3 and v2 (Aircraft.id == FlightEntry.flightId)
                 fleet_ids_set: Set[str] = {str(ac.id) for ac in fleet}
                 for fid, f in (v2_flights.items() if isinstance(v2_flights, dict) else ()):
-                    if isinstance(f, dict) and f.get("source") == "v3" and fid in fleet_ids_set:
+                    if isinstance(f, dict) and fid in fleet_ids_set:
                         matched_v2_by_aircraft[fid] = f
                         claimed_v2_flight_ids.add(fid)
+
+                # Secondary direct match via previously observed live flightId / AircraftFlight.id cache
+                for ac in fleet:
+                    aid = str(ac.id)
+                    if aid in matched_v2_by_aircraft:
+                        continue
+                    known_fid = self._aircraft_flight_ids.get(aid)
+                    if (
+                        known_fid
+                        and isinstance(v2_flights, dict)
+                        and known_fid in v2_flights
+                        and known_fid not in claimed_v2_flight_ids
+                        and isinstance(v2_flights[known_fid], dict)
+                    ):
+                        matched_v2_by_aircraft[aid] = v2_flights[known_fid]
+                        claimed_v2_flight_ids.add(known_fid)
 
                 prev_snapshot = self._cached_snapshot
                 target_pos_ids: Set[str] = set()
@@ -1449,8 +1618,7 @@ class LiveFleetService:
                             cand_id = cand.get("flightId")
                             if not cand_id or cand_id in claimed_v2_flight_ids:
                                 continue
-                            cand_ac_type = str(cand.get("aircraftId") or "").strip()
-                            if cand_ac_type and ac_content_id and cand_ac_type != ac_content_id:
+                            if _content_id_matches(ac_content_id, cand) is False:
                                 continue
                             cand_uid = str(cand.get("userId") or "").strip()
                             if ac_assigned_uids and cand_uid not in ac_assigned_uids:
@@ -1483,8 +1651,7 @@ class LiveFleetService:
                                 cand_id = cand.get("flightId")
                                 if not cand_id or cand_id in claimed_v2_flight_ids:
                                     continue
-                                cand_ac_type = str(cand.get("aircraftId") or "").strip()
-                                if cand_ac_type and ac_content_id and cand_ac_type != ac_content_id:
+                                if _content_id_matches(ac_content_id, cand) is False:
                                     continue
                                 cand_uid = str(cand.get("userId") or "").strip()
                                 # If the schedule is crewed, candidate MUST be the assigned crew member!
@@ -1511,7 +1678,7 @@ class LiveFleetService:
                 # to the aircraft that best matches the aircraft model, flight phase, and route.
                 unclaimed_flights = [
                     f for f in (v2_flights.values() if isinstance(v2_flights, dict) else [])
-                    if isinstance(f, dict) and f.get("source") != "v3" and f.get("flightId") and f.get("flightId") not in claimed_v2_flight_ids
+                    if isinstance(f, dict) and f.get("flightId") and f.get("flightId") not in claimed_v2_flight_ids
                 ]
 
                 # Precompute pilot UIDs for each unmatched aircraft
@@ -1584,40 +1751,44 @@ class LiveFleetService:
                             for sch in ac_schedules
                         )
                         matches_reg = bool(cand_tokens.intersection(reg_tokens))
-                        is_va_prefix = any(cand_cs.startswith(p) for p in ("QTR", "QRV", "QR", "QATAR", "A7", "IF"))
+                        is_va_prefix = any(cand_cs.startswith(p) for p in _VA_AND_PARTNER_PREFIXES)
 
-                        # Disqualify flights flying under unrelated airlines (e.g. Air India 'AIC', Emirates 'UAE', etc.)
+                        # Disqualify flights flying under unrelated airlines unless assigned crew matches exact aircraft model
                         if not matches_reg and not matches_schedule_cs and not is_va_prefix:
                             continue
 
-                        # Origin airport geofence check:
-                        # An aircraft scheduled to depart from origin_icao cannot be claimed if the flight took off
-                        # far away from the origin airport (e.g. taking off in India VAAH when departing Doha OTHH).
-                        if _AIRPORTS_DB and ac_schedules:
-                            orig_mismatch = False
+                        # Origin/destination airport geofence check:
+                        # Allow flights departing within 250 NM of ANY assigned schedule's origin OR arriving within 250 NM of its destination.
+                        if _AIRPORTS_DB and ac_schedules and cand_alt < 25000:
+                            any_sch_near_endpoint = False
+                            has_known_endpoint = False
                             for sch in ac_schedules:
                                 o_icao = str(sch.get("origin_icao") if isinstance(sch, dict) else getattr(sch, "origin_icao", "") or "").strip().upper()
-                                if o_icao and o_icao in _AIRPORTS_DB:
-                                    o_data = _AIRPORTS_DB[o_icao]
-                                    d_orig = _haversine_nm(cand_lat, cand_lon, float(o_data["lat"]), float(o_data["lon"]))
-                                    if cand_alt < 25000 and d_orig > 250.0:
-                                        orig_mismatch = True
+                                d_icao = str(sch.get("destination_icao") if isinstance(sch, dict) else getattr(sch, "destination_icao", "") or "").strip().upper()
+                                o_data = _AIRPORTS_DB.get(o_icao) if o_icao else None
+                                d_data = _AIRPORTS_DB.get(d_icao) if d_icao else None
+                                if o_data:
+                                    has_known_endpoint = True
+                                    if _haversine_nm(cand_lat, cand_lon, float(o_data["lat"]), float(o_data["lon"])) <= 250.0:
+                                        any_sch_near_endpoint = True
                                         break
-                            if orig_mismatch:
+                                if d_data:
+                                    has_known_endpoint = True
+                                    if _haversine_nm(cand_lat, cand_lon, float(d_data["lat"]), float(d_data["lon"])) <= 250.0:
+                                        any_sch_near_endpoint = True
+                                        break
+                            if has_known_endpoint and not any_sch_near_endpoint:
                                 continue
 
                         score = 20  # Base match for pilot ID
 
-                        # 1. Aircraft Model / Livery match
+                        # 1. Aircraft Model / Livery match (IFAircraft.aircraftId may be model ID or livery ID)
                         ac_content_id = str(ac.aircraft_id or "").strip()
-                        if ac_content_id:
-                            if cand_aircraft_type:
-                                if ac_content_id == cand_aircraft_type:
-                                    score += 200  # Exact 3D model match
-                                else:
-                                    score -= 300  # Strong model mismatch penalty (e.g. 787 vs 350)
-                            elif cand_livery_id and ac_content_id == cand_livery_id:
-                                score += 200
+                        content_match = _content_id_matches(ac_content_id, cand)
+                        if content_match is True:
+                            score += 200
+                        elif content_match is False:
+                            score -= 300
 
                         # 2. Airborne vs Ground match
                         if pos:
@@ -1625,11 +1796,13 @@ class LiveFleetService:
                             pos_is_ground = bool(pos.is_on_ground) or pos_speed < 50.0
                             pos_state = int(pos.state)
                             pos_airborne = not pos_is_ground and pos_speed >= 50.0
+                            pos_fetched_ts = self._v3_position_timestamps.get(ac_id, 0.0)
+                            pos_is_fresh = pos_fetched_ts > 0 and (time.monotonic() - pos_fetched_ts) < 60.0
                             if is_cand_airborne:
                                 if pos_airborne:
                                     score += 150  # Both airborne
-                                elif pos_is_ground:
-                                    score -= 400  # Cruising flight should never steal a parked ground aircraft
+                                elif pos_is_ground and pos_is_fresh:
+                                    score -= 100  # Soft tie-breaker only; do not kill recent takeoffs
                             else:
                                 if pos_is_ground:
                                     score += 100
@@ -1700,7 +1873,7 @@ class LiveFleetService:
                 def _find_v2_flight(ac_id: str, pos: Optional[IFAircraftPosition] = None, reg: str = "") -> Optional[Dict[str, Any]]:
                     return matched_v2_by_aircraft.get(ac_id)
 
-                # Identify stopped/AP+ aircraft that require v2 route breadcrumbs
+                # Identify stopped/AP+ aircraft that require route breadcrumbs or flightId correlation
                 candidate_aircraft: List[Tuple[str, Optional[str]]] = []  # (ac_id, pilot_user_id)
                 for ac in fleet:
                     ac_id = str(ac.id)
@@ -1710,30 +1883,52 @@ class LiveFleetService:
                         continue
                     is_ground = bool(pos.is_on_ground)
                     state_val = int(pos.state)
-                    ac_status = int(ac.status)
-                    is_stopped = (
-                        ac_status == int(AircraftPersistenceState.STOPPED)
-                        or state_val == int(AircraftPersistenceState.STOPPED)
-                    )
+                    is_stopped = state_val == int(AircraftPersistenceState.STOPPED)
                     matched_v2 = _find_v2_flight(ac_id, pos, reg)
-                    # Airborne or stopped but not reporting in v2 live multiplayer => stopped / AP+ TOD
-                    if not matched_v2 and flights_fetch_ok and (is_stopped or not is_ground or state_val == int(AircraftPersistenceState.IN_FLIGHT)):
+                    # Only resolve flightId / breadcrumbs when airborne & unlinked AND either explicitly STOPPED or stale >=5m
+                    if (
+                        not matched_v2
+                        and flights_fetch_ok
+                        and not is_ground
+                        and self._is_position_confirmed_stopped(pos)
+                    ):
+                        pilot_user_id = str(pos.last_pilot_id) if pos.last_pilot_id else None
+                        candidate_aircraft.append((ac_id, pilot_user_id))
+                    elif not matched_v2 and flights_fetch_ok and is_stopped:
                         pilot_user_id = str(pos.last_pilot_id) if pos.last_pilot_id else None
                         candidate_aircraft.append((ac_id, pilot_user_id))
 
                 route_last_points: Dict[str, Any] = {}
-                if candidate_aircraft and self.v2_api:
+                if candidate_aircraft:
+                    resolve_sem = asyncio.Semaphore(2)
+
+                    async def _resolve_bounded(aid: str, pid: Optional[str]):
+                        async with resolve_sem:
+                            return await self._resolve_flight_id_for_aircraft(
+                                client,
+                                aid,
+                                pilot_user_id=pid,
+                                allow_v3_flight_history=False,
+                                active_flights=v2_flights,
+                            )
+
                     resolved_fids = await asyncio.gather(
-                        *(self._resolve_flight_id_for_aircraft(client, aid, pilot_user_id=pid) for aid, pid in candidate_aircraft)
+                        *(_resolve_bounded(aid, pid) for aid, pid in candidate_aircraft[:6])
                     )
-                    route_fetch_targets = [
-                        (aid, fid) for (aid, _), fid in zip(candidate_aircraft, resolved_fids) if fid
-                    ]
-                    if route_fetch_targets:
+                    # If resolved AircraftFlight.id is actively flying in v2_flights, link it now!
+                    remaining_targets = []
+                    for (aid, _), fid in zip(candidate_aircraft[:6], resolved_fids):
+                        if fid and isinstance(v2_flights, dict) and fid in v2_flights and fid not in claimed_v2_flight_ids:
+                            matched_v2_by_aircraft[aid] = v2_flights[fid]
+                            claimed_v2_flight_ids.add(fid)
+                        elif fid and self.v2_api:
+                            remaining_targets.append((aid, fid))
+
+                    if remaining_targets and self.v2_api:
                         route_results = await asyncio.gather(
-                            *(self._get_v2_last_route_point(fid, force=force_refresh) for _, fid in route_fetch_targets)
+                            *(self._get_v2_last_route_point(fid, force=force_refresh) for _, fid in remaining_targets)
                         )
-                        for (aid, _), pt in zip(route_fetch_targets, route_results):
+                        for (aid, _), pt in zip(remaining_targets, route_results):
                             if pt:
                                 route_last_points[aid] = pt
 
@@ -1768,53 +1963,21 @@ class LiveFleetService:
 
                     if v2_flight is not None:
                         # Case 1: Actively flying in live multiplayer
-                        state.is_in_multiplayer = True
-                        state.v2_flight_id = str(v2_flight.get("flightId") or "")
+                        _classify_multiplayer_flight(state, v2_flight)
                         if state.v2_flight_id:
                             self._aircraft_flight_ids[ac_id] = state.v2_flight_id
-                        state.multiplayer_session_id = v2_flight.get("session_id")
-                        state.multiplayer_session_name = v2_flight.get("session_name")
-                        state.multiplayer_callsign = v2_flight.get("callsign")
-                        state.multiplayer_is_connected = v2_flight.get("isConnected")
 
-                        state.latitude = float(v2_flight.get("latitude", 0.0))
-                        state.longitude = float(v2_flight.get("longitude", 0.0))
-                        state.altitude = float(v2_flight.get("altitude", 0.0))
-                        state.speed = float(v2_flight.get("speed", 0.0))
-                        state.heading = float(v2_flight.get("heading", 0.0))
-                        state.vertical_speed = float(v2_flight.get("verticalSpeed", 0.0))
-
-                        # Ground speed threshold for ground vs airborne:
-                        # Airliners cannot fly below 50 knots (stall speed > 120 kts),
-                        # and taxi speeds in Infinite Flight commonly reach 35 knots.
-                        state.is_on_ground = bool(state.speed < 50)
-                        state.is_actively_flying = not state.is_on_ground
-                        state.is_parked = state.is_on_ground
-                        state.is_stopped = False
-                        if v2_flight.get("isConnected") is False and not state.is_on_ground:
-                            state.is_actively_flying = False
-                            state.is_parked = False
-                            state.is_stopped = True
-                        if v2_flight.get("userId"):
-                            state.last_pilot_id = str(v2_flight["userId"])
-                        if v2_flight.get("username"):
-                            state.last_pilot_username = str(v2_flight["username"])
-
-                    elif pos and (
-                        not bool(pos.is_on_ground)
-                        or int(pos.state) == int(AircraftPersistenceState.IN_FLIGHT)
-                        or int(pos.state) == int(AircraftPersistenceState.STOPPED)
-                        or int(ac.status) == int(AircraftPersistenceState.STOPPED)
-                    ):
+                    elif _is_airborne_persistence(pos):
                         # Case 2: Airborne in persistence but not reporting in active multiplayer.
-                        # IF v3 API does not reliably flag aircraft as STOPPED in pos.state (it stays IN_FLIGHT)
-                        # or pos.speed (it stays at cruise speed). When an aircraft is airborne but not
-                        # connected to any live multiplayer session, it is stopped/paused in air (e.g. AP+ holding
-                        # at TOD or sim paused) and requires a pilot to resume or land ('Stopped / Needs a pilot').
-                        # Note: if flights_fetch_ok is False, hold previous state instead of marking STOPPED.
+                        # Per IF v3 docs, /position state can be stale; confirm absent from multiplayer AND
+                        # either explicitly STOPPED (4) or stale >= 5m before classifying as STOPPED.
+                        confirmed_stopped = self._is_position_confirmed_stopped(
+                            pos,
+                            route_pt=route_pt,
+                        )
                         if flights_fetch_ok:
-                            state.is_stopped = True
-                            state.is_actively_flying = False
+                            state.is_stopped = confirmed_stopped
+                            state.is_actively_flying = not confirmed_stopped
                             state.is_parked = False
                             state.is_on_ground = False
                         else:
@@ -1824,7 +1987,7 @@ class LiveFleetService:
                             state.is_parked = bool(prev_ac and prev_ac.is_parked)
                             state.is_on_ground = bool(prev_ac and prev_ac.is_on_ground)
 
-                        if route_pt is not None:
+                        if route_pt is not None and state.is_stopped:
                             # True final position from v2 route breadcrumb
                             state.route_last_point = route_pt
                             state.stopped_at_tod = True
@@ -1838,10 +2001,10 @@ class LiveFleetService:
                             state.latitude = float(pos.latitude)
                             state.longitude = float(pos.longitude)
                             state.altitude = float(pos.altitude)
-                            state.speed = 0.0
-                            state.vertical_speed = 0.0
+                            state.speed = 0.0 if state.is_stopped else float(getattr(pos, "speed", 0.0) or 0.0)
+                            state.vertical_speed = 0.0 if state.is_stopped else float(getattr(pos, "vertical_speed", 0.0) or 0.0)
                             state.heading = float(pos.heading)
-                            state.stopped_since = state.v3_updated_at
+                            state.stopped_since = state.v3_updated_at if state.is_stopped else None
 
                     elif pos:
                         # Case 3: Parked on the ground
@@ -1996,15 +2159,60 @@ class LiveFleetService:
         async with await self.v3_manager.get_client(pilot_id) as client:
             fresh_schedules = await client.list_aircraft_schedules(ac_id) or []
 
-            # Direct v3 UUID match first, then known flight ID fallback in v2
+            # Match against live multiplayer flights:
+            # 1. Direct UUID or cached flightId
             v2_flight = None
             cand = v2_flights.get(ac_id) if isinstance(v2_flights, dict) else None
-            if isinstance(cand, dict) and cand.get("source") == "v3":
+            if isinstance(cand, dict):
                 v2_flight = cand
             elif isinstance(v2_flights, dict):
                 known_fid = self._aircraft_flight_ids.get(ac_id)
                 if known_fid and known_fid in v2_flights and isinstance(v2_flights[known_fid], dict):
                     v2_flight = v2_flights[known_fid]
+
+            # 2. Match via assigned crew userId + registration/callsign/aircraft model
+            if v2_flight is None and isinstance(v2_flights, dict):
+                crew_uids: Set[str] = set()
+                sch_tokens: Set[str] = set(clean_callsign_tokens(reg))
+                for sch in fresh_schedules:
+                    s_cs = sch.get("callsign") if isinstance(sch, dict) else getattr(sch, "callsign", "")
+                    sch_tokens.update(clean_callsign_tokens(s_cs or ""))
+                    crew_list = getattr(sch, "crew", []) or (sch.get("crew", []) if isinstance(sch, dict) else [])
+                    for member in crew_list:
+                        m_uid = str(member.get("userId") if isinstance(member, dict) else getattr(member, "userId", "") or "").strip()
+                        if m_uid:
+                            crew_uids.add(m_uid)
+
+                ac_content_id = str(
+                    (ac_meta.aircraft_id if ac_meta else None)
+                    or (prev_ac.content_aircraft_id if prev_ac else "")
+                ).strip()
+                for f in v2_flights.values():
+                    if not isinstance(f, dict):
+                        continue
+                    f_uid = str(f.get("userId") or "").strip()
+                    f_tokens = clean_callsign_tokens(str(f.get("callsign") or ""))
+                    if _content_id_matches(ac_content_id, f) is False:
+                        continue
+                    if crew_uids and f_uid in crew_uids:
+                        v2_flight = f
+                        break
+                    if sch_tokens and f_tokens.intersection(sch_tokens) and (not crew_uids or f_uid in crew_uids):
+                        v2_flight = f
+                        break
+
+            # 3. Correlate via cached/pilot recent FlightId without burning 20 req/min user-token flight history
+            if v2_flight is None and isinstance(v2_flights, dict):
+                prev_pilot_uid = str(prev_ac.last_pilot_id).strip() if (prev_ac and prev_ac.last_pilot_id) else None
+                resolved_fid = await self._resolve_flight_id_for_aircraft(
+                    client,
+                    ac_id,
+                    pilot_user_id=prev_pilot_uid,
+                    allow_v3_flight_history=False,
+                    active_flights=v2_flights,
+                )
+                if resolved_fid and resolved_fid in v2_flights and isinstance(v2_flights[resolved_fid], dict):
+                    v2_flight = v2_flights[resolved_fid]
 
             now = time.monotonic()
             pos = self._v3_positions.get(ac_id)
@@ -2047,40 +2255,19 @@ class LiveFleetService:
             state.persistence_state = int(pos.state)
 
         if v2_flight is not None:
-            state.is_in_multiplayer = True
-            state.v2_flight_id = str(v2_flight.get("flightId") or "")
-            state.multiplayer_session_id = v2_flight.get("session_id")
-            state.multiplayer_session_name = v2_flight.get("session_name")
-            state.multiplayer_callsign = v2_flight.get("callsign")
-            state.multiplayer_is_connected = v2_flight.get("isConnected")
-            state.latitude = float(v2_flight.get("latitude", 0.0))
-            state.longitude = float(v2_flight.get("longitude", 0.0))
-            state.altitude = float(v2_flight.get("altitude", 0.0))
-            state.speed = float(v2_flight.get("speed", 0.0))
-            state.heading = float(v2_flight.get("heading", 0.0))
-            state.vertical_speed = float(v2_flight.get("verticalSpeed", 0.0))
-            state.is_on_ground = bool(state.speed < 50)
-            state.is_actively_flying = not state.is_on_ground
-            state.is_parked = state.is_on_ground
-            state.is_stopped = False
-            if v2_flight.get("isConnected") is False and not state.is_on_ground:
-                state.is_actively_flying = False
-                state.is_parked = False
-                state.is_stopped = True
-        elif pos and (
-            not bool(pos.is_on_ground)
-            or int(pos.state) == int(AircraftPersistenceState.IN_FLIGHT)
-            or int(pos.state) == int(AircraftPersistenceState.STOPPED)
-            or (ac_meta is not None and int(ac_meta.status) == int(AircraftPersistenceState.STOPPED))
-        ):
-            state.is_stopped = True
-            state.is_actively_flying = False
+            _classify_multiplayer_flight(state, v2_flight)
+            if state.v2_flight_id:
+                self._aircraft_flight_ids[ac_id] = state.v2_flight_id
+        elif _is_airborne_persistence(pos):
+            confirmed_stopped = self._is_position_confirmed_stopped(pos)
+            state.is_stopped = confirmed_stopped
+            state.is_actively_flying = not confirmed_stopped
             state.is_parked = False
             state.is_on_ground = False
             state.latitude = float(pos.latitude)
             state.longitude = float(pos.longitude)
             state.altitude = float(pos.altitude)
-            state.speed = 0.0
+            state.speed = 0.0 if confirmed_stopped else float(getattr(pos, "speed", 0.0) or 0.0)
             state.heading = float(pos.heading)
         elif pos:
             state.is_parked = True
