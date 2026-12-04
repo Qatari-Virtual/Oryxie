@@ -47,6 +47,7 @@ Models in `database/` inherit or receive `DatabaseManager` and encapsulate all t
 | `ShopModel` | `database/shop_model.py` | `shop_items`, `user_inventory`, `coins` | Virtual economy, store items, purchases |
 | `MissionDB` | `database/mission_module.py` | `missions`, `user_missions` | VA missions and pilot completion logs |
 | `EventTransactionModel` | `database/event_transaction_model.py` | `event_transactions` | Special event attendance and rewards |
+| `FeaturedRoutesModel` | `database/featured_routes.py` | `featured_route_publications` | Feature Routes snapshots and publication state; uses the `featured_routes` database |
 | `RankModel` / `AircraftModel` | `database/va_data_model.py` | `ranks`, `aircraft_requirements`, `multipliers` | VA hierarchy, aircraft rank locks, point multipliers |
 | `IFLiveTokensModel` | `database/if_live_tokens_model.py` | `if_live_tokens` | Infinite Flight OAuth2 refresh & access tokens |
 | `FlightData` | `database/flight_data.py` | In-memory CSV/JSON | Airport coordinates, runways, and airframe data |
@@ -69,3 +70,17 @@ Models in `database/` inherit or receive `DatabaseManager` and encapsulate all t
    - Schema alterations must be placed in `database/*.sql` migration files.
    - Migrations must be non-destructive (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, avoiding `DROP TABLE`).
    - If a new feature requires schema changes, document the exact migration script in the feature's documentation and `README.md`.
+
+### Feature Routes database
+
+`FeaturedRoutesModel` uses a separate database named `featured_routes` through
+the existing `DatabaseManager` pool and the existing `DB_HOST`, `DB_USER`, and
+`DB_PASSWORD` credentials. `DatabaseManager` accepts an optional database-name
+override; callers that do not provide one continue to use `DB_NAME`.
+
+Before enabling Feature Routes publication tracking, create the
+`featured_routes` database and apply
+[`database/featured_routes_mysql_schema.sql`](../../database/featured_routes_mysql_schema.sql)
+to it. The bot does not create databases or tables automatically. Route and
+aircraft lookups continue to use the existing `RoutesModel` and primary
+database.

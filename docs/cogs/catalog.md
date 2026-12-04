@@ -14,6 +14,12 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
 - **Dependencies**: `FleetService`, `FlightService`, `RoutesModel`, `OwdRouteModel`, `PilotsModel`, `SimBriefService`.
 - **Boundaries**: Handles UI dropdowns, modals, and embeds. Route assignment and validation must remain in `FleetService` / `RoutesModel`.
 
+### `featured_routes.py` (`FeaturedRoutesCog`)
+- **Primary Responsibility**: Publishes daily Feature Routes at 18:00 UTC and lets pilots dispatch a selected route.
+- **Commands**: `/review` and `/featured_routes_publish` are restricted to the configured Executive and Manager roles and accept an optional UTC date; the persistent **Dispatch** button opens a paginated ephemeral route selector.
+- **Dependencies**: `FeaturedRoutesModel`, `RoutesModel`, `PilotsModel`, `SimBriefService`.
+- **Boundaries**: Feature publication SQL and route snapshots remain in `FeaturedRoutesModel`. The default CrewCenter adapter is explicitly unavailable until its real data contract is supplied, so the cog refuses to publish guessed data.
+
 ### `available_aircraft_cog.py` (`AvailableAircraftCog`)
 - **Primary Responsibility**: Allows pilots and dispatchers to search available airframes and claimable routes across the fleet.
 - **Commands**:

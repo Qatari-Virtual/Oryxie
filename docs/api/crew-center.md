@@ -2,6 +2,14 @@
 
 Oryxie connects directly with Qatari Virtual's PHP-based **CrewCenter** web portal to submit flight reports (PIREPs), synchronize pilot rosters, and fetch official operational statistics.
 
+The current `CrewCenterAPIManager` implements PIREP submission and aircraft
+lookup, but no staff route-selection endpoint. Although `RoutesModel` reads
+scheduled routes from the existing MySQL database, the repository does not
+define how CrewCenter stores the Feature Routes date, selected airport, or
+Notes value. The Feature Routes cog therefore uses an unavailable CrewCenter
+adapter until the actual data contract is provided; it does not infer a
+staff selection from unrelated PIREP or route fields.
+
 ---
 
 ## 🌐 Configuration

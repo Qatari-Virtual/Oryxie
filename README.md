@@ -199,6 +199,40 @@ return; another cargo booking is available after the currently assigned legs
 are complete. **Retired** shows A7BFC (777F) and posts a public tribute instead
 of assigning the retired aircraft.
 
+## Feature Routes
+
+The `FeaturedRoutesCog` is scheduled for 18:00 UTC and provides Executive- and
+Manager-only `/review` and `/featured_routes_publish` commands. Configure the
+staff role IDs and announcement channel in
+[`cogs/featured_routes_config.py`](./cogs/featured_routes_config.py); these
+Feature Routes IDs are not read from `.env`. Both commands accept an optional
+`YYYY-MM-DD` date (UTC); this lets staff manually backfill a missed publication.
+Published route snapshots
+include a persistent **Dispatch** button; it opens an ephemeral selector
+(paginated at Discord's 25-option limit) and sends SimBrief and FlightAware
+links to the selecting pilot's DMs. The publisher checks both persistent
+publication state and same-day channel history to avoid duplicate posts.
+
+Set `FEATURED_ROUTES_CHANNEL_ID` in the code config and grant the bot View
+Channel, Send Messages, Read Message History, and Embed Links permissions there.
+Create the `featured_routes` MySQL database using the existing database host,
+user, and password, then apply
+[`database/featured_routes_mysql_schema.sql`](./database/featured_routes_mysql_schema.sql).
+The bot does not create the database or apply this schema automatically.
+
+**CrewCenter route data is still an integration blocker.** The current
+`CrewCenterAPIManager` implements PIREP submission and aircraft lookup, not
+retrieval of staff-entered Feature Routes date, airport, or Notes values.
+`RoutesModel` can resolve scheduled route records, but this repository does not
+define how those staff inputs are stored or linked to them. The adapter in
+`database/featured_routes.py` therefore raises a clear unavailable-integration
+error rather than publishing guessed data. The CrewCenter data contract must
+specify the date, airport name/ICAO and its direction, the exact Notes syntax,
+and how a codeshare flight number maps to a route record. The current route
+lookup uses the selected airport as the destination, through the existing
+`RoutesModel` arrival lookup; confirm that direction when supplying the
+contract.
+
 ## Weekly Google Sheets Events
 
 The events system is implemented as separate cogs and reads the configured

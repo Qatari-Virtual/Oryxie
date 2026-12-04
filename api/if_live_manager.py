@@ -786,6 +786,11 @@ class IFLiveManager:
             scope=token_data.get("scope", token_row.get("scope", "")),
         )
 
+    @property
+    def has_s2s_credentials(self) -> bool:
+        """True when confidential server-to-server client credentials are configured."""
+        return bool(self.s2s_client_id and self.s2s_client_secret)
+
     async def get_public_client(self, pilot_id: int = 1) -> IFLiveClient:
         """Return a v3 client for public endpoints (S2S client_credentials if configured, else user token)."""
         if self.s2s_client_id and self.s2s_client_secret:
