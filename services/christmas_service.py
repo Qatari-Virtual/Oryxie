@@ -408,14 +408,7 @@ class ChristmasService:
             return [], "Infinite Flight Live is not configured or unavailable."
 
         try:
-            try:
-                snapshot = await manager.get_live_fleet(
-                    org_id,
-                    allow_stale_if_locked=True,
-                    max_stale_seconds=120.0,
-                )
-            except TypeError:
-                snapshot = await manager.get_live_fleet(org_id)
+            snapshot = await manager.get_live_fleet(org_id)
         except IFLiveError as exc:
             log.warning("IF Live error loading dispatchable frames: %s", exc)
             return [], f"Infinite Flight Live API error: {exc}"
