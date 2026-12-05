@@ -42,6 +42,148 @@ def _progress_bar(pct: float, length: int = 12, emojis: Optional[Dict[str, str]]
     return "█" * filled + "░" * (length - filled)
 
 
+CHRISTMAS_FLIGHT_RULES = (
+    "• Take off within 6 hours at OTHH or 12 hours at outstations\n"
+    "• Stopped in air for 6 hours: assignment removed and public recovery claim posted\n"
+    "• Click **📝 PIREPs** on the Live Board after landing each leg to file your CrewCenter PIREP\n"
+    "• Reward Ticket PNG & ChristmasTickets are sent via DM upon PIREP approval"
+)
+
+
+async def _send_dm_chunks(user: discord.abc.Messageable, content: str, suppress_embeds: bool = True, limit: int = 1950) -> None:
+    """Send a DM, splitting into <= limit char chunks so briefings never hit Discord's 2000-char cap."""
+    text = str(content or "")
+    if len(text) <= limit:
+        await user.send(text, suppress_embeds=suppress_embeds)
+        return
+
+    chunks = []
+    current = ""
+    for block in text.split("\n\n"):
+        candidate = f"{current}\n\n{block}" if current else block
+        if len(candidate) <= limit:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+                current = ""
+            if len(block) <= limit:
+                current = block
+            else:
+                for line in block.split("\n"):
+                    line_candidate = f"{current}\n{line}" if current else line
+                    if len(line_candidate) <= limit:
+                        current = line_candidate
+                    else:
+                        if current:
+                            chunks.append(current)
+                        current = line[:limit]
+    if current:
+        chunks.append(current)
+
+    for chunk in chunks:
+        await user.send(chunk, suppress_embeds=suppress_embeds)
+
+
+def _format_christmas_leg_block(
+    label: str,
+    origin: str,
+    destination: str,
+    flight_num: str,
+    pax_note: str,
+    simbrief_link: Optional[str],
+    flightaware_link: Optional[str],
+) -> str:
+    text = f"**{label}:** `{origin} → {destination}` (`{flight_num}` · {pax_note})"
+    links = []
+    if simbrief_link:
+        links.append(f"🛫 [SimBrief Flight Plan Generator]({simbrief_link})")
+    if flightaware_link:
+        links.append(f"📡 [FlightAware Live Flight Tracker]({flightaware_link})")
+    if links:
+        text += "\n" + "\n".join(links)
+    return text
+
+
+def _build_christmas_dispatch_dm(
+    res: Dict[str, Any],
+    pilot: Dict[str, Any],
+    copilot: Optional[Dict[str, Any]] = None,
+) -> str:
+    pilot_name = pilot.get("callsign") or pilot.get("name") or "Pilot"
+    copilot_line = (
+        f"Co-pilot: **{copilot.get('callsign') or copilot.get('name')}**\n"
+        if copilot
+        else ""
+    )
+    hub = res["hub_icao"]
+    dest = res["destination_icao"]
+    op = str(res.get("operation") or "EAST").upper()
+    if op == "EAST":
+        leg1_pax = "Empty positioning leg (0 PAX)"
+        leg2_pax = f"{int(res.get('allocated_pax') or 0):,} PAX"
+    else:
+        leg1_pax = f"{int(res.get('allocated_pax') or 0):,} PAX"
+        leg2_pax = "Empty return leg (0 PAX)"
+
+    leg1_block = _format_christmas_leg_block(
+        "Route leg 1",
+        hub,
+        dest,
+        res.get("leg1_callsign") or res["dispatch_code"],
+        leg1_pax,
+        res.get("simbrief_leg1"),
+        res.get("flightaware_leg1"),
+    )
+    leg2_block = _format_christmas_leg_block(
+        "Route leg 2",
+        dest,
+        hub,
+        res.get("leg2_callsign") or res["dispatch_code"],
+        leg2_pax,
+        res.get("simbrief_leg2"),
+        res.get("flightaware_leg2"),
+    )
+    return (
+        f"✅ **Christmas Flight assignment confirmation** (`{res['dispatch_code']}`)\n"
+        f"Pilot: **{pilot_name}**\n"
+        f"{copilot_line}"
+        f"Aircraft: **{res['registration']}** ({res['aircraft_model']})\n"
+        f"Airline hub: **QRV · {hub}**\n\n"
+        f"{leg1_block}\n\n"
+        f"{leg2_block}\n\n"
+        "Schedule: Leg 1 is scheduled before Leg 2. Please fly them in order.\n\n"
+        f"**Rules**\n{CHRISTMAS_FLIGHT_RULES}"
+    )
+
+
+def _build_christmas_return_dm(res: Dict[str, Any], pilot: Dict[str, Any]) -> str:
+    leg = res["leg"]
+    pilot_name = pilot.get("callsign") or pilot.get("name") or "Pilot"
+    origin = str(leg["origin_icao"]).upper()
+    dest = str(leg["destination_icao"]).upper()
+    pax = int(leg.get("allocated_pax") or 0)
+    pax_note = f"{pax:,} PAX" if pax > 0 else "Empty return leg (0 PAX)"
+    leg_block = _format_christmas_leg_block(
+        "Route leg",
+        origin,
+        dest,
+        res.get("flight_number") or leg["dispatch_code"],
+        pax_note,
+        res.get("simbrief_link"),
+        res.get("flightaware_link"),
+    )
+    return (
+        f"✅ **Christmas Return Leg confirmation** (`{leg['dispatch_code']}` Leg 2)\n"
+        f"Pilot: **{pilot_name}**\n"
+        f"Aircraft: **{leg['registration']}** ({res.get('aircraft_icao') or 'QRV Fleet'})\n"
+        f"Airline hub: **QRV · {dest}**\n\n"
+        f"{leg_block}\n\n"
+        "Schedule: Return leg to hub.\n\n"
+        f"**Rules**\n{CHRISTMAS_FLIGHT_RULES}"
+    )
+
+
 def _parse_hex_color(value: str, fallback: int = 0x8A1538) -> int:
     raw = str(value or "").strip().lstrip("#")
     if len(raw) == 6:
@@ -441,21 +583,37 @@ class DispatchConfirmView(discord.ui.View):
             )
             return
 
-        links = []
-        if res.get("simbrief_leg1"):
-            links.append(f"[SimBrief Leg 1 ({res['hub_icao']} → {res['destination_icao']})]({res['simbrief_leg1']})")
-        if res.get("simbrief_leg2"):
-            links.append(f"[SimBrief Leg 2 ({res['destination_icao']} → {res['hub_icao']})]({res['simbrief_leg2']})")
-        links_text = " • ".join(links) if links else "SimBrief links unavailable"
+        dm_body = _build_christmas_dispatch_dm(res, self.pilot, self.copilot)
+        dm_sent = False
+        try:
+            await _send_dm_chunks(interaction.user, dm_body, suppress_embeds=True)
+            dm_sent = True
+        except (discord.Forbidden, discord.HTTPException):
+            log.warning("Could not send Christmas dispatch DM to pilot %s", interaction.user.id)
 
+        if self.copilot:
+            cop_did = self.copilot.get("discordid") or self.copilot.get("discord_id")
+            if cop_did and str(cop_did).isdigit():
+                try:
+                    cop_user = self.cog.bot.get_user(int(cop_did)) or await self.cog.bot.fetch_user(int(cop_did))
+                    if cop_user:
+                        await _send_dm_chunks(cop_user, dm_body, suppress_embeds=True)
+                except (discord.Forbidden, discord.HTTPException):
+                    log.warning("Could not send Christmas dispatch DM to co-pilot %s", cop_did)
+
+        dm_note = (
+            "Dispatch briefing, SimBrief, and FlightAware links have been sent to your **DMs**."
+            if dm_sent
+            else "⚠️ Could not send your dispatch briefing via DM (your DMs appear to be closed). Please enable direct messages."
+        )
         embed = discord.Embed(
             title=f"✅ Dispatch Confirmed · {res['dispatch_code']}",
             description=(
                 f"**Airframe:** `{res['registration']}` ({res['aircraft_model']})\n"
                 f"**Route:** `{res['hub_icao']} → {res['destination_icao']} → {res['hub_icao']}`\n"
-                f"**Payload:** **{res['allocated_pax']:,} PAX** · **{res['ticket_reward']:,} ChristmasTickets** on approval\n"
-                f"**Flight Planning:** {links_text}\n\n"
-                "Click **`📝 PIREPs`** on the Live Board after landing each leg to file your CrewCenter PIREP — your **Reward Ticket & ChristmasTickets** will arrive via DM upon approval!"
+                f"**Payload:** **{res['allocated_pax']:,} PAX** · **{res['ticket_reward']:,} ChristmasTickets** on approval\n\n"
+                f"{dm_note}\n"
+                "Click **`📝 PIREPs`** on the Live Board after landing each leg to file your CrewCenter PIREP!"
             ),
             color=0x2ECC71,
         )
@@ -556,14 +714,26 @@ class OpenReturnSelectView(discord.ui.View):
             return
 
         leg = res["leg"]
-        sb_text = f"[SimBrief Return FPL]({res['simbrief_link']})" if res.get("simbrief_link") else "SimBrief unavailable"
+        dm_body = _build_christmas_return_dm(res, self.pilot)
+        dm_sent = False
+        try:
+            await _send_dm_chunks(interaction.user, dm_body, suppress_embeds=True)
+            dm_sent = True
+        except (discord.Forbidden, discord.HTTPException):
+            log.warning("Could not send Christmas return leg DM to pilot %s", interaction.user.id)
+
+        dm_note = (
+            "Dispatch briefing, SimBrief, and FlightAware links have been sent to your **DMs**."
+            if dm_sent
+            else "⚠️ Could not send your dispatch briefing via DM (your DMs appear to be closed). Please enable direct messages."
+        )
         embed = discord.Embed(
             title=f"🔄 Return Leg Claimed · {leg['dispatch_code']}",
             description=(
                 f"**Airframe:** `{leg['registration']}`\n"
                 f"**Route:** `{leg['origin_icao']} → {leg['destination_icao']}` (Leg 2)\n"
-                f"**Payload:** **{int(leg.get('allocated_pax') or 0):,} PAX** · **{res['ticket_reward']:,} Tickets** on approval\n"
-                f"**Flight Planning:** {sb_text}\n\n"
+                f"**Payload:** **{int(leg.get('allocated_pax') or 0):,} PAX** · **{res['ticket_reward']:,} Tickets** on approval\n\n"
+                f"{dm_note}\n"
                 "Click **`📝 PIREPs`** on the Live Board after landing — your **Reward Ticket & ChristmasTickets** will arrive via DM upon approval!"
             ),
             color=0x2ECC71,
@@ -1470,7 +1640,13 @@ class ChristmasOperationsCog(commands.Cog):
         # Step 1: Try IF PublicApi v3 aircraft flight history first (mirrors /live_fleet_pirep)
         org_ac_id = str(leg.get("if_org_aircraft_id") or "").strip()
         if org_ac_id:
-            v3_res = await service.fetch_leg_v3_completed_flights(org_ac_id, limit=4, page_size=10)
+            try:
+                v3_res = await asyncio.wait_for(
+                    service.fetch_leg_v3_completed_flights(org_ac_id, limit=4, page_size=10),
+                    timeout=8.0,
+                )
+            except asyncio.TimeoutError:
+                v3_res = {"success": False, "flights": [], "error": "Timed out"}
             if v3_res.get("success") and v3_res.get("flights"):
                 sel_view = ChristmasFlightSelectionView(
                     self,
