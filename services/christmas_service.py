@@ -408,7 +408,14 @@ class ChristmasService:
             return [], "Infinite Flight Live is not configured or unavailable."
 
         try:
-            snapshot = await manager.get_live_fleet(org_id)
+            try:
+                snapshot = await manager.get_live_fleet(
+                    org_id,
+                    allow_stale_if_locked=True,
+                    max_stale_seconds=120.0,
+                )
+            except TypeError:
+                snapshot = await manager.get_live_fleet(org_id)
         except IFLiveError as exc:
             log.warning("IF Live error loading dispatchable frames: %s", exc)
             return [], f"Infinite Flight Live API error: {exc}"
@@ -787,6 +794,8 @@ class ChristmasService:
 
         simbrief_leg1 = self._build_simbrief_link(hub, dest_icao, frame["icao"], pilot_callsign, leg1_callsign)
         simbrief_leg2 = self._build_simbrief_link(dest_icao, hub, frame["icao"], pilot_callsign, leg2_callsign)
+        flightaware_leg1 = self._build_flightaware_link(hub, dest_icao)
+        flightaware_leg2 = self._build_flightaware_link(dest_icao, hub)
 
         return {
             "ok": True,
@@ -806,6 +815,8 @@ class ChristmasService:
             "leg2_callsign": leg2_callsign,
             "simbrief_leg1": simbrief_leg1,
             "simbrief_leg2": simbrief_leg2,
+            "flightaware_leg1": flightaware_leg1,
+            "flightaware_leg2": flightaware_leg2,
         }
 
     def _build_simbrief_link(
@@ -827,6 +838,12 @@ class ChristmasService:
             callsign=callsign,
             flight_number=flight_number,
         )
+
+    def _build_flightaware_link(self, origin: str, destination: str) -> Optional[str]:
+        simbrief = getattr(self.bot, "simbrief_service", None)
+        if simbrief is None or not hasattr(simbrief, "generate_flightaware_link"):
+            return None
+        return simbrief.generate_flightaware_link(origin=origin, destination=destination)
 
     async def _render_boarding_pass(self, **kwargs: Any) -> Optional[bytes]:
         bp_service = getattr(self.bot, "boarding_pass_service", None)
@@ -889,10 +906,14 @@ class ChristmasService:
         return_flts = await self.bot.routes_model.find_flight_numbers_by_icao(origin, dest)
         flt = return_flts[0] if return_flts else leg["dispatch_code"]
         simbrief = self._build_simbrief_link(origin, dest, icao, pilot_callsign, flt)
+        flightaware = self._build_flightaware_link(origin, dest)
         return {
             "ok": True,
             "leg": leg,
+            "aircraft_icao": icao,
+            "flight_number": flt,
             "simbrief_link": simbrief,
+            "flightaware_link": flightaware,
             "ticket_reward": ticket_reward,
         }
 

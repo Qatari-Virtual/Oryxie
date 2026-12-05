@@ -449,10 +449,10 @@ class IFLiveClient:
                 return max(1.0, float(m.group(1)) + 1.0)
         return 5.0
 
-    async def _request(self, method: str, url: str, **kwargs) -> Any:
+    async def _request(self, method: str, url: str, max_retries: int = 3, **kwargs) -> Any:
         full_url = f"{self.base_url}{url}"
-        max_retries = 3
-        for attempt in range(max_retries):
+        retries = max(1, int(max_retries))
+        for attempt in range(retries):
             async with self._http.request(method, full_url, **kwargs) as response:
                 raw_text = await response.text()
                 try:
@@ -465,7 +465,7 @@ class IFLiveClient:
                         return _parse_if_response(body)
                     raise IFLiveError(200, -1, raw_text[:300])
 
-                if response.status == 429 and attempt < max_retries - 1:
+                if response.status == 429 and attempt < retries - 1:
                     retry_seconds = self._parse_retry_after(response, body)
                     log.warning("IF API rate limited on %s, waiting %.1fs before retry...", url, retry_seconds)
                     await asyncio.sleep(retry_seconds)
@@ -506,8 +506,8 @@ class IFLiveClient:
         result = await self._request("GET", f"/live/aircraft/{aircraft_id}")
         return _build_if_aircraft(result)
 
-    async def get_aircraft_position(self, aircraft_id: str) -> IFAircraftPosition:
-        result = await self._request("GET", f"/live/aircraft/{aircraft_id}/position")
+    async def get_aircraft_position(self, aircraft_id: str, max_retries: int = 3) -> IFAircraftPosition:
+        result = await self._request("GET", f"/live/aircraft/{aircraft_id}/position", max_retries=max_retries)
         return _build_if_position(result)
 
     async def list_aircraft_flights(self, aircraft_id: str, page: int = 1, page_size: int = 25) -> IFPage:

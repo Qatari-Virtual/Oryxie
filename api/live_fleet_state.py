@@ -567,7 +567,10 @@ class LiveFleetService:
                     return ac_id, None
                 try:
                     self.api_call_counts["v3_positions"] += 1
-                    return ac_id, await client.get_aircraft_position(ac_id)
+                    try:
+                        return ac_id, await client.get_aircraft_position(ac_id, max_retries=1)
+                    except TypeError:
+                        return ac_id, await client.get_aircraft_position(ac_id)
                 except IFLiveRateLimitError as e:
                     rate_limited = True
                     log.warning("Rate limited fetching v3 position for %s (%s); preserving <1h cached positions.", ac_id, e)
@@ -1003,6 +1006,8 @@ class LiveFleetService:
         organization_id: Optional[str] = None,
         force_refresh: bool = False,
         pilot_id: int = 1,
+        allow_stale_if_locked: bool = False,
+        max_stale_seconds: Optional[float] = None,
     ) -> LiveFleetSnapshot:
         """Fetch or return cached snapshot of the organization's fleet states."""
         now = time.monotonic()
@@ -1010,10 +1015,18 @@ class LiveFleetService:
         if not org_id:
             raise ValueError("IF_ORGANIZATION_ID is not configured.")
 
-        # Check snapshot cache (TTL matching individual position freshness)
+        effective_ttl = TTL_AIRCRAFT_POSITIONS
+        if max_stale_seconds is not None and not force_refresh:
+            effective_ttl = max(TTL_AIRCRAFT_POSITIONS, min(float(max_stale_seconds), MAX_CACHE_EXPIRY_SECONDS))
+
+        # Check snapshot cache (TTL matching individual position freshness or caller's max_stale_seconds)
         if not force_refresh and self._cached_snapshot is not None:
             cache_age = now - self._snapshot_created_at
-            if cache_age < TTL_AIRCRAFT_POSITIONS:
+            if cache_age < effective_ttl:
+                self.cache_hits += 1
+                self._cached_snapshot.cache_age_seconds = cache_age
+                return self._cached_snapshot
+            if allow_stale_if_locked and self._lock.locked() and cache_age < MAX_CACHE_EXPIRY_SECONDS:
                 self.cache_hits += 1
                 self._cached_snapshot.cache_age_seconds = cache_age
                 return self._cached_snapshot
