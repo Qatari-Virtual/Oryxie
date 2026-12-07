@@ -2,6 +2,7 @@
 import discord
 from discord.ext import commands
 import os
+import sys
 import asyncio
 from dotenv import load_dotenv
 import logging
@@ -264,6 +265,13 @@ class MyBot(commands.Bot):
 
         print("Database connection pool established.")
 
+        if self.if_live_manager is not None:
+            try:
+                await self.if_live_manager.fleet_service.hydrate_on_startup()
+                self.if_live_manager.fleet_service.start_coordinator()
+            except Exception:
+                logging.exception("Could not start IF Live Fleet coordinator on startup.")
+
         try:
             guild_id = int(os.getenv("GUILD_ID", "0") or 0)
             guild = discord.Object(id=guild_id) if guild_id else None
@@ -360,6 +368,11 @@ if __name__ == '__main__':
     )
     file_handler.setFormatter(formatter)
     root_logger.addHandler(file_handler)
+
+    # 2. Console / PM2 Stdout Handler (ensures `pm2 logs` captures all info/rate-limit telemetry)
+    stdout_handler = logging.StreamHandler(sys.stdout)
+    stdout_handler.setFormatter(formatter)
+    root_logger.addHandler(stdout_handler)
 
     # Silence noisy libraries
     logging.getLogger('httpx').setLevel(logging.WARNING)
