@@ -464,3 +464,24 @@ Because the Live Board & pool now wait until **CrewCenter PIREP approval (`statu
 - **2026-12-05 (Revert of API retry/cache changes):**
   - Reverted `max_retries=1` in `_get_v3_positions()`, `allow_stale_if_locked`/`max_stale_seconds` in `get_live_fleet()`, and `max_retries` kwarg in `IFLiveClient._request`/`get_aircraft_position` because aborting `_get_v3_positions` on the first `429` left cold-start aircraft positions empty (`is_on_ground=False` → 0 aircraft detected at `OTHH`).
   - Kept the `request_flight_cog`-style DM dispatch briefings and FlightAware links.
+
+
+### Session 14 — Targeted 2-Bulk-Call Pre-Filtering for `get_dispatchable_frames_at_hub` (2026-12-06)
+- **Scope completed:** Optimized `ChristmasService.get_dispatchable_frames_at_hub()` in [`services/christmas_service.py`](../services/christmas_service.py) without modifying shared `api/` modules:
+  1. **Path A (Warm Snapshot, 0 API calls):** Reuses `if_live_manager.fleet_service._cached_snapshot` directly if `< 300s` (5 min) old.
+  2. **Path B (Targeted 2-Bulk-Call Pre-Filter, mirrors `available_aircraft_cog.py`):** When snapshot is cold/stale, fetches `list_organization_aircraft` + `list_organization_schedules` (2 bulk calls), enriches locally, filters out locked/cargo/retired/crewed frames in memory first, and only checks `/position` (reusing `<300s` cached positions) for surviving uncrewed QR passenger candidates.
+  3. **Fallback:** Preserves `manager.get_live_fleet(org_id)` when `fleet_service` internals are unavailable (e.g. mocked tests).
+- **Verification:**
+  - `py -3.12 -m py_compile services/christmas_service.py` → exit code `0`.
+  - In-memory smoke test (Path A warm snapshot + Path B targeted pre-filter skipping crewed/cargo frames) → `TARGETED_DISPATCH_SMOKE_OK`.
+  - `py -3.12 -m pytest --ignore=tests/test_live_fleet_integration.py` → **14 passed** in `9.93s`.
+
+
+### Session 15 — Include Hangared (`HANGARED` / `is_fleet_active_slot=False`) Aircraft at `OTHH` Without Extra `/position` Calls (2026-12-07)
+- **Scope completed:** Updated [`services/christmas_service.py`](../services/christmas_service.py) so aircraft in the Hangar (`visibility == PersistentAircraftVisibility.HANGARED (2)` or `is_fleet_active_slot == False`) located at `OTHH` are included in `get_dispatchable_frames_at_hub()` while minimizing IF Live API calls.
+- **How it works:**
+  - Added `_is_hangared_aircraft()` and `_infer_hub_from_schedules()` (checks latest `ARRIVED` (`11`) schedule's `destination_icao == OTHH` or uncrewed next `origin_icao == OTHH` in memory with **0 extra API calls**).
+  - For hangared aircraft whose location cannot be inferred from org schedules, uses a **5-minute RAM cache** (`_hangar_location_cache`) backed by `list_aircraft_flights(aid, page=1, page_size=1)` (gated by `Semaphore(4)` + `IFLiveRateLimitError` circuit-breaker) and **skips `/position`** calls for hangared aircraft.
+- **Verification:**
+  - `py -3.12 -m py_compile services/christmas_service.py` → exit code `0`.
+  - In-memory smoke test (Path A warm snapshot + Path B cold snapshot with parked, hangared-with-schedule, and hangared-with-flight-history) → `HANGAR_DISPATCH_SMOKE_OK`.
