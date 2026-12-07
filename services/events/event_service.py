@@ -30,6 +30,7 @@ from services.events.parser import (
     event_departure_datetime,
     event_time_options,
     monday_of_week,
+    normalize_zulu_time,
     parse_sheet_tabs,
     thread_title,
     utc_now,
@@ -1544,6 +1545,17 @@ class EventsService:
                         "the queued synchronization remains pending."
                     )
 
+                baseline_time = str(baseline_event.get("event_time") or "")
+                expected_sheet_times = [baseline_time]
+                if baseline_time:
+                    formatted_baseline_time = display_event_time(baseline_time)
+                    normalized_baseline_time = normalize_zulu_time(baseline_time)
+                    if formatted_baseline_time:
+                        expected_sheet_times.append(formatted_baseline_time)
+                    if normalized_baseline_time:
+                        expected_sheet_times.append(normalized_baseline_time)
+                expected_sheet_times = list(dict.fromkeys(expected_sheet_times))
+
                 await self.sheets.update_event_cells(
                     target_event["row_reference"],
                     lead=sheet_lead,
@@ -1551,9 +1563,7 @@ class EventsService:
                         str(desired_event.get("event_time") or "")
                     ),
                     expected_lead=expected_sheet_leads,
-                    expected_event_time=str(
-                        baseline_event.get("event_time") or ""
-                    ),
+                    expected_event_time=expected_sheet_times,
                     column_map=self.config.column_map,
                     event_name=target_event["event_name"],
                     event_date=event_date,
