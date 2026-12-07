@@ -224,11 +224,16 @@ class CoordinatorActivityService:
     def _guild(self):
         guild_id = self.config.activity_check_guild_id
         if guild_id:
-            return self.bot.get_guild(guild_id)
+            guild = self.bot.get_guild(guild_id)
+            if (
+                guild is not None
+                and guild.get_role(self.config.coordinator_role_id) is not None
+            ):
+                return guild
         for guild in getattr(self.bot, "guilds", ()):
             if guild.get_role(self.config.coordinator_role_id):
                 return guild
-        return None
+        return self.bot.get_guild(guild_id) if guild_id else None
 
     def _coordinators(self):
         guild = self._guild()
@@ -252,16 +257,21 @@ class CoordinatorActivityService:
             )
         ]
 
-    async def run_due_weekly_check(self, now: Optional[datetime] = None) -> None:
+    async def run_due_weekly_check(
+        self,
+        now: Optional[datetime] = None,
+        *,
+        respect_monday_window: bool = True,
+    ) -> Dict:
         now = _as_utc(now or utc_now())
-        if now.weekday() == 0 and now.time() < time(11, 0):
-            return
+        if respect_monday_window and now.weekday() == 0 and now.time() < time(11, 0):
+            return {"status": "before_window"}
         current_monday = monday_of_week(now.date())
         week_start = current_monday - timedelta(days=7)
         week_id = week_identifier(week_start)
 
         if not self._configuration_ready():
-            return
+            return {"status": "not_configured", "week_id": week_id}
         history = await self.model.activity_check_week_data(week_id)
         publication = history.get("publication")
         if not publication:
@@ -269,7 +279,7 @@ class CoordinatorActivityService:
                 "Skipping Coordinator activity check for %s: no published schedule.",
                 week_id,
             )
-            return
+            return {"status": "no_publication", "week_id": week_id}
 
         events = history.get("events") or []
         claims = history.get("claims") or []
@@ -287,7 +297,7 @@ class CoordinatorActivityService:
                 self.config.coordinator_role_id,
                 self.config.staff_role_id,
             )
-            return
+            return {"status": "no_coordinators", "week_id": week_id}
 
         queued_count = 0
         created_count = 0
@@ -330,6 +340,13 @@ class CoordinatorActivityService:
 
         await self.deliver_pending_dms()
         await self.process_pending_notifications(now=now)
+        return {
+            "status": "completed",
+            "week_id": week_id,
+            "coordinators": len(coordinators),
+            "created": created_count,
+            "queued_dms": queued_count,
+        }
 
     def _configuration_ready(self) -> bool:
         missing = [

@@ -35,6 +35,7 @@ Thumbs.db
 *.log
 *.bak
 *.tmp
+cache/
 
 # Other
 run_bot.bat
