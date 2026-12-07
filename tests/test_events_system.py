@@ -510,6 +510,80 @@ class EventsSyncAndAnnouncementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res, "republished")
         self.assertIn("Weekly discussion: <#5555>", edited_msg.content)
 
+    async def test_force_send_republish_preserves_claim_mentions_over_sheet_plain_name(self):
+        cfg = _make_config()
+        week_start = date(2026, 11, 30)
+        event = Event(
+            event_id="ev1",
+            row_reference="December 2026!2",
+            name="Doha Express",
+            event_date=date(2026, 12, 1),
+            event_time="18:00Z",
+            lead="Hamza",
+        )
+        old_msg = MagicMock()
+        old_msg.content = "**EVENTS ...**\n\nWeekly discussion: <#5555>"
+        edited_msg = MagicMock()
+        edited_msg.content = ""
+
+        async def edit_side_effect(*, content=None, allowed_mentions=None):
+            if content is not None:
+                edited_msg.content = content
+            return edited_msg
+
+        old_msg.edit = AsyncMock(side_effect=edit_side_effect)
+        edited_msg.edit = AsyncMock(side_effect=edit_side_effect)
+
+        thread = MagicMock(spec=discord.Thread)
+        thread.id = 5555
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id = cfg.announcement_channel_id
+        channel.fetch_message = AsyncMock(return_value=old_msg)
+
+        bot = MagicMock()
+        bot.get_channel.side_effect = lambda cid: channel if cid == cfg.announcement_channel_id else thread
+
+        model = MagicMock()
+        model.get_week = AsyncMock(
+            return_value={
+                "week_id": "2026-W49",
+                "week_start": week_start,
+                "status": "published",
+                "channel_id": str(cfg.announcement_channel_id),
+                "message_id": "777",
+                "thread_id": "5555",
+            }
+        )
+        model.add_force_send_audit = AsyncMock()
+        model.save_week_events = AsyncMock()
+        model.active_week_claims = AsyncMock(
+            return_value=[
+                {
+                    "id": 10,
+                    "week_id": "2026-W49",
+                    "event_id": "ev1",
+                    "claimed_by": "999",
+                    "selected_time": "1800Z",
+                }
+            ]
+        )
+        model.update_claim_schedule = AsyncMock()
+        model.is_claim_sync_pending = AsyncMock(return_value=False)
+        model.update_published_snapshot = AsyncMock()
+
+        service = EventsService(bot, model, cfg)
+        service.fetch_week_events = AsyncMock(
+            return_value=([event], datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc))
+        )
+
+        res = await service.force_send(week_start, 888, republish=True)
+        self.assertEqual(res, "republished")
+        self.assertIn("Lead: <@999>", edited_msg.content)
+        self.assertNotIn("Lead: Hamza", edited_msg.content)
+        self.assertIn("Weekly discussion: <#5555>", edited_msg.content)
+        edit_mentions = old_msg.edit.await_args.kwargs["allowed_mentions"]
+        self.assertEqual([u.id for u in edit_mentions.users], [999])
+
     async def test_sheets_client_rejects_unexpected_manual_edit(self):
         client = GoogleSheetsEventsClient("sheet-1", "creds.json")
         client._get_credentials = MagicMock(return_value=SimpleNamespace(valid=True, token="tok"))
@@ -571,23 +645,149 @@ class ActivityRaceAndRetryTests(unittest.IsolatedAsyncioTestCase):
             check, datetime(2026, 11, 27, 0, 1, tzinfo=timezone.utc)
         )
         reply_msg.delete.assert_awaited_once()
+        reply_kwargs = staff_msg.reply.await_args.kwargs
+        self.assertEqual(reply_kwargs["embed"].color, discord.Color.red())
+        self.assertEqual(reply_kwargs["content"], f"<@&{cfg.cmo_role_id}>")
+        self.assertEqual(
+            [r.id for r in reply_kwargs["allowed_mentions"].roles],
+            [cfg.cmo_role_id],
+        )
+        self.assertNotIn(str(cfg.marketing_manager_role_id), reply_kwargs["content"])
+        self.assertEqual(len(reply_kwargs["view"].children), 2)
 
-
-class SaturdaySchedulingAndReminderTests(unittest.IsolatedAsyncioTestCase):
-    async def test_saturday_1100_blank_check_and_1600_reminder_are_distinct(self):
+    async def test_timeout_snooze_and_send_warning_button_actions(self):
         cfg = _make_config()
-        channel = MagicMock(spec=discord.TextChannel)
-        channel.id = cfg.announcement_channel_id
-        channel.send = AsyncMock(return_value=MagicMock(id=888))
+        coord_user = MagicMock()
+        coord_user.send = AsyncMock()
+        bot = MagicMock()
+        bot.get_user.return_value = coord_user
+        model = MagicMock()
+        svc = CoordinatorActivityService(bot, model, cfg)
+
+        msg = MagicMock()
+        msg.embeds = [discord.Embed(title="No Reply", color=discord.Color.red())]
+        msg.edit = AsyncMock()
+
+        cmo_member = MagicMock(
+            id=555,
+            display_name="Hamza | CMO",
+            roles=[SimpleNamespace(id=cfg.cmo_role_id)],
+        )
+        cmo_role = MagicMock(members=[cmo_member])
+        guild = MagicMock()
+        guild.get_role.return_value = cmo_role
+        bot.get_guild.return_value = guild
+        interaction = MagicMock()
+        interaction.user = cmo_member
+        interaction.message = msg
+        interaction.response = MagicMock()
+        interaction.response.defer = AsyncMock()
+        interaction.followup = MagicMock()
+        interaction.followup.send = AsyncMock()
+
+        await svc.handle_timeout_action(interaction, "warn", 12, 999)
+        coord_user.send.assert_awaited_once()
+        sent_dm_text = coord_user.send.await_args.args[0]
+        self.assertIn("Hamza\nChief Marketing Officer", sent_dm_text)
+        msg.edit.assert_awaited_once()
+        edited_view = msg.edit.await_args.kwargs["view"]
+        self.assertTrue(all(child.item.disabled for child in edited_view.children))
+
+    async def test_activity_log_embed_colors_for_failed_sent_waiting_and_reply(self):
+        cfg = _make_config()
+        staff_channel = MagicMock(spec=discord.TextChannel)
+        sent_embeds = []
+
+        async def capture_send(*, embed=None, allowed_mentions=None, content=None):
+            sent_embeds.append(embed)
+            m = MagicMock(id=500 + len(sent_embeds))
+            m.reply = capture_send
+            return m
+
+        staff_channel.send = AsyncMock(side_effect=capture_send)
 
         async def empty_history(**kwargs):
             if False:
                 yield None
 
-        channel.history = empty_history
+        staff_channel.history = empty_history
+        staff_channel.fetch_message = AsyncMock(
+            side_effect=lambda mid: MagicMock(id=mid, reply=capture_send)
+        )
+
         bot = MagicMock()
         bot.user = MagicMock(id=1)
-        bot.get_channel.return_value = channel
+        bot.get_channel.return_value = staff_channel
+
+        user_fail = MagicMock()
+        user_fail.send = AsyncMock(side_effect=RuntimeError("Cannot DM user"))
+        user_ok = MagicMock()
+        dm_msg = MagicMock(
+            id=400, created_at=datetime(2026, 12, 7, 11, 0, tzinfo=timezone.utc)
+        )
+        user_ok.send = AsyncMock(return_value=dm_msg)
+        bot.get_user.side_effect = lambda uid: user_fail if uid == 111 else user_ok
+
+        model = MagicMock()
+        model.pending_activity_dms = AsyncMock(
+            return_value=[
+                {"id": 1, "coordinator_id": "111"},
+                {"id": 2, "coordinator_id": "222"},
+            ]
+        )
+        model.try_start_activity_dm = AsyncMock(return_value=True)
+        model.mark_activity_dm_failed = AsyncMock()
+        model.mark_activity_dm_sent = AsyncMock()
+        model.try_start_activity_notification = AsyncMock(return_value=True)
+        model.mark_activity_notification_sent = AsyncMock(return_value=True)
+
+        svc = CoordinatorActivityService(bot, model, cfg)
+        await svc.deliver_pending_dms()
+
+        # 1st embed: DM failed -> red; 2nd embed: DM sent -> green
+        self.assertEqual(sent_embeds[0].color, discord.Color.red())
+        self.assertEqual(sent_embeds[1].color, discord.Color.green())
+
+        # 3rd embed: Waiting for reply -> yellow (gold)
+        check = {
+            "id": 2,
+            "coordinator_id": "222",
+            "dm_sent_at": datetime(2026, 12, 7, 11, 0, tzinfo=timezone.utc),
+            "staff_message_id": "503",
+            "response_text": "Was travelling",
+            "response_received_at": datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
+        }
+        await svc._send_initial_staff_embed(check)
+        self.assertEqual(sent_embeds[2].color, discord.Color.gold())
+
+        # 4th embed: Reply received -> blue
+        await svc._send_response_embed(check)
+        self.assertEqual(sent_embeds[3].color, discord.Color.blue())
+
+
+class SaturdaySchedulingAndReminderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_saturday_1100_blank_check_and_1600_reminder_are_distinct(self):
+        cfg = _make_config()
+        announcement_channel = MagicMock(spec=discord.TextChannel)
+        announcement_channel.id = cfg.announcement_channel_id
+        announcement_channel.send = AsyncMock(return_value=MagicMock(id=777))
+
+        staff_channel = MagicMock(spec=discord.TextChannel)
+        staff_channel.id = cfg.activity_check_channel_id
+        staff_channel.send = AsyncMock(return_value=MagicMock(id=888))
+
+        async def empty_history(**kwargs):
+            if False:
+                yield None
+
+        staff_channel.history = empty_history
+        bot = MagicMock()
+        bot.user = MagicMock(id=1)
+        bot.get_channel.side_effect = lambda cid: (
+            staff_channel
+            if cid == cfg.activity_check_channel_id
+            else announcement_channel
+        )
 
         model = MagicMock()
         model.try_begin_blank_schedule_reminder = AsyncMock(return_value="lease-1")
@@ -612,16 +812,38 @@ class SaturdaySchedulingAndReminderTests(unittest.IsolatedAsyncioTestCase):
         sat_1100 = datetime(2026, 12, 5, 11, 0, tzinfo=timezone.utc)
         self.assertFalse(await svc.send_blank_schedule_reminder_if_due(sat_1100))
         model.mark_blank_schedule_reminder_not_needed.assert_awaited_once()
-        channel.send.assert_not_awaited()
+        staff_channel.send.assert_not_awaited()
+        announcement_channel.send.assert_not_awaited()
 
         # Saturday 11:00 UTC -> 16:00 reminder must NOT fire yet
         self.assertFalse(await svc.send_saturday_publication_reminder_if_due(sat_1100))
 
-        # Saturday 16:00 UTC -> 24-hour reminder fires even when events exist, and deduplicates
+        # Saturday 16:00 UTC -> 24-hour reminder fires in staff/activity channel, not main announcement channel
         sat_1600 = datetime(2026, 12, 5, 16, 0, tzinfo=timezone.utc)
         self.assertTrue(await svc.send_saturday_publication_reminder_if_due(sat_1600))
-        channel.send.assert_awaited_once()
+        staff_channel.send.assert_awaited_once()
+        announcement_channel.send.assert_not_awaited()
         self.assertFalse(await svc.send_saturday_publication_reminder_if_due(sat_1600))
+
+    async def test_monday_activity_check_waits_until_1100_utc(self):
+        cfg = _make_config()
+        bot = MagicMock()
+        model = MagicMock()
+        model.activity_check_week_data = AsyncMock()
+        svc = CoordinatorActivityService(bot, model, cfg)
+
+        # Monday 09:00 UTC -> too early, must not run yet
+        await svc.run_due_weekly_check(
+            datetime(2026, 12, 7, 9, 0, tzinfo=timezone.utc)
+        )
+        model.activity_check_week_data.assert_not_awaited()
+
+        # Monday 11:00 UTC -> runs for previous ISO week (2026-W49)
+        model.activity_check_week_data = AsyncMock(return_value={"publication": None})
+        await svc.run_due_weekly_check(
+            datetime(2026, 12, 7, 11, 0, tzinfo=timezone.utc)
+        )
+        model.activity_check_week_data.assert_awaited_once_with("2026-W49")
 
 
 class ThreadVerificationAndCancellationRecoveryTests(unittest.IsolatedAsyncioTestCase):
