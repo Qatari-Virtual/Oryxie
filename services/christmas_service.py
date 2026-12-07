@@ -17,6 +17,7 @@ from api.if_live_manager import (
     IFLiveNotFoundError,
     IFLiveRateLimitError,
     IFScheduleRequest,
+    PersistentAircraftVisibility,
     PersistentFlightCrewMemberRole,
     PersistentFlightType,
     ScheduledFlightStatus,
@@ -122,6 +123,7 @@ class ChristmasService:
         self._config_cache: Optional[Dict[str, Any]] = None
         self._fleet_frames_cache: Optional[Dict[str, Dict[str, Any]]] = None
         self._dispatch_lock = asyncio.Lock()
+        self._hangar_location_cache: Dict[str, Tuple[float, str]] = {}
 
     def load_config(self, force_reload: bool = False) -> Dict[str, Any]:
         """Load Christmas 2026 operational config from JSON."""
@@ -402,12 +404,56 @@ class ChristmasService:
             "west_min_ratio": float(cfg.get("west_min_pool_ratio") or 0.90),
         }
 
+    @staticmethod
+    def _is_hangared_aircraft(ac: Any) -> bool:
+        vis = _get(ac, "visibility", None)
+        active_slot = _get(ac, "is_fleet_active_slot", True)
+        try:
+            is_hangar_vis = vis is not None and int(vis) == int(PersistentAircraftVisibility.HANGARED)
+        except (TypeError, ValueError):
+            is_hangar_vis = False
+        return is_hangar_vis or (active_slot is False)
+
+    @staticmethod
+    def _infer_hub_from_schedules(schedules: List[Any], hub_icao: str) -> Optional[bool]:
+        """Infer whether an aircraft is at hub_icao using existing org schedules (0 extra API calls)."""
+        hub = str(hub_icao or "OTHH").strip().upper()
+        arrived = [
+            s for s in (schedules or [])
+            if _schedule_status(s) == int(ScheduledFlightStatus.ARRIVED)
+        ]
+        if arrived:
+            def _arr_sort_key(s: Any) -> Tuple[str, int]:
+                ts = str(_get(s, "actual_arrival_utc") or _get(s, "created_at") or "")
+                try:
+                    seq = int(_get(s, "sequence", 0) or 0)
+                except (TypeError, ValueError):
+                    seq = 0
+                return (ts, seq)
+
+            latest = max(arrived, key=_arr_sort_key)
+            dest = str(_get(latest, "destination_icao") or "").strip().upper()
+            if dest:
+                return dest == hub
+
+        non_terminal = [
+            s for s in (schedules or [])
+            if _schedule_status(s) not in TERMINAL_SCHEDULE_STATUSES
+        ]
+        if non_terminal:
+            first_orig = str(_get(non_terminal[0], "origin_icao") or "").strip().upper()
+            if first_orig:
+                return first_orig == hub
+
+        return None
+
     async def get_dispatchable_frames_at_hub(self) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-        """List eligible QR passenger frames parked at OTHH without crewed schedules ahead.
+        """List eligible QR passenger frames parked OR hangared at OTHH without crewed schedules ahead.
 
         Uses the warm LiveFleetSnapshot if fresh (<5m) or pre-filters via 2 bulk calls
         (list_organization_aircraft + list_organization_schedules) before checking /position
-        only for eligible uncrewed passenger candidates.
+        only for visible uncrewed passenger candidates (and /flights cached 5m for hangared
+        candidates whose location cannot be inferred from schedules).
         """
         manager = getattr(self.bot, "if_live_manager", None)
         org_id = self._org_id()
@@ -416,6 +462,7 @@ class ChristmasService:
 
         active_legs = await self.bot.christmas_model.get_active_legs()
         locked_regs = {_strip_reg(leg.get("registration")) for leg in active_legs}
+        hub_icao = self._hub_icao()
         hub_lat, hub_lon = self._hub_coordinates()
         radius_nm = float(self.load_config().get("hub_parked_radius_nm") or 10.0)
         db_fleet_svc = getattr(self.bot, "fleet_service", None)
@@ -435,7 +482,7 @@ class ChristmasService:
             if db_fleet_svc is not None and fleet_list:
                 await db_fleet_svc.enrich_fleet(fleet_list)
             return self._filter_snapshot_frames_at_hub(
-                fleet_list, locked_regs, hub_lat, hub_lon, radius_nm
+                fleet_list, locked_regs, hub_lat, hub_lon, radius_nm, hub_icao=hub_icao
             ), None
 
         # Path B: Targeted 2-bulk-call pattern (mirrors available_aircraft_cog.py)
@@ -458,7 +505,10 @@ class ChristmasService:
                         if aid:
                             schedules_by_ac.setdefault(aid, []).append(sch)
 
-                    candidates: List[Tuple[Any, str, str, str, str, int, str, str, int]] = []
+                    visible_candidates: List[Tuple[Any, str, str, str, str, int, str, str, int]] = []
+                    hangar_unknown: List[Tuple[Any, str, str, str, str, int, str, str, int]] = []
+                    eligible_frames: List[Dict[str, Any]] = []
+
                     for ac in fleet_list:
                         reg = str(_get(ac, "registration", "") or "").strip().upper()
                         if not reg or _strip_reg(reg) in locked_regs:
@@ -496,10 +546,30 @@ class ChristmasService:
                             if raw_ac_id and raw_ac_id != org_ac_id:
                                 content_ac_id = raw_ac_id
 
-                        candidates.append((
+                        item_tuple = (
                             ac, org_ac_id, content_ac_id, reg, canonical_icao,
                             capacity, model_name, livery_name, len(non_terminal),
-                        ))
+                        )
+
+                        if self._is_hangared_aircraft(ac):
+                            inferred = self._infer_hub_from_schedules(ac_schedules, hub_icao)
+                            if inferred is True:
+                                eligible_frames.append({
+                                    "if_org_aircraft_id": org_ac_id,
+                                    "content_aircraft_id": content_ac_id,
+                                    "registration": reg,
+                                    "icao": canonical_icao,
+                                    "model": model_name or canonical_icao,
+                                    "livery_name": livery_name or "Qatar Airways",
+                                    "capacity": capacity,
+                                    "distance_nm": 0.0,
+                                    "uncrewed_schedules_count": len(non_terminal),
+                                })
+                            elif inferred is None:
+                                hangar_unknown.append(item_tuple)
+                            continue
+
+                        visible_candidates.append(item_tuple)
 
                     v3_positions = getattr(live_fleet_svc, "_v3_positions", {}) or {}
                     v3_ts = getattr(live_fleet_svc, "_v3_position_timestamps", {}) or {}
@@ -528,14 +598,39 @@ class ChristmasService:
                             except Exception:
                                 return aid, cached_p
 
-                    pos_results = await asyncio.gather(*(_fetch_candidate_pos(c[1]) for c in candidates))
+                    async def _fetch_hangar_airport(aid: str):
+                        nonlocal rate_limited
+                        cached_entry = self._hangar_location_cache.get(aid)
+                        if cached_entry is not None and (now_m - cached_entry[0]) < 300.0:
+                            return aid, cached_entry[1]
+                        if rate_limited or not hasattr(client, "list_aircraft_flights"):
+                            return aid, cached_entry[1] if cached_entry else ""
+                        async with sem:
+                            if rate_limited:
+                                return aid, cached_entry[1] if cached_entry else ""
+                            try:
+                                page = await client.list_aircraft_flights(aid, page=1, page_size=1)
+                                items = getattr(page, "items", None) or []
+                                dest = str(_get(items[0], "destinationIcao") or _get(items[0], "destination_icao") or "").strip().upper() if items else ""
+                                if dest:
+                                    self._hangar_location_cache[aid] = (time.monotonic(), dest)
+                                return aid, dest
+                            except IFLiveRateLimitError:
+                                rate_limited = True
+                                return aid, cached_entry[1] if cached_entry else ""
+                            except Exception:
+                                return aid, cached_entry[1] if cached_entry else ""
+
+                    pos_results = await asyncio.gather(*(_fetch_candidate_pos(c[1]) for c in visible_candidates))
                     pos_by_id = dict(pos_results)
 
-                    eligible_frames: List[Dict[str, Any]] = []
+                    hangar_results = await asyncio.gather(*(_fetch_hangar_airport(c[1]) for c in hangar_unknown))
+                    hangar_by_id = dict(hangar_results)
+
                     for (
                         _ac, org_ac_id, content_ac_id, reg, canonical_icao,
                         capacity, model_name, livery_name, uncrewed_cnt,
-                    ) in candidates:
+                    ) in visible_candidates:
                         pos = pos_by_id.get(org_ac_id)
                         if pos is None:
                             continue
@@ -563,6 +658,23 @@ class ChristmasService:
                             "distance_nm": round(dist_nm, 1),
                             "uncrewed_schedules_count": uncrewed_cnt,
                         })
+
+                    for (
+                        _ac, org_ac_id, content_ac_id, reg, canonical_icao,
+                        capacity, model_name, livery_name, uncrewed_cnt,
+                    ) in hangar_unknown:
+                        if hangar_by_id.get(org_ac_id) == hub_icao:
+                            eligible_frames.append({
+                                "if_org_aircraft_id": org_ac_id,
+                                "content_aircraft_id": content_ac_id,
+                                "registration": reg,
+                                "icao": canonical_icao,
+                                "model": model_name or canonical_icao,
+                                "livery_name": livery_name or "Qatar Airways",
+                                "capacity": capacity,
+                                "distance_nm": 0.0,
+                                "uncrewed_schedules_count": uncrewed_cnt,
+                            })
 
                     eligible_frames.sort(key=lambda item: item["registration"])
                     return eligible_frames, None
@@ -594,7 +706,7 @@ class ChristmasService:
             await db_fleet_svc.enrich_fleet(fleet_list)
 
         return self._filter_snapshot_frames_at_hub(
-            fleet_list, locked_regs, hub_lat, hub_lon, radius_nm
+            fleet_list, locked_regs, hub_lat, hub_lon, radius_nm, hub_icao=hub_icao
         ), None
 
     def _filter_snapshot_frames_at_hub(
@@ -604,8 +716,10 @@ class ChristmasService:
         hub_lat: float,
         hub_lon: float,
         radius_nm: float,
+        hub_icao: str = "OTHH",
     ) -> List[Dict[str, Any]]:
         eligible_frames: List[Dict[str, Any]] = []
+        now_m = time.monotonic()
         for ac in fleet_list:
             reg = str(_get(ac, "registration", "") or "").strip().upper()
             if not reg or _strip_reg(reg) in locked_regs:
@@ -615,23 +729,36 @@ class ChristmasService:
                 continue
             if _get(ac, "is_stopped", False) or _get(ac, "is_actively_flying", False):
                 continue
-            if not (_get(ac, "is_on_ground", False) or _get(ac, "is_parked", False)):
-                continue
-
-            try:
-                lat = float(_get(ac, "latitude"))
-                lon = float(_get(ac, "longitude"))
-            except (TypeError, ValueError):
-                continue
-            dist_nm = _haversine_nm(lat, lon, hub_lat, hub_lon)
-            if dist_nm > radius_nm:
-                continue
 
             schedules = list(_get(ac, "schedules", []) or [])
             non_terminal = [
                 s for s in schedules if _schedule_status(s) not in TERMINAL_SCHEDULE_STATUSES
             ]
             if any(_get(s, "crew", []) for s in non_terminal):
+                continue
+
+            org_ac_id = str(_get(ac, "id") or _get(ac, "aircraft_id") or "")
+            dist_nm: Optional[float] = None
+            if _get(ac, "is_on_ground", False) or _get(ac, "is_parked", False):
+                try:
+                    lat = float(_get(ac, "latitude"))
+                    lon = float(_get(ac, "longitude"))
+                    d = _haversine_nm(lat, lon, hub_lat, hub_lon)
+                    if d <= radius_nm:
+                        dist_nm = round(d, 1)
+                except (TypeError, ValueError):
+                    dist_nm = None
+
+            if dist_nm is None and self._is_hangared_aircraft(ac):
+                inferred = self._infer_hub_from_schedules(schedules, hub_icao)
+                if inferred is True:
+                    dist_nm = 0.0
+                elif inferred is None and org_ac_id:
+                    cached_entry = self._hangar_location_cache.get(org_ac_id)
+                    if cached_entry and (now_m - cached_entry[0]) < 300.0 and cached_entry[1] == hub_icao:
+                        dist_nm = 0.0
+
+            if dist_nm is None:
                 continue
 
             db_ac = _get(ac, "db_aircraft") or {}
@@ -648,7 +775,6 @@ class ChristmasService:
             if not ok or not canonical_icao:
                 continue
 
-            org_ac_id = str(_get(ac, "id") or _get(ac, "aircraft_id") or "")
             content_ac_id = str(_get(ac, "content_aircraft_id") or "")
             if not content_ac_id:
                 raw_ac_id = str(_get(ac, "aircraft_id") or "")
@@ -664,7 +790,7 @@ class ChristmasService:
                     "model": model_name or canonical_icao,
                     "livery_name": livery_name or "Qatar Airways",
                     "capacity": capacity,
-                    "distance_nm": round(dist_nm, 1),
+                    "distance_nm": dist_nm,
                     "uncrewed_schedules_count": len(non_terminal),
                 }
             )
