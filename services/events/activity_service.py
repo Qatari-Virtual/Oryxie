@@ -1,9 +1,11 @@
 import logging
+import re
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Dict, Iterable, Optional
 
 import discord
 
+from services.events.formatting import clean_claimant_name
 from services.events.parser import monday_of_week, utc_now, week_identifier
 
 logger = logging.getLogger(__name__)
@@ -21,7 +23,75 @@ If there was a reason you couldn't meet this requirement, please explain below.
 Thank you,
 Qatari Virtual Events Team"""
 
+ACTIVITY_WARNING_DM = """Hello,
+
+This is a formal warning regarding the weekly Event Coordinator activity check. You did not host or claim an event during the previous week and did not reply to the activity check within the 7-day response window.
+
+Please ensure you meet the minimum weekly requirement of **1 event per week** or communicate with the Events / Marketing leadership in advance.
+
+Thank you,
+{cmo_signoff}"""
+
 _SEVEN_DAYS = timedelta(days=7)
+
+
+class ActivityTimeoutButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"activity_timeout_(?P<action>snooze|warn):(?P<check_id>\d+):(?P<coordinator_id>\d+)",
+):
+    def __init__(self, action: str, check_id: int, coordinator_id: int):
+        label = "Snooze" if action == "snooze" else "Send Warning"
+        style = (
+            discord.ButtonStyle.secondary
+            if action == "snooze"
+            else discord.ButtonStyle.danger
+        )
+        super().__init__(
+            discord.ui.Button(
+                label=label,
+                style=style,
+                custom_id=f"activity_timeout_{action}:{check_id}:{coordinator_id}",
+            )
+        )
+        self.action = action
+        self.check_id = check_id
+        self.coordinator_id = coordinator_id
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: re.Match[str],
+    ) -> "ActivityTimeoutButton":
+        return cls(
+            match.group("action"),
+            int(match.group("check_id")),
+            int(match.group("coordinator_id")),
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        cog = interaction.client.get_cog("EventCoordinatorActivityCog")
+        if cog is None:
+            await interaction.response.send_message(
+                "The activity-check service is currently unavailable.",
+                ephemeral=True,
+            )
+            return
+        await cog.service.handle_timeout_action(
+            interaction, self.action, self.check_id, self.coordinator_id
+        )
+
+
+class ActivityTimeoutActionView(discord.ui.View):
+    def __init__(self, check_id: int, coordinator_id: int, *, disabled: bool = False):
+        super().__init__(timeout=None)
+        snooze_btn = ActivityTimeoutButton("snooze", check_id, coordinator_id)
+        warn_btn = ActivityTimeoutButton("warn", check_id, coordinator_id)
+        snooze_btn.item.disabled = disabled
+        warn_btn.item.disabled = disabled
+        self.add_item(snooze_btn)
+        self.add_item(warn_btn)
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -154,11 +224,16 @@ class CoordinatorActivityService:
     def _guild(self):
         guild_id = self.config.activity_check_guild_id
         if guild_id:
-            return self.bot.get_guild(guild_id)
+            guild = self.bot.get_guild(guild_id)
+            if (
+                guild is not None
+                and guild.get_role(self.config.coordinator_role_id) is not None
+            ):
+                return guild
         for guild in getattr(self.bot, "guilds", ()):
             if guild.get_role(self.config.coordinator_role_id):
                 return guild
-        return None
+        return self.bot.get_guild(guild_id) if guild_id else None
 
     def _coordinators(self):
         guild = self._guild()
@@ -182,14 +257,21 @@ class CoordinatorActivityService:
             )
         ]
 
-    async def run_due_weekly_check(self, now: Optional[datetime] = None) -> None:
+    async def run_due_weekly_check(
+        self,
+        now: Optional[datetime] = None,
+        *,
+        respect_monday_window: bool = True,
+    ) -> Dict:
         now = _as_utc(now or utc_now())
+        if respect_monday_window and now.weekday() == 0 and now.time() < time(11, 0):
+            return {"status": "before_window"}
         current_monday = monday_of_week(now.date())
         week_start = current_monday - timedelta(days=7)
         week_id = week_identifier(week_start)
 
         if not self._configuration_ready():
-            return
+            return {"status": "not_configured", "week_id": week_id}
         history = await self.model.activity_check_week_data(week_id)
         publication = history.get("publication")
         if not publication:
@@ -197,7 +279,7 @@ class CoordinatorActivityService:
                 "Skipping Coordinator activity check for %s: no published schedule.",
                 week_id,
             )
-            return
+            return {"status": "no_publication", "week_id": week_id}
 
         events = history.get("events") or []
         claims = history.get("claims") or []
@@ -206,7 +288,20 @@ class CoordinatorActivityService:
         for claim in claims:
             claims_by_event.setdefault(str(claim["event_id"]), []).append(claim)
 
-        for coordinator in self._coordinators():
+        coordinators = self._coordinators()
+        if not coordinators:
+            logger.warning(
+                "Coordinator activity check for %s found 0 eligible "
+                "coordinators (need both coordinator role %s and staff role %s).",
+                week_id,
+                self.config.coordinator_role_id,
+                self.config.staff_role_id,
+            )
+            return {"status": "no_coordinators", "week_id": week_id}
+
+        queued_count = 0
+        created_count = 0
+        for coordinator in coordinators:
             coordinator_claims = [
                 claim
                 for claim in claims
@@ -223,15 +318,35 @@ class CoordinatorActivityService:
                 )
                 for event in events
             )
-            await self.model.create_activity_check(
+            created = await self.model.create_activity_check(
                 coordinator.id,
                 week_id,
                 had_opportunity=had_opportunity,
                 active_claim_count=len(coordinator_claims),
             )
+            if created:
+                created_count += 1
+                if had_opportunity and len(coordinator_claims) == 0:
+                    queued_count += 1
+
+        if created_count:
+            logger.info(
+                "Coordinator activity check for %s evaluated %s coordinator(s) "
+                "and queued %s DM(s).",
+                week_id,
+                len(coordinators),
+                queued_count,
+            )
 
         await self.deliver_pending_dms()
         await self.process_pending_notifications(now=now)
+        return {
+            "status": "completed",
+            "week_id": week_id,
+            "coordinators": len(coordinators),
+            "created": created_count,
+            "queued_dms": queued_count,
+        }
 
     def _configuration_ready(self) -> bool:
         missing = [
@@ -267,6 +382,14 @@ class CoordinatorActivityService:
                     "Could not deliver Coordinator activity DM to user %s.",
                     check["coordinator_id"],
                 )
+                await self._log_dm_status_embed(
+                    check,
+                    title="Event Coordinator Activity Check — DM Failed",
+                    color=discord.Color.red(),
+                    status="Failed to send DM",
+                    detail=str(exc),
+                    footer=f"Activity check ID: {check_id} — DM failed",
+                )
                 continue
 
             sent_at = _as_utc(getattr(message, "created_at", None) or utc_now())
@@ -279,6 +402,58 @@ class CoordinatorActivityService:
                     "DM %s was sent, but its activity check could not be persisted.",
                     getattr(message, "id", "unknown"),
                 )
+                continue
+            await self._log_dm_status_embed(
+                check,
+                title="Event Coordinator Activity Check — DM Sent",
+                color=discord.Color.green(),
+                status="DM sent successfully",
+                sent_at=sent_at,
+                footer=f"Activity check ID: {check_id} — DM sent",
+            )
+
+    async def _log_dm_status_embed(
+        self,
+        check: Dict,
+        *,
+        title: str,
+        color: discord.Color,
+        status: str,
+        footer: str,
+        sent_at: Optional[datetime] = None,
+        detail: Optional[str] = None,
+    ) -> None:
+        try:
+            channel = await self._staff_channel()
+            embed = discord.Embed(title=title, color=color)
+            embed.add_field(
+                name="Coordinator",
+                value=f"<@{check['coordinator_id']}>",
+                inline=False,
+            )
+            if sent_at is not None:
+                embed.add_field(
+                    name="At",
+                    value=f"<t:{int(sent_at.timestamp())}:F>",
+                    inline=False,
+                )
+            embed.add_field(name="Status", value=status, inline=False)
+            if detail:
+                embed.add_field(
+                    name="Error",
+                    value=detail[:1024],
+                    inline=False,
+                )
+            embed.set_footer(text=footer)
+            await channel.send(
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except Exception:
+            logger.exception(
+                "Could not post DM status log embed for activity check %s.",
+                check.get("id"),
+            )
 
     async def process_pending_notifications(
         self, *, now: Optional[datetime] = None
@@ -368,7 +543,7 @@ class CoordinatorActivityService:
                 return
             sent_at = _as_utc(check["dm_sent_at"])
             title = "Event Coordinator Activity Check"
-            embed = discord.Embed(title=title, color=self.config.embed_colour)
+            embed = discord.Embed(title=title, color=discord.Color.gold())
             embed.add_field(
                 name="Sent to",
                 value=f"<@{check['coordinator_id']}>",
@@ -451,6 +626,17 @@ class CoordinatorActivityService:
         )
         return content, allowed
 
+    def _cmo_mentions(self) -> tuple[str, discord.AllowedMentions]:
+        role_id = self.config.cmo_role_id
+        if not role_id:
+            return "", discord.AllowedMentions.none()
+        return f"<@&{role_id}>", discord.AllowedMentions(
+            roles=[discord.Object(id=role_id)],
+            users=False,
+            everyone=False,
+            replied_user=False,
+        )
+
     async def _staff_message(self, check: Dict):
         channel = await self._staff_channel()
         return await channel.fetch_message(int(check["staff_message_id"]))
@@ -484,7 +670,7 @@ class CoordinatorActivityService:
                 return
             title = "Event Coordinator Activity Check — Response Received"
             received_at = _as_utc(check["response_received_at"])
-            embed = discord.Embed(title=title, color=self.config.embed_colour)
+            embed = discord.Embed(title=title, color=discord.Color.blue())
             embed.add_field(
                 name="Reason given by",
                 value=f"<@{check['coordinator_id']}>",
@@ -542,7 +728,14 @@ class CoordinatorActivityService:
             sent_at = _as_utc(check["dm_sent_at"])
             deadline = sent_at + _SEVEN_DAYS
             title = "Event Coordinator Activity Check — No Reply"
-            embed = discord.Embed(title=title, color=self.config.embed_colour)
+            embed = discord.Embed(
+                title=title,
+                description=(
+                    "No reply was received within 7 days. "
+                    "Would you like to **Snooze** this check or **Send Warning**?"
+                ),
+                color=discord.Color.red(),
+            )
             embed.add_field(
                 name="Coordinator",
                 value=f"<@{check['coordinator_id']}>",
@@ -564,10 +757,14 @@ class CoordinatorActivityService:
                 inline=False,
             )
             embed.set_footer(text=marker)
-            content, allowed_mentions = self._staff_mentions()
+            content, allowed_mentions = self._cmo_mentions()
+            view = ActivityTimeoutActionView(
+                check_id, int(check["coordinator_id"])
+            )
             reply = await message.reply(
                 content=content or None,
                 embed=embed,
+                view=view,
                 allowed_mentions=allowed_mentions,
             )
             recorded = await self.model.mark_activity_notification_sent(
@@ -591,3 +788,117 @@ class CoordinatorActivityService:
             logger.exception(
                 "Could not post timeout for activity check %s.", check_id
             )
+
+    def _cmo_signoff(self) -> str:
+        guild = self._guild()
+        cmo_role = (
+            guild.get_role(self.config.cmo_role_id)
+            if guild is not None and self.config.cmo_role_id
+            else None
+        )
+        members = getattr(cmo_role, "members", ()) if cmo_role is not None else ()
+        for member in members:
+            name = clean_claimant_name(
+                getattr(member, "display_name", None)
+                or getattr(member, "global_name", None)
+                or getattr(member, "name", None)
+            )
+            if name:
+                return f"{name}\nChief Marketing Officer"
+        return "Chief Marketing Officer"
+
+    def _can_action_timeout(self, member) -> bool:
+        allowed = {
+            self.config.cmo_role_id,
+            self.config.executive_role_id,
+            self.config.manager_role_id,
+        } - {0}
+        return bool(
+            allowed
+            and getattr(member, "roles", None)
+            and any(role.id in allowed for role in member.roles)
+        )
+
+    async def handle_timeout_action(
+        self,
+        interaction: discord.Interaction,
+        action: str,
+        check_id: int,
+        coordinator_id: int,
+    ) -> None:
+        if not self._can_action_timeout(interaction.user):
+            await interaction.response.send_message(
+                "Only CMO, Executive, or Manager roles can action an activity timeout.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        disabled_view = ActivityTimeoutActionView(
+            check_id, coordinator_id, disabled=True
+        )
+        message = interaction.message
+        embed = (
+            message.embeds[0].copy()
+            if message and getattr(message, "embeds", None)
+            else discord.Embed(
+                title="Event Coordinator Activity Check — No Reply",
+                color=discord.Color.red(),
+            )
+        )
+
+        if action == "snooze":
+            embed.add_field(
+                name="Resolution",
+                value=f"Snoozed by <@{interaction.user.id}>",
+                inline=False,
+            )
+            if message is not None:
+                await message.edit(embed=embed, view=disabled_view)
+            await interaction.followup.send(
+                f"Activity check `{check_id}` snoozed for <@{coordinator_id}>.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        dm_sent = False
+        dm_error = None
+        try:
+            user = self.bot.get_user(coordinator_id)
+            if user is None:
+                user = await self.bot.fetch_user(coordinator_id)
+            await user.send(
+                ACTIVITY_WARNING_DM.format(cmo_signoff=self._cmo_signoff())
+            )
+            dm_sent = True
+        except Exception as exc:
+            dm_error = str(exc)
+            logger.exception(
+                "Could not send formal activity warning DM to user %s "
+                "(check %s, actor %s).",
+                coordinator_id,
+                check_id,
+                interaction.user.id,
+            )
+
+        resolution = (
+            f"Warning sent to <@{coordinator_id}> by <@{interaction.user.id}>"
+            if dm_sent
+            else (
+                f"Warning requested by <@{interaction.user.id}>, "
+                f"but DM failed: {dm_error[:200]}"
+            )
+        )
+        embed.add_field(name="Resolution", value=resolution, inline=False)
+        if message is not None:
+            await message.edit(embed=embed, view=disabled_view)
+        await interaction.followup.send(
+            (
+                f"Formal warning DM sent to <@{coordinator_id}>."
+                if dm_sent
+                else f"Could not DM <@{coordinator_id}> ({dm_error})."
+            ),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
