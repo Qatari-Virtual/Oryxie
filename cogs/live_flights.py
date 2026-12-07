@@ -151,7 +151,7 @@ class LiveFlights(commands.Cog):
             print("Flight Tracking: API manager not available yet. Skipping this cycle.")
             return
 
-        pass  # routine loop start (silenced to reduce stdout spam)
+        print("Starting flight tracking...")
             
         channel = self.bot.get_channel(int(os.getenv("FLIGHT_TRACKER_CHANNEL_ID")))
         if not channel: return
@@ -223,8 +223,7 @@ class LiveFlights(commands.Cog):
             # --- Find and post new flights ---
             for flight_data in flights_data['result']:
                 flight_id = flight_data['flightId']
-                        # Skip ground-parked aircraft (speed < 50 kts and altitude < 1000 ft)
-                if flight_id not in self.active_flights_cache and self.callsign_pattern.match(flight_data['callsign']) and (float(flight_data.get('speed', 0) or 0) >= 50 or float(flight_data.get('altitude', 0) or 0) >= 1000):
+                if flight_id not in self.active_flights_cache and self.callsign_pattern.match(flight_data['callsign']):
                     plan_data = await self.bot.if_api_manager.get_flight_plan(flight_id, session_id=expert_server_id)
                     if not plan_data or not plan_data.get('result') or not plan_data['result'].get('flightPlanItems') or len(plan_data['result']['flightPlanItems']) < 2:
                         continue

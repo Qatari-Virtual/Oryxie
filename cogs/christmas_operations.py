@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 import os
@@ -39,6 +40,148 @@ def _progress_bar(pct: float, length: int = 12, emojis: Optional[Dict[str, str]]
             return str(emojis["filled"]) * filled + str(emojis["empty"]) * (length - filled)
 
     return "█" * filled + "░" * (length - filled)
+
+
+CHRISTMAS_FLIGHT_RULES = (
+    "• Take off within 6 hours at OTHH or 12 hours at outstations\n"
+    "• Stopped in air for 6 hours: assignment removed and public recovery claim posted\n"
+    "• Click **📝 PIREPs** on the Live Board after landing each leg to file your CrewCenter PIREP\n"
+    "• Reward Ticket PNG & ChristmasTickets are sent via DM upon PIREP approval"
+)
+
+
+async def _send_dm_chunks(user: discord.abc.Messageable, content: str, suppress_embeds: bool = True, limit: int = 1950) -> None:
+    """Send a DM, splitting into <= limit char chunks so briefings never hit Discord's 2000-char cap."""
+    text = str(content or "")
+    if len(text) <= limit:
+        await user.send(text, suppress_embeds=suppress_embeds)
+        return
+
+    chunks = []
+    current = ""
+    for block in text.split("\n\n"):
+        candidate = f"{current}\n\n{block}" if current else block
+        if len(candidate) <= limit:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+                current = ""
+            if len(block) <= limit:
+                current = block
+            else:
+                for line in block.split("\n"):
+                    line_candidate = f"{current}\n{line}" if current else line
+                    if len(line_candidate) <= limit:
+                        current = line_candidate
+                    else:
+                        if current:
+                            chunks.append(current)
+                        current = line[:limit]
+    if current:
+        chunks.append(current)
+
+    for chunk in chunks:
+        await user.send(chunk, suppress_embeds=suppress_embeds)
+
+
+def _format_christmas_leg_block(
+    label: str,
+    origin: str,
+    destination: str,
+    flight_num: str,
+    pax_note: str,
+    simbrief_link: Optional[str],
+    flightaware_link: Optional[str],
+) -> str:
+    text = f"**{label}:** `{origin} → {destination}` (`{flight_num}` · {pax_note})"
+    links = []
+    if simbrief_link:
+        links.append(f"🛫 [SimBrief Flight Plan Generator]({simbrief_link})")
+    if flightaware_link:
+        links.append(f"📡 [FlightAware Live Flight Tracker]({flightaware_link})")
+    if links:
+        text += "\n" + "\n".join(links)
+    return text
+
+
+def _build_christmas_dispatch_dm(
+    res: Dict[str, Any],
+    pilot: Dict[str, Any],
+    copilot: Optional[Dict[str, Any]] = None,
+) -> str:
+    pilot_name = pilot.get("callsign") or pilot.get("name") or "Pilot"
+    copilot_line = (
+        f"Co-pilot: **{copilot.get('callsign') or copilot.get('name')}**\n"
+        if copilot
+        else ""
+    )
+    hub = res["hub_icao"]
+    dest = res["destination_icao"]
+    op = str(res.get("operation") or "EAST").upper()
+    if op == "EAST":
+        leg1_pax = "Empty positioning leg (0 PAX)"
+        leg2_pax = f"{int(res.get('allocated_pax') or 0):,} PAX"
+    else:
+        leg1_pax = f"{int(res.get('allocated_pax') or 0):,} PAX"
+        leg2_pax = "Empty return leg (0 PAX)"
+
+    leg1_block = _format_christmas_leg_block(
+        "Route leg 1",
+        hub,
+        dest,
+        res.get("leg1_callsign") or res["dispatch_code"],
+        leg1_pax,
+        res.get("simbrief_leg1"),
+        res.get("flightaware_leg1"),
+    )
+    leg2_block = _format_christmas_leg_block(
+        "Route leg 2",
+        dest,
+        hub,
+        res.get("leg2_callsign") or res["dispatch_code"],
+        leg2_pax,
+        res.get("simbrief_leg2"),
+        res.get("flightaware_leg2"),
+    )
+    return (
+        f"✅ **Christmas Flight assignment confirmation** (`{res['dispatch_code']}`)\n"
+        f"Pilot: **{pilot_name}**\n"
+        f"{copilot_line}"
+        f"Aircraft: **{res['registration']}** ({res['aircraft_model']})\n"
+        f"Airline hub: **QRV · {hub}**\n\n"
+        f"{leg1_block}\n\n"
+        f"{leg2_block}\n\n"
+        "Schedule: Leg 1 is scheduled before Leg 2. Please fly them in order.\n\n"
+        f"**Rules**\n{CHRISTMAS_FLIGHT_RULES}"
+    )
+
+
+def _build_christmas_return_dm(res: Dict[str, Any], pilot: Dict[str, Any]) -> str:
+    leg = res["leg"]
+    pilot_name = pilot.get("callsign") or pilot.get("name") or "Pilot"
+    origin = str(leg["origin_icao"]).upper()
+    dest = str(leg["destination_icao"]).upper()
+    pax = int(leg.get("allocated_pax") or 0)
+    pax_note = f"{pax:,} PAX" if pax > 0 else "Empty return leg (0 PAX)"
+    leg_block = _format_christmas_leg_block(
+        "Route leg",
+        origin,
+        dest,
+        res.get("flight_number") or leg["dispatch_code"],
+        pax_note,
+        res.get("simbrief_link"),
+        res.get("flightaware_link"),
+    )
+    return (
+        f"✅ **Christmas Return Leg confirmation** (`{leg['dispatch_code']}` Leg 2)\n"
+        f"Pilot: **{pilot_name}**\n"
+        f"Aircraft: **{leg['registration']}** ({res.get('aircraft_icao') or 'QRV Fleet'})\n"
+        f"Airline hub: **QRV · {dest}**\n\n"
+        f"{leg_block}\n\n"
+        "Schedule: Return leg to hub.\n\n"
+        f"**Rules**\n{CHRISTMAS_FLIGHT_RULES}"
+    )
 
 
 def _parse_hex_color(value: str, fallback: int = 0x8A1538) -> int:
@@ -86,7 +229,7 @@ class DispatchCopilotModal(discord.ui.Modal, title="Set Christmas Co-pilot"):
         )
 
 
-class CpscDurationModal(discord.ui.Modal, title="Enter Flight Duration"):
+class CpscDurationModal(discord.ui.Modal, title="Enter Flight Duration & Date"):
     hours = discord.ui.TextInput(
         label="Flight Hours (HH)",
         placeholder="e.g. 06",
@@ -99,6 +242,12 @@ class CpscDurationModal(discord.ui.Modal, title="Enter Flight Duration"):
         required=True,
         max_length=2,
     )
+    flight_date = discord.ui.TextInput(
+        label="Flight Date (YYYY-MM-DD UTC)",
+        placeholder="e.g. 2026-12-05",
+        required=True,
+        max_length=10,
+    )
 
     def __init__(self, parent_view: "CpscConfirmView"):
         super().__init__(timeout=180)
@@ -107,6 +256,7 @@ class CpscDurationModal(discord.ui.Modal, title="Enter Flight Duration"):
             hrs, mins = divmod(parent_view.total_minutes, 60)
             self.hours.default = f"{hrs:02d}"
             self.minutes.default = f"{mins:02d}"
+        self.flight_date.default = parent_view.flight_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     async def on_submit(self, interaction: discord.Interaction):
         if interaction.user.id != self.parent_view.owner_discord_id:
@@ -121,10 +271,19 @@ class CpscDurationModal(discord.ui.Modal, title="Enter Flight Duration"):
             await interaction.response.send_message("❌ Enter valid Hours (0-99) and Minutes (0-59), > 00:00.", ephemeral=True)
             return
 
+        raw_date = str(self.flight_date.value or "").strip()
+        try:
+            datetime.strptime(raw_date, "%Y-%m-%d")
+        except ValueError:
+            await interaction.response.send_message("❌ Enter a valid Flight Date in `YYYY-MM-DD` format.", ephemeral=True)
+            return
+
         self.parent_view.total_minutes = (hrs * 60) + mins
+        self.parent_view.flight_date = raw_date
         self.parent_view.duration_source = "Manual Entry"
         self.parent_view._refresh_buttons()
         await interaction.response.edit_message(
+            content=f"<@{self.parent_view.owner_discord_id}>",
             embed=self.parent_view.build_embed(),
             view=self.parent_view,
         )
@@ -389,12 +548,12 @@ class DispatchConfirmView(discord.ui.View):
                 f"**Frame:** `{self.frame['registration']}` · {self.frame['model']}\n"
                 f"**2-Leg Route:** `OTHH` → `{dest_icao}` ({dest_city}) → `OTHH`\n"
                 f"**Payload:** **{self.allocated_pax:,} PAX** on {carrying}\n"
-                f"**Ticket Reward:** **{self.allocated_pax:,} ChristmasTickets** *(credited on `/cpsc` approval)*\n"
+                f"**Ticket Reward:** **{self.allocated_pax:,} ChristmasTickets** *(credited on **📝 PIREPs** approval)*\n"
                 f"**Crew:** {crew_str}"
             ),
             color=0x1E7E34 if self.operation == "EAST" else 0x1F6FEB,
         )
-        embed.set_footer(text="Takeoff windows: 6h at OTHH, 12h at outstations • File via /cpsc after landing")
+        embed.set_footer(text="Takeoff windows: 6h at OTHH, 12h at outstations • Click 📝 PIREPs on the Live Board after landing")
         return embed
 
     @discord.ui.button(label="✅ Confirm & Dispatch", style=discord.ButtonStyle.success)
@@ -424,21 +583,37 @@ class DispatchConfirmView(discord.ui.View):
             )
             return
 
-        links = []
-        if res.get("simbrief_leg1"):
-            links.append(f"[SimBrief Leg 1 ({res['hub_icao']} → {res['destination_icao']})]({res['simbrief_leg1']})")
-        if res.get("simbrief_leg2"):
-            links.append(f"[SimBrief Leg 2 ({res['destination_icao']} → {res['hub_icao']})]({res['simbrief_leg2']})")
-        links_text = " • ".join(links) if links else "SimBrief links unavailable"
+        dm_body = _build_christmas_dispatch_dm(res, self.pilot, self.copilot)
+        dm_sent = False
+        try:
+            await _send_dm_chunks(interaction.user, dm_body, suppress_embeds=True)
+            dm_sent = True
+        except (discord.Forbidden, discord.HTTPException):
+            log.warning("Could not send Christmas dispatch DM to pilot %s", interaction.user.id)
 
+        if self.copilot:
+            cop_did = self.copilot.get("discordid") or self.copilot.get("discord_id")
+            if cop_did and str(cop_did).isdigit():
+                try:
+                    cop_user = self.cog.bot.get_user(int(cop_did)) or await self.cog.bot.fetch_user(int(cop_did))
+                    if cop_user:
+                        await _send_dm_chunks(cop_user, dm_body, suppress_embeds=True)
+                except (discord.Forbidden, discord.HTTPException):
+                    log.warning("Could not send Christmas dispatch DM to co-pilot %s", cop_did)
+
+        dm_note = (
+            "Dispatch briefing, SimBrief, and FlightAware links have been sent to your **DMs**."
+            if dm_sent
+            else "⚠️ Could not send your dispatch briefing via DM (your DMs appear to be closed). Please enable direct messages."
+        )
         embed = discord.Embed(
             title=f"✅ Dispatch Confirmed · {res['dispatch_code']}",
             description=(
                 f"**Airframe:** `{res['registration']}` ({res['aircraft_model']})\n"
                 f"**Route:** `{res['hub_icao']} → {res['destination_icao']} → {res['hub_icao']}`\n"
-                f"**Payload:** **{res['allocated_pax']:,} PAX** · **{res['ticket_reward']:,} ChristmasTickets** on approval\n"
-                f"**Flight Planning:** {links_text}\n\n"
-                "Use **`/cpsc`** after landing each leg to file your CrewCenter PIREP — your **Reward Ticket & ChristmasTickets** will arrive via DM upon approval!"
+                f"**Payload:** **{res['allocated_pax']:,} PAX** · **{res['ticket_reward']:,} ChristmasTickets** on approval\n\n"
+                f"{dm_note}\n"
+                "Click **`📝 PIREPs`** on the Live Board after landing each leg to file your CrewCenter PIREP!"
             ),
             color=0x2ECC71,
         )
@@ -539,15 +714,27 @@ class OpenReturnSelectView(discord.ui.View):
             return
 
         leg = res["leg"]
-        sb_text = f"[SimBrief Return FPL]({res['simbrief_link']})" if res.get("simbrief_link") else "SimBrief unavailable"
+        dm_body = _build_christmas_return_dm(res, self.pilot)
+        dm_sent = False
+        try:
+            await _send_dm_chunks(interaction.user, dm_body, suppress_embeds=True)
+            dm_sent = True
+        except (discord.Forbidden, discord.HTTPException):
+            log.warning("Could not send Christmas return leg DM to pilot %s", interaction.user.id)
+
+        dm_note = (
+            "Dispatch briefing, SimBrief, and FlightAware links have been sent to your **DMs**."
+            if dm_sent
+            else "⚠️ Could not send your dispatch briefing via DM (your DMs appear to be closed). Please enable direct messages."
+        )
         embed = discord.Embed(
             title=f"🔄 Return Leg Claimed · {leg['dispatch_code']}",
             description=(
                 f"**Airframe:** `{leg['registration']}`\n"
                 f"**Route:** `{leg['origin_icao']} → {leg['destination_icao']}` (Leg 2)\n"
-                f"**Payload:** **{int(leg.get('allocated_pax') or 0):,} PAX** · **{res['ticket_reward']:,} Tickets** on approval\n"
-                f"**Flight Planning:** {sb_text}\n\n"
-                "File via **`/cpsc`** after landing — your **Reward Ticket & ChristmasTickets** will arrive via DM upon approval!"
+                f"**Payload:** **{int(leg.get('allocated_pax') or 0):,} PAX** · **{res['ticket_reward']:,} Tickets** on approval\n\n"
+                f"{dm_note}\n"
+                "Click **`📝 PIREPs`** on the Live Board after landing — your **Reward Ticket & ChristmasTickets** will arrive via DM upon approval!"
             ),
             color=0x2ECC71,
         )
@@ -567,14 +754,13 @@ class CpscLegSelectView(discord.ui.View):
         caller_pilot: Dict[str, Any],
         owner_discord_id: int,
         legs: List[Dict[str, Any]],
-        copilot_override: Optional[Dict[str, Any]],
     ):
         super().__init__(timeout=VIEW_TIMEOUT_SECONDS)
         self.cog = cog
         self.caller_pilot = caller_pilot
         self.owner_discord_id = owner_discord_id
         self.legs = legs
-        self.copilot_override = copilot_override
+        self._in_flight = False
 
         options = [
             discord.SelectOption(
@@ -597,20 +783,169 @@ class CpscLegSelectView(discord.ui.View):
         if interaction.user.id != self.owner_discord_id:
             await interaction.response.send_message("Only the filing pilot can use this menu.", ephemeral=True)
             return
+        if self._in_flight:
+            await interaction.response.send_message("⏳ Already loading this leg...", ephemeral=True)
+            return
+        self._in_flight = True
 
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer()
         sched_id = interaction.data["values"][0]
         leg = next((l for l in self.legs if str(l["schedule_id"]) == sched_id), None)
         if not leg:
-            await interaction.edit_original_response(content="❌ Leg not found.", embed=None, view=None)
+            await interaction.message.edit(content=f"<@{self.owner_discord_id}> ❌ Leg not found.", embed=None, view=None)
             return
 
-        await self.cog._open_cpsc_confirm(
-            interaction=interaction,
+        await self.cog._start_leg_pirep_flow(
+            target_message=interaction.message,
             caller_pilot=self.caller_pilot,
+            owner_discord_id=self.owner_discord_id,
             leg=leg,
-            copilot_override=self.copilot_override,
-            edit_original=True,
+        )
+
+
+class ChristmasFlightSelectionView(discord.ui.View):
+    """Step 1: ACARS-style selection view for the latest completed IF v3 flights on the dispatched aircraft."""
+
+    def __init__(
+        self,
+        cog: "ChristmasOperationsCog",
+        caller_pilot: Dict[str, Any],
+        owner_discord_id: int,
+        leg: Dict[str, Any],
+        flights: List[Dict[str, Any]],
+    ):
+        super().__init__(timeout=VIEW_TIMEOUT_SECONDS)
+        self.cog = cog
+        self.caller_pilot = caller_pilot
+        self.owner_discord_id = owner_discord_id
+        self.leg = leg
+        self.flights = list(flights[:4])
+        self._in_flight = False
+
+        for idx, _ in enumerate(self.flights, start=1):
+            btn = discord.ui.Button(
+                label=f"Flight {idx}",
+                style=discord.ButtonStyle.primary,
+                row=0,
+            )
+            btn.callback = self._make_flight_callback(idx - 1)
+            self.add_item(btn)
+
+        manual_btn = discord.ui.Button(
+            label="📝 Manual Entry",
+            style=discord.ButtonStyle.secondary,
+            row=1,
+        )
+        manual_btn.callback = self._manual_entry_callback
+        self.add_item(manual_btn)
+
+    def build_embed(self) -> discord.Embed:
+        service = self.cog.bot.christmas_service
+        flight_num = service.format_flight_num(
+            self.leg["registration"],
+            self.leg["dispatch_code"],
+            int(self.leg["leg_number"]),
+        )
+        leg_dep = str(self.leg["origin_icao"]).upper()
+        leg_arr = str(self.leg["destination_icao"]).upper()
+
+        embed = discord.Embed(
+            title=f"🎄 Christmas PIREP · {self.leg['registration']}",
+            description=(
+                f"**Dispatch:** `{flight_num}` (`{leg_dep} → {leg_arr}`)\n"
+                f"Showing the latest **{len(self.flights)}** completed flight(s) from Infinite Flight.\n"
+                "Select a flight below or use **📝 Manual Entry**:"
+            ),
+            color=0x8A1538,
+        )
+        for idx, fl in enumerate(self.flights, start=1):
+            dep = fl.get("departure") or "????"
+            arr = fl.get("arrival") or "????"
+            match_tag = " ✅ *(Matches leg)*" if dep == leg_dep and arr == leg_arr else ""
+            route_str = f"{dep} → {arr}{match_tag}"
+            crew_names = ", ".join(
+                c.get("username") or str(c.get("user_id") or "")[:8]
+                for c in (fl.get("crew") or [])
+            ) or "Not recorded"
+            embed.add_field(
+                name=f"Flight {idx} · {route_str}",
+                value=(
+                    f"📅 Date: `{fl.get('flight_date', 'N/A')}`\n"
+                    f"⏱️ Duration: `{fl.get('total_duration_hhmm', '00:00')}`\n"
+                    f"👨‍✈️ Crew: {crew_names}"
+                ),
+                inline=False,
+            )
+        return embed
+
+    def _make_flight_callback(self, index: int):
+        async def callback(interaction: discord.Interaction):
+            if interaction.user.id != self.owner_discord_id:
+                await interaction.response.send_message("Only the filing pilot can use these buttons.", ephemeral=True)
+                return
+            if self._in_flight:
+                await interaction.response.send_message("⏳ Processing selection...", ephemeral=True)
+                return
+            self._in_flight = True
+            await interaction.response.defer()
+
+            fl = self.flights[index]
+            service = self.cog.bot.christmas_service
+            total_seconds = int(fl.get("total_seconds") or 0)
+            total_minutes = max(0, round(total_seconds / 60)) if total_seconds > 0 else None
+            flight_date = fl.get("flight_date") or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+            copilot_override = None
+            if not self.leg.get("copilot_id") and fl.get("crew"):
+                copilot_override = await service.resolve_copilot_from_v3_crew(
+                    fl["crew"],
+                    int(self.caller_pilot["id"]),
+                )
+
+            view = CpscConfirmView(
+                self.cog,
+                self.caller_pilot,
+                self.owner_discord_id,
+                self.leg,
+                total_minutes,
+                "Auto-detected from IF Live v3",
+                copilot_override,
+                flight_date=flight_date,
+                flights=self.flights,
+            )
+            await interaction.message.edit(
+                content=f"<@{self.owner_discord_id}>",
+                embed=view.build_embed(),
+                view=view,
+            )
+
+        return callback
+
+    async def _manual_entry_callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_discord_id:
+            await interaction.response.send_message("Only the filing pilot can use these buttons.", ephemeral=True)
+            return
+        if self._in_flight:
+            await interaction.response.send_message("⏳ Processing selection...", ephemeral=True)
+            return
+        self._in_flight = True
+        await interaction.response.defer()
+
+        view = CpscConfirmView(
+            self.cog,
+            self.caller_pilot,
+            self.owner_discord_id,
+            self.leg,
+            None,
+            "Manual Entry",
+            None,
+            flight_date=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+            flights=self.flights,
+        )
+        await interaction.message.edit(
+            content=f"<@{self.owner_discord_id}>",
+            embed=view.build_embed(),
+            view=view,
         )
 
 
@@ -624,6 +959,9 @@ class CpscConfirmView(discord.ui.View):
         total_minutes: Optional[int],
         duration_source: str,
         copilot_override: Optional[Dict[str, Any]],
+        flight_date: Optional[str] = None,
+        flights: Optional[List[Dict[str, Any]]] = None,
+        clear_copilot: bool = False,
     ):
         super().__init__(timeout=VIEW_TIMEOUT_SECONDS)
         self.cog = cog
@@ -633,12 +971,30 @@ class CpscConfirmView(discord.ui.View):
         self.total_minutes = total_minutes
         self.duration_source = duration_source
         self.copilot_override = copilot_override
+        self.flight_date = flight_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        self.flights = list(flights or [])
+        self.clear_copilot = clear_copilot
+        self._submit_lock = asyncio.Lock()
         self.submitted = False
+
+        if not self.flights:
+            self.remove_item(self.back_btn)
         self._refresh_buttons()
+
+    def _active_copilot_callsign(self) -> Optional[str]:
+        if self.clear_copilot:
+            return None
+        if self.copilot_override:
+            return self.copilot_override.get("callsign")
+        return self.leg.get("copilot_callsign")
 
     def _refresh_buttons(self) -> None:
         self.submit_btn.disabled = self.submitted or not self.total_minutes or self.total_minutes <= 0
         self.edit_btn.disabled = self.submitted
+        self.clear_copilot_btn.disabled = self.submitted or not bool(self._active_copilot_callsign())
+        self.copilot_select.disabled = self.submitted
+        if self.flights:
+            self.back_btn.disabled = self.submitted
 
     def build_embed(self) -> discord.Embed:
         service = self.cog.bot.christmas_service
@@ -647,11 +1003,7 @@ class CpscConfirmView(discord.ui.View):
             self.leg["dispatch_code"],
             int(self.leg["leg_number"]),
         )
-        cop_callsign = (
-            self.copilot_override.get("callsign")
-            if self.copilot_override
-            else self.leg.get("copilot_callsign")
-        )
+        cop_callsign = self._active_copilot_callsign()
         dual_pilot = bool(cop_callsign)
         if self.total_minutes and self.total_minutes > 0:
             p1_m, p2_m = service.split_duration_minutes(self.total_minutes, dual_pilot=dual_pilot)
@@ -659,7 +1011,7 @@ class CpscConfirmView(discord.ui.View):
             if dual_pilot:
                 dur_text += f"\n└ Split 50/50: `{self.caller_pilot.get('callsign')}` **{service.format_hhmm(p1_m)}** · `{cop_callsign}` **{service.format_hhmm(p2_m)}**"
         else:
-            dur_text = "⚠️ **Not auto-detected** — click **✏️ Edit Duration** to enter HH:MM."
+            dur_text = "⚠️ **Not auto-detected** — click **✏️ Edit Duration / Date** to enter HH:MM."
 
         pax = int(self.leg.get("allocated_pax") or 0)
         tickets_note = (
@@ -669,12 +1021,15 @@ class CpscConfirmView(discord.ui.View):
             else "**0 Tickets** *(empty ferry leg — still earns VA hours)*"
         )
         mult_label = service.get_christmas_multiplier()["multiplier_label"]
+        copilot_line = f"`{cop_callsign}`" if cop_callsign else "None (Solo · 100% hours)"
         embed = discord.Embed(
-            title="🎄 Confirm `/cpsc` Christmas PIREP",
+            title="🎄 Confirm Christmas PIREP",
             description=(
                 f"**Flight Number:** `{flight_num}`\n"
                 f"**Route:** `{self.leg['origin_icao']} → {self.leg['destination_icao']}` (Leg {self.leg['leg_number']})\n"
+                f"**Flight Date (UTC):** `{self.flight_date}`\n"
                 f"**Duration:** {dur_text}\n"
+                f"**Co-Pilot:** {copilot_line}\n"
                 f"**CrewCenter Aircraft ID:** `11` • **Multiplier:** **{mult_label}**\n"
                 f"**Tickets:** {tickets_note}"
             ),
@@ -682,7 +1037,35 @@ class CpscConfirmView(discord.ui.View):
         )
         return embed
 
-    @discord.ui.button(label="✅ Submit PIREP", style=discord.ButtonStyle.success)
+    @discord.ui.select(
+        cls=discord.ui.UserSelect,
+        placeholder="Select / Change Co-Pilot (Optional)...",
+        min_values=1,
+        max_values=1,
+        row=0,
+    )
+    async def copilot_select(self, interaction: discord.Interaction, select: discord.ui.UserSelect):
+        if interaction.user.id != self.owner_discord_id:
+            await interaction.response.send_message("Only the filing pilot can edit this PIREP.", ephemeral=True)
+            return
+        chosen = select.values[0]
+        if chosen.id == self.owner_discord_id:
+            await interaction.response.send_message("❌ You cannot select yourself as co-pilot.", ephemeral=True)
+            return
+        pilot_row, err = await self.cog.bot.christmas_service.resolve_pilot_by_discord_id(chosen.id)
+        if err or not pilot_row:
+            await interaction.response.send_message(f"❌ Co-pilot error: {err or 'Pilot not found.'}", ephemeral=True)
+            return
+        self.copilot_override = pilot_row
+        self.clear_copilot = False
+        self._refresh_buttons()
+        await interaction.response.edit_message(
+            content=f"<@{self.owner_discord_id}>",
+            embed=self.build_embed(),
+            view=self,
+        )
+
+    @discord.ui.button(label="✅ Submit PIREP", style=discord.ButtonStyle.success, row=1)
     async def submit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.owner_discord_id:
             await interaction.response.send_message("Only the filing pilot can submit this PIREP.", ephemeral=True)
@@ -691,57 +1074,96 @@ class CpscConfirmView(discord.ui.View):
             await interaction.response.send_message("⚠️ Enter flight duration first.", ephemeral=True)
             return
 
-        await interaction.response.defer(ephemeral=True)
-        self.submitted = True
-        self._refresh_buttons()
-
-        res = await self.cog.bot.christmas_service.submit_cpsc_pirep(
-            caller_pilot=self.caller_pilot,
-            caller_discord_id=self.owner_discord_id,
-            leg=self.leg,
-            total_minutes=int(self.total_minutes),
-            copilot_override=self.copilot_override,
-        )
-        if not res.get("ok"):
-            self.submitted = False
+        async with self._submit_lock:
+            if self.submitted:
+                await interaction.response.send_message("⏳ This PIREP has already been submitted.", ephemeral=True)
+                return
+            await interaction.response.defer()
+            self.submitted = True
             self._refresh_buttons()
-            await interaction.edit_original_response(
-                content=f"❌ {res.get('error') or 'Submission failed.'}",
-                embed=self.build_embed(),
-                view=self,
+
+            res = await self.cog.bot.christmas_service.submit_cpsc_pirep(
+                caller_pilot=self.caller_pilot,
+                caller_discord_id=self.owner_discord_id,
+                leg=self.leg,
+                total_minutes=int(self.total_minutes),
+                copilot_override=self.copilot_override,
+                flight_date=self.flight_date,
+                clear_copilot=self.clear_copilot,
             )
-            return
+            if not res.get("ok"):
+                self.submitted = False
+                self._refresh_buttons()
+                await interaction.message.edit(
+                    content=f"<@{self.owner_discord_id}> ❌ {res.get('error') or 'Submission failed.'}",
+                    embed=self.build_embed(),
+                    view=self,
+                )
+                return
 
-        p1 = res["pilot1"]
-        lines = [
-            f"**Flight:** `{res['flight_num']}` (`{res['origin_icao']} → {res['destination_icao']}`)",
-            f"**Linked CrewCenter PIREP:** `#{res['pirep_id']}` *(Pending Staff Review)*",
-            f"**Pilot 1:** `{p1['callsign']}` — **{p1['duration']}** · **{p1['multiplier_label']}**",
-        ]
-        if res.get("pilot2"):
-            p2 = res["pilot2"]
-            p2_status = "✅" if p2.get("ok") else f"⚠️ ({p2.get('error')})"
-            lines.append(f"**Pilot 2:** `{p2['callsign']}` — **{p2['duration']}** · **{p2['multiplier_label']}** {p2_status}")
+            p1 = res["pilot1"]
+            lines = [
+                f"**Flight:** `{res['flight_num']}` (`{res['origin_icao']} → {res['destination_icao']}`)",
+                f"**Flight Date:** `{self.flight_date}`",
+                f"**Linked CrewCenter PIREP:** `#{res['pirep_id']}` *(Pending Staff Review)*",
+                f"**Pilot 1:** `{p1['callsign']}` — **{p1['duration']}** · **{p1['multiplier_label']}**",
+            ]
+            if res.get("pilot2"):
+                p2 = res["pilot2"]
+                p2_status = "✅" if p2.get("ok") else f"⚠️ ({p2.get('error')})"
+                lines.append(f"**Pilot 2:** `{p2['callsign']}` — **{p2['duration']}** · **{p2['multiplier_label']}** {p2_status}")
 
-        lines.append("\nYour **Reward Ticket PNG & ChristmasTickets** will be DMed to you once staff approve the PIREP!")
-        embed = discord.Embed(
-            title="✅ Christmas PIREP Submitted!",
-            description="\n".join(lines),
-            color=0x2ECC71,
-        )
-        await interaction.edit_original_response(content=None, embed=embed, view=None)
-        await self.cog.post_log_message(
-            f"📝 **`/cpsc` PIREP Filed:** `{res['flight_num']}` (`{res['origin_icao']} → {res['destination_icao']}`) "
-            f"— `PIREP #{res['pirep_id']}` by `{p1['callsign']}`"
-        )
-        await self.cog.refresh_live_board()
+            lines.append("\nYour **Reward Ticket PNG & ChristmasTickets** will be DMed to you once staff approve the PIREP!")
+            embed = discord.Embed(
+                title="✅ Christmas PIREP Submitted!",
+                description="\n".join(lines),
+                color=0x2ECC71,
+            )
+            await interaction.message.edit(content=f"<@{self.owner_discord_id}>", embed=embed, view=None)
+            await self.cog.post_log_message(
+                f"📝 **Christmas PIREP Filed:** `{res['flight_num']}` (`{res['origin_icao']} → {res['destination_icao']}`) "
+                f"— `PIREP #{res['pirep_id']}` by `{p1['callsign']}`"
+            )
+            await self.cog.refresh_live_board()
 
-    @discord.ui.button(label="✏️ Edit Duration", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="✏️ Edit Duration / Date", style=discord.ButtonStyle.secondary, row=1)
     async def edit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.owner_discord_id:
             await interaction.response.send_message("Only the filing pilot can edit this PIREP.", ephemeral=True)
             return
         await interaction.response.send_modal(CpscDurationModal(self))
+
+    @discord.ui.button(label="🧹 Clear Co-Pilot", style=discord.ButtonStyle.secondary, row=1)
+    async def clear_copilot_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.owner_discord_id:
+            await interaction.response.send_message("Only the filing pilot can edit this PIREP.", ephemeral=True)
+            return
+        self.copilot_override = None
+        self.clear_copilot = True
+        self._refresh_buttons()
+        await interaction.response.edit_message(
+            content=f"<@{self.owner_discord_id}>",
+            embed=self.build_embed(),
+            view=self,
+        )
+
+    @discord.ui.button(label="⬅️ Back to Flights", style=discord.ButtonStyle.secondary, row=1)
+    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.owner_discord_id:
+            await interaction.response.send_message("Only the filing pilot can use these buttons.", ephemeral=True)
+            return
+        sel_view = ChristmasFlightSelectionView(
+            self.cog,
+            self.caller_pilot,
+            self.owner_discord_id,
+            self.leg,
+            self.flights,
+        )
+        await interaction.response.edit_message(
+            content=f"<@{self.owner_discord_id}>, please select a flight:",
+            embed=sel_view.build_embed(),
+            view=sel_view,
+        )
 
 
 class ChristmasLiveBoardView(discord.ui.View):
@@ -770,6 +1192,15 @@ class ChristmasLiveBoardView(discord.ui.View):
         await self.cog.handle_claim_open_click(interaction)
 
     @discord.ui.button(
+        label="📝 PIREPs",
+        style=discord.ButtonStyle.primary,
+        custom_id="xmas_board:pireps",
+    )
+    async def pireps_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.cog.handle_pireps_click(interaction)
+
+    @discord.ui.button(
         label="🎟️ My Tickets",
         style=discord.ButtonStyle.secondary,
         custom_id="xmas_board:my_tickets",
@@ -789,7 +1220,7 @@ class ChristmasLiveBoardView(discord.ui.View):
 
 
 class ChristmasOperationsCog(commands.Cog):
-    """Live Board, Dispatch Flow, `/cpsc`, `/xmas-admin`, and 2-min sync loop."""
+    """Live Board, Dispatch Flow, `📝 PIREPs`, `/xmas-admin`, and 2-min sync loop."""
 
     xmas_admin = app_commands.Group(
         name="xmas-admin",
@@ -930,7 +1361,7 @@ class ChristmasOperationsCog(commands.Cog):
             description=(
                 "🎅 **CHRISTMAS OPERATIONS 2026** 🎄\n"
                 f"East Collection → Doha (`{hub}`) → West Delivery\n"
-                "Dispatch below; file each leg with `/cpsc` after landing."
+                "Dispatch below; click **📝 PIREPs** after landing to file each leg."
             ),
             color=color,
         )
@@ -1177,7 +1608,7 @@ class ChristmasOperationsCog(commands.Cog):
 
             lines = []
             for leg in legs[:15]:
-                pirep_label = f"PIREP #{leg['pirep_id']}" if leg.get("pirep_id") else "Not filed (`/cpsc`)"
+                pirep_label = f"PIREP #{leg['pirep_id']}" if leg.get("pirep_id") else "Not filed (use `📝 PIREPs`)"
                 lines.append(
                     f"• **{leg['dispatch_code']} L{leg['leg_number']}** (`{leg['registration']}`) — "
                     f"`{leg['origin_icao']} → {leg['destination_icao']}` · "
@@ -1196,107 +1627,150 @@ class ChristmasOperationsCog(commands.Cog):
                 ephemeral=True,
             )
 
-    async def _open_cpsc_confirm(
+    async def _start_leg_pirep_flow(
         self,
-        interaction: discord.Interaction,
+        target_message: discord.Message,
         caller_pilot: Dict[str, Any],
+        owner_discord_id: int,
         leg: Dict[str, Any],
-        copilot_override: Optional[Dict[str, Any]],
-        edit_original: bool = False,
     ) -> None:
-        if copilot_override is None:
-            leg = await self.bot.christmas_service.enrich_leg_with_recovery_copilot(leg)
+        service = self.bot.christmas_service
+        leg = await service.enrich_leg_with_recovery_copilot(leg)
+
+        # Step 1: Try IF PublicApi v3 aircraft flight history first (mirrors /live_fleet_pirep)
+        org_ac_id = str(leg.get("if_org_aircraft_id") or "").strip()
+        if org_ac_id:
+            try:
+                v3_res = await asyncio.wait_for(
+                    service.fetch_leg_v3_completed_flights(org_ac_id, limit=4, page_size=10),
+                    timeout=8.0,
+                )
+            except asyncio.TimeoutError:
+                v3_res = {"success": False, "flights": [], "error": "Timed out"}
+            if v3_res.get("success") and v3_res.get("flights"):
+                sel_view = ChristmasFlightSelectionView(
+                    self,
+                    caller_pilot,
+                    owner_discord_id,
+                    leg,
+                    v3_res["flights"],
+                )
+                await target_message.edit(
+                    content=f"<@{owner_discord_id}>, please select a flight:",
+                    embed=sel_view.build_embed(),
+                    view=sel_view,
+                )
+                return
+
+        # Step 2: Fallback to IF API v2 pilot logbook detection, else Manual Entry
         cop_discord = None
-        if copilot_override and str(copilot_override.get("discordid") or "").isdigit():
-            cop_discord = int(copilot_override["discordid"])
-        elif leg.get("copilot_discordid") and str(leg.get("copilot_discordid")).isdigit():
+        if leg.get("copilot_discordid") and str(leg.get("copilot_discordid")).isdigit():
             cop_discord = int(leg["copilot_discordid"])
 
-        detected = await self.bot.christmas_service.detect_leg_duration(
-            pilot_discord_id=interaction.user.id,
+        detected = await service.detect_leg_duration(
+            pilot_discord_id=owner_discord_id,
             copilot_discord_id=cop_discord,
             origin_icao=leg["origin_icao"],
             destination_icao=leg["destination_icao"],
         )
         total_minutes = detected["total_minutes"] if detected else None
+        flight_date = (detected.get("date") if detected else None) or datetime.now(timezone.utc).strftime("%Y-%m-%d")
         source = "Auto-detected from IF Logbook" if detected else "Not Detected"
+
         view = CpscConfirmView(
             self,
             caller_pilot,
-            interaction.user.id,
+            owner_discord_id,
             leg,
             total_minutes,
             source,
-            copilot_override,
+            None,
+            flight_date=flight_date,
         )
-        if edit_original:
-            await interaction.edit_original_response(content=None, embed=view.build_embed(), view=view)
-        else:
-            await interaction.followup.send(embed=view.build_embed(), view=view, ephemeral=True)
+        await target_message.edit(
+            content=f"<@{owner_discord_id}>",
+            embed=view.build_embed(),
+            view=view,
+        )
 
-    @app_commands.command(name="cpsc", description="File your Christmas Operations 2026 PIREP")
-    @app_commands.describe(copilot="Optional co-pilot if you flew this leg together")
-    async def cpsc_command(
-        self,
-        interaction: discord.Interaction,
-        copilot: Optional[discord.Member] = None,
-    ):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-
-        caller_pilot, err = await self.bot.christmas_service.resolve_pilot_by_discord_id(interaction.user.id)
-        if err or not caller_pilot:
-            await interaction.followup.send(f"❌ {err}", ephemeral=True)
-            return
-
-        copilot_override: Optional[Dict[str, Any]] = None
-        if copilot is not None:
-            if copilot.id == interaction.user.id:
-                await interaction.followup.send("❌ You cannot select yourself as co-pilot.", ephemeral=True)
-                return
-            copilot_override, cop_err = await self.bot.christmas_service.resolve_pilot_by_discord_id(copilot.id)
-            if cop_err or not copilot_override:
-                await interaction.followup.send(f"❌ Co-pilot error: {cop_err}", ephemeral=True)
+    async def handle_pireps_click(self, interaction: discord.Interaction) -> None:
+        try:
+            service = self.bot.christmas_service
+            caller_pilot, err = await service.resolve_pilot_by_discord_id(interaction.user.id)
+            if err or not caller_pilot:
+                await interaction.followup.send(f"❌ {err}", ephemeral=True)
                 return
 
-        unfiled = await self.bot.christmas_model.get_unfiled_legs_for_pilot(int(caller_pilot["id"]))
-        if not unfiled:
+            unfiled = await self.bot.christmas_model.get_unfiled_legs_for_pilot(int(caller_pilot["id"]))
+            if not unfiled:
+                await interaction.followup.send(
+                    "You have no unfiled Christmas dispatch legs awaiting a PIREP.",
+                    ephemeral=True,
+                )
+                return
+
+            caller_id = int(caller_pilot["id"])
+            captain_legs = [
+                l for l in unfiled if l.get("pilot_id") is None or int(l["pilot_id"]) == caller_id
+            ]
+            if not captain_legs:
+                sample = unfiled[0]
+                captain_label = sample.get("pilot_callsign") or f"Pilot #{sample.get('pilot_id')}"
+                await interaction.followup.send(
+                    f"ℹ️ You are listed as Co-pilot on `{sample['dispatch_code']}` Leg {sample['leg_number']}. "
+                    f"Only the Captain (`{captain_label}`) files the PIREP for both crew members.",
+                    ephemeral=True,
+                )
+                return
+
+            cfg = service.load_config()
+            pirep_channel_id = int(cfg.get("pirep_channel_id") or 1578097344463896636)
+            pirep_channel = self.bot.get_channel(pirep_channel_id)
+            if pirep_channel is None:
+                try:
+                    pirep_channel = await self.bot.fetch_channel(pirep_channel_id)
+                except Exception as exc:
+                    log.warning("Could not resolve Christmas PIREP channel %s: %s", pirep_channel_id, exc)
+                    await interaction.followup.send(
+                        "❌ Could not access the Christmas PIREP channel. Please contact staff.",
+                        ephemeral=True,
+                    )
+                    return
+
+            starter_msg = await pirep_channel.send(
+                f"{interaction.user.mention} 🔄 Fetching your Christmas leg & Infinite Flight history..."
+            )
             await interaction.followup.send(
-                "You have no unfiled Christmas dispatch legs awaiting `/cpsc`.",
+                f"✅ Started your PIREP flow in <#{pirep_channel_id}> → [Jump to message]({starter_msg.jump_url})",
                 ephemeral=True,
             )
-            return
 
-        caller_id = int(caller_pilot["id"])
-        captain_legs = [
-            l for l in unfiled if l.get("pilot_id") is None or int(l["pilot_id"]) == caller_id
-        ]
-        if not captain_legs:
-            sample = unfiled[0]
-            captain_label = sample.get("pilot_callsign") or f"Pilot #{sample.get('pilot_id')}"
+            if len(captain_legs) == 1:
+                await self._start_leg_pirep_flow(
+                    target_message=starter_msg,
+                    caller_pilot=caller_pilot,
+                    owner_discord_id=interaction.user.id,
+                    leg=captain_legs[0],
+                )
+                return
+
+            leg_view = CpscLegSelectView(self, caller_pilot, interaction.user.id, captain_legs)
+            embed = discord.Embed(
+                title="🎄 Select Christmas Leg for PIREP",
+                description="Select which completed/active Christmas leg you want to file a PIREP for:",
+                color=0x8A1538,
+            )
+            await starter_msg.edit(
+                content=f"{interaction.user.mention}, please select your leg:",
+                embed=embed,
+                view=leg_view,
+            )
+        except Exception:
+            log.exception("Unhandled error in Christmas handle_pireps_click")
             await interaction.followup.send(
-                f"ℹ️ You are listed as Co-pilot on `{sample['dispatch_code']}` Leg {sample['leg_number']}. "
-                f"Only the Captain (`{captain_label}`) files `/cpsc` for both crew members.",
+                "❌ An unexpected error occurred while starting your PIREP flow. Please try again.",
                 ephemeral=True,
             )
-            return
-
-        if len(captain_legs) == 1:
-            await self._open_cpsc_confirm(
-                interaction=interaction,
-                caller_pilot=caller_pilot,
-                leg=captain_legs[0],
-                copilot_override=copilot_override,
-                edit_original=False,
-            )
-            return
-
-        view = CpscLegSelectView(self, caller_pilot, interaction.user.id, captain_legs, copilot_override)
-        embed = discord.Embed(
-            title="🎄 Select Christmas Leg for `/cpsc`",
-            description="Select which completed/active Christmas leg you want to file a PIREP for:",
-            color=0x8A1538,
-        )
-        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
     @xmas_admin.command(name="refresh_board", description="Create or refresh the Live Operations Board")
     async def admin_refresh_board(self, interaction: discord.Interaction):
