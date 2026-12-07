@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 import logging
 import hashlib
 from datetime import date, datetime, time, timedelta, timezone
@@ -162,14 +163,14 @@ class EventsService:
             )
             return False
 
-        channel = await self._announcement_channel()
+        channel = await self._staff_reminder_channel()
         if channel is None:
             await self.model.mark_blank_schedule_reminder_pending(
-                week_id, lease_token, "The configured announcement channel is unavailable."
+                week_id, lease_token, "The configured activity/staff reminder channel is unavailable."
             )
             logger.error(
                 "Cannot send the blank-schedule reminder for %s: "
-                "the announcement channel is unavailable.",
+                "the activity/staff reminder channel is unavailable.",
                 week_id,
             )
             return False
@@ -261,11 +262,11 @@ class EventsService:
             )
             return False
 
-        channel = await self._announcement_channel()
+        channel = await self._staff_reminder_channel()
         if channel is None:
             logger.error(
                 "Cannot send the Saturday 24-hour reminder for %s: "
-                "the announcement channel is unavailable.",
+                "the activity/staff reminder channel is unavailable.",
                 week_id,
             )
             return False
@@ -451,8 +452,12 @@ class EventsService:
                 if not replace_deleted:
                     raise
                 events, synced_at = await self.fetch_week_events(week_start)
+                active_claims = await self.model.active_week_claims(week_id)
+                announcement_events, claimant_ids = (
+                    self._events_with_claim_mentions(events, active_claims)
+                )
                 content = build_announcement(
-                    events,
+                    announcement_events,
                     week_start,
                     self.config.coordinator_role_id,
                     self.config.leader_role_id,
@@ -471,7 +476,9 @@ class EventsService:
                 else:
                     message = await channel.send(
                         content,
-                        allowed_mentions=self._announcement_mentions(),
+                        allowed_mentions=self._announcement_mentions(
+                            user_ids=claimant_ids
+                        ),
                     )
                     await self.model.mark_published(
                         week_id,
@@ -502,15 +509,29 @@ class EventsService:
             if not republish:
                 return "already_published"
             events, synced_at = await self.fetch_week_events(week_start)
+            active_claims = await self.model.active_week_claims(week_id)
+            announcement_events, claimant_ids = (
+                self._events_with_claim_mentions(events, active_claims)
+            )
             content = build_announcement(
-                events,
+                announcement_events,
                 week_start,
                 self.config.coordinator_role_id,
                 self.config.leader_role_id,
             )
+            edit_mentions = (
+                discord.AllowedMentions(
+                    users=[discord.Object(id=uid) for uid in claimant_ids],
+                    roles=False,
+                    everyone=False,
+                    replied_user=False,
+                )
+                if claimant_ids
+                else discord.AllowedMentions.none()
+            )
             message = await message.edit(
                 content=content,
-                allowed_mentions=discord.AllowedMentions.none(),
+                allowed_mentions=edit_mentions,
             )
             synced_at = utc_now()
             await self.model.save_week_events(
@@ -1805,7 +1826,29 @@ class EventsService:
             return publication, []
         return publication, await self.model.get_week_events(week_id)
 
-    def _announcement_mentions(self) -> discord.AllowedMentions:
+    def _events_with_claim_mentions(
+        self, events: Iterable[Event], active_claims: Iterable[Dict]
+    ) -> tuple[list[Event], list[int]]:
+        claim_by_event = {
+            str(claim["event_id"]): claim
+            for claim in active_claims
+            if claim.get("claimed_by")
+        }
+        updated_events: list[Event] = []
+        claimant_ids: list[int] = []
+        for event in events:
+            claim = claim_by_event.get(event.event_id)
+            if claim is not None:
+                uid = int(claim["claimed_by"])
+                claimant_ids.append(uid)
+                updated_events.append(replace(event, lead=f"<@{uid}>"))
+            else:
+                updated_events.append(event)
+        return updated_events, list(dict.fromkeys(claimant_ids))
+
+    def _announcement_mentions(
+        self, *, user_ids: Iterable[int] = ()
+    ) -> discord.AllowedMentions:
         role_ids = list(dict.fromkeys(
             role_id
             for role_id in (
@@ -1814,9 +1857,10 @@ class EventsService:
             )
             if role_id
         ))
+        unique_users = list(dict.fromkeys(int(uid) for uid in user_ids))
         return discord.AllowedMentions(
             everyone=False,
-            users=False,
+            users=[discord.Object(id=uid) for uid in unique_users] or False,
             roles=[discord.Object(id=role_id) for role_id in role_ids],
             replied_user=False,
         )
@@ -1840,18 +1884,35 @@ class EventsService:
         return build_claim_cancellation_parts(self.config, claim)
 
     async def _announcement_channel(self):
-        channel_id = self.config.announcement_channel_id
+        return await self._fetch_text_channel(
+            self.config.announcement_channel_id, "announcement"
+        )
+
+    async def _staff_reminder_channel(self):
+        channel_id = (
+            self.config.activity_check_channel_id
+            or self.config.announcement_channel_id
+        )
+        return await self._fetch_text_channel(channel_id, "staff reminder")
+
+    async def _fetch_text_channel(self, channel_id: int, label: str):
+        if not channel_id:
+            return None
         channel = self.bot.get_channel(channel_id)
         if channel is None:
             try:
                 channel = await self.bot.fetch_channel(channel_id)
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 logger.exception(
-                    "Could not fetch event announcement channel %s.", channel_id
+                    "Could not fetch event %s channel %s.", label, channel_id
                 )
                 return None
         if not hasattr(channel, "send") or not hasattr(channel, "fetch_message"):
-            logger.error("Configured events announcement channel is not a text channel.")
+            logger.error(
+                "Configured events %s channel %s is not a text channel.",
+                label,
+                channel_id,
+            )
             return None
         return channel
 

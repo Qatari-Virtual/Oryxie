@@ -4,7 +4,10 @@ from datetime import time, timezone
 
 from discord.ext import commands, tasks
 
-from services.events.activity_service import CoordinatorActivityService
+from services.events.activity_service import (
+    ActivityTimeoutButton,
+    CoordinatorActivityService,
+)
 from services.events.parser import utc_now
 
 logger = logging.getLogger(__name__)
@@ -20,6 +23,7 @@ class EventCoordinatorActivityCog(commands.Cog):
         )
         self._startup_lock = asyncio.Lock()
         self._startup_complete = False
+        bot.add_dynamic_items(ActivityTimeoutButton)
         self.weekly_check.start()
         self.recovery_worker.start()
 
@@ -37,7 +41,7 @@ class EventCoordinatorActivityCog(commands.Cog):
             await self.service.run_due_weekly_check()
             self._startup_complete = True
 
-    @tasks.loop(time=time(hour=0, minute=0, tzinfo=timezone.utc))
+    @tasks.loop(time=time(hour=11, minute=0, tzinfo=timezone.utc))
     async def weekly_check(self):
         if utc_now().weekday() != 0:
             return
@@ -61,6 +65,8 @@ class EventCoordinatorActivityCog(commands.Cog):
     async def recovery_worker(self):
         try:
             await self._startup()
+            if utc_now().weekday() == 0:
+                await self.service.run_due_weekly_check()
             await self.service.deliver_pending_dms()
             await self.service.process_pending_notifications()
         except Exception:

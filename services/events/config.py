@@ -7,6 +7,7 @@ load_dotenv()
 
 CMO_ROLE_ID = 1576380018970337310
 MARKETING_MANAGER_ROLE_ID = 1502335189194506291
+ACTIVITY_CHECK_CHANNEL_ID = 1576379580313378906
 
 
 def _configured_id(name: str, default: int = 0) -> int:
@@ -117,7 +118,8 @@ class EventsConfig:
             },
             embed_colour=_embed_colour(),
             activity_check_channel_id=_configured_id(
-                "EVENT_ACTIVITY_CHECK_CHANNEL_ID"
+                "EVENT_ACTIVITY_CHECK_CHANNEL_ID",
+                ACTIVITY_CHECK_CHANNEL_ID,
             ),
             activity_check_guild_id=_configured_id(
                 "EVENT_ACTIVITY_CHECK_GUILD_ID",
