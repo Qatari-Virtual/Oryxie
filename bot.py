@@ -2,6 +2,7 @@
 import discord
 from discord.ext import commands
 import os
+import sys
 import asyncio
 from dotenv import load_dotenv
 import logging
@@ -224,13 +225,13 @@ class MyBot(commands.Bot):
             "cogs.available_aircraft_cog",
             "cogs.remove_assignment_cog",
             "cogs.stopped_flight_monitor",
-            "cogs.route_ready_notifications",
-            "cogs.pilot_reengagement_cog",
+            # [DISABLED-V3-LIMIT] "cogs.route_ready_notifications",
+            # [DISABLED-V3-LIMIT] "cogs.pilot_reengagement_cog",
             "cogs.takeoff_window_monitor",
             "cogs.potw_lotw_message",
             "cogs.activity_check",
             "cogs.checkride_tracker",
-            "cogs.christmas_operations",
+            # [DISABLED-V3-LIMIT] "cogs.christmas_operations",
             "cogs.events_announcement",
             "cogs.event_activity_checks",
             "cogs.event_claims",
@@ -360,6 +361,10 @@ if __name__ == '__main__':
     )
     file_handler.setFormatter(formatter)
     root_logger.addHandler(file_handler)
+
+    stdout_handler = logging.StreamHandler(sys.stdout)
+    stdout_handler.setFormatter(formatter)
+    root_logger.addHandler(stdout_handler)
 
     # Silence noisy libraries
     logging.getLogger('httpx').setLevel(logging.WARNING)

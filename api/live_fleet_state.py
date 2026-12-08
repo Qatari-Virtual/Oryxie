@@ -50,7 +50,8 @@ TTL_ROUTES_SECONDS = 60.0           # 60 seconds (>= 15s rule)
 TTL_ORGANIZATION_AIRCRAFT = 300.0   # 5 minutes
 TTL_ORGANIZATION_SCHEDULES = 60.0   # 60 seconds (open schedules list)
 TTL_ORGANIZATION_MEMBERS = 900.0     # 15 minutes
-TTL_AIRCRAFT_POSITIONS = 30.0       # 30 seconds
+TTL_AIRCRAFT_POSITIONS = 420.0      # 7 minutes (paced 10s/aircraft sweep)
+POSITION_PACE_SECONDS = 10.0        # 10s between /position calls (6 req/min)
 MAX_CACHE_EXPIRY_SECONDS = 3600.0   # 1 hour maximum lifetime
 
 
@@ -555,41 +556,45 @@ class LiveFleetService:
             self._v3_positions.pop(stale_id, None)
             self._v3_position_timestamps.pop(stale_id, None)
 
-        sem = asyncio.Semaphore(4)
-        rate_limited = False
-
-        async def _fetch_one(ac_id: str):
-            nonlocal rate_limited
-            if rate_limited:
-                return ac_id, None
-            async with sem:
-                if rate_limited:
-                    return ac_id, None
-                try:
-                    self.api_call_counts["v3_positions"] += 1
-                    return ac_id, await client.get_aircraft_position(ac_id)
-                except IFLiveRateLimitError as e:
-                    rate_limited = True
-                    log.warning("Rate limited fetching v3 position for %s (%s); preserving <1h cached positions.", ac_id, e)
-                    return ac_id, None
-                except Exception as e:
-                    log.debug("Could not fetch v3 position for %s: %s", ac_id, e)
-                    return ac_id, None
-
         fleet_ids = [str(ac.id) for ac in fleet]
-        results = await asyncio.gather(*(_fetch_one(aid) for aid in fleet_ids))
-        fetch_now = time.monotonic()
-
         merged: Dict[str, IFAircraftPosition] = {}
-        for aid, pos in results:
-            if pos is not None:
-                merged[aid] = pos
-                self._v3_position_timestamps[aid] = fetch_now
-            elif aid in self._v3_positions:
-                prev_ts = self._v3_position_timestamps.get(aid, 0.0)
-                if fetch_now - prev_ts < MAX_CACHE_EXPIRY_SECONDS:
+        rate_limited = False
+        fetched_any = False
+
+        for aid in fleet_ids:
+            prev_ts = self._v3_position_timestamps.get(aid, 0.0)
+            if not force and aid in self._v3_positions and (now - prev_ts < TTL_AIRCRAFT_POSITIONS):
+                merged[aid] = self._v3_positions[aid]
+                continue
+
+            if rate_limited:
+                if aid in self._v3_positions and (now - prev_ts < MAX_CACHE_EXPIRY_SECONDS):
+                    merged[aid] = self._v3_positions[aid]
+                continue
+
+            if fetched_any:
+                await asyncio.sleep(POSITION_PACE_SECONDS)
+
+            try:
+                self.api_call_counts["v3_positions"] += 1
+                pos = await client.get_aircraft_position(aid)
+                fetched_any = True
+                if pos is not None:
+                    merged[aid] = pos
+                    self._v3_position_timestamps[aid] = time.monotonic()
+                elif aid in self._v3_positions and (now - prev_ts < MAX_CACHE_EXPIRY_SECONDS):
+                    merged[aid] = self._v3_positions[aid]
+            except IFLiveRateLimitError as e:
+                rate_limited = True
+                log.warning("Rate limited fetching v3 position for %s (%s); preserving <1h cached positions.", aid, e)
+                if aid in self._v3_positions and (now - prev_ts < MAX_CACHE_EXPIRY_SECONDS):
+                    merged[aid] = self._v3_positions[aid]
+            except Exception as e:
+                log.debug("Could not fetch v3 position for %s: %s", aid, e)
+                if aid in self._v3_positions and (now - prev_ts < MAX_CACHE_EXPIRY_SECONDS):
                     merged[aid] = self._v3_positions[aid]
 
+        fetch_now = time.monotonic()
         self._v3_positions = merged
         self._v3_positions_fetched_at = fetch_now
         return self._v3_positions
