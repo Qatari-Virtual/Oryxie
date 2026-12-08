@@ -230,11 +230,8 @@ class InfiniteFlightAPIManager:
     
         flights = response.get("result", {}).get("data", [])
     
-        # sort newest first using created timestamp
-        flights.sort(
-            key=lambda x: x.get("created") or "",
-            reverse=True
-        )
+        # Preserve IF API ordering (most recently completed/updated flight first);
+        # sorting by `created` pushes long-haul flights behind shorter flights started later.
     
         processed = []
     
