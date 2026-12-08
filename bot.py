@@ -225,13 +225,13 @@ class MyBot(commands.Bot):
             "cogs.available_aircraft_cog",
             "cogs.remove_assignment_cog",
             "cogs.stopped_flight_monitor",
-            "cogs.route_ready_notifications",
-            "cogs.pilot_reengagement_cog",
+            # [DISABLED-V3-LIMIT] "cogs.route_ready_notifications",
+            # [DISABLED-V3-LIMIT] "cogs.pilot_reengagement_cog",
             "cogs.takeoff_window_monitor",
             "cogs.potw_lotw_message",
             "cogs.activity_check",
             "cogs.checkride_tracker",
-            "cogs.christmas_operations",
+            # [DISABLED-V3-LIMIT] "cogs.christmas_operations",
             "cogs.events_announcement",
             "cogs.event_activity_checks",
             "cogs.event_claims",
@@ -264,13 +264,6 @@ class MyBot(commands.Bot):
             logging.info("Database connection pool established.")
 
         print("Database connection pool established.")
-
-        if self.if_live_manager is not None:
-            try:
-                await self.if_live_manager.fleet_service.hydrate_on_startup()
-                self.if_live_manager.fleet_service.start_coordinator()
-            except Exception:
-                logging.exception("Could not start IF Live Fleet coordinator on startup.")
 
         try:
             guild_id = int(os.getenv("GUILD_ID", "0") or 0)
@@ -369,7 +362,6 @@ if __name__ == '__main__':
     file_handler.setFormatter(formatter)
     root_logger.addHandler(file_handler)
 
-    # 2. Console / PM2 Stdout Handler (ensures `pm2 logs` captures all info/rate-limit telemetry)
     stdout_handler = logging.StreamHandler(sys.stdout)
     stdout_handler.setFormatter(formatter)
     root_logger.addHandler(stdout_handler)
