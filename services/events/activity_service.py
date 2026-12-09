@@ -248,11 +248,19 @@ class CoordinatorActivityService:
                 guild.id,
             )
             return []
+        excluded_role_ids = {
+            self.config.executive_role_id,
+            self.config.manager_role_id,
+        } - {0}
         return [
             member
             for member in coordinator_role.members
             if any(
                 role.id == self.config.staff_role_id
+                for role in getattr(member, "roles", ())
+            )
+            and not any(
+                role.id in excluded_role_ids
                 for role in getattr(member, "roles", ())
             )
         ]
@@ -264,7 +272,9 @@ class CoordinatorActivityService:
         respect_monday_window: bool = True,
     ) -> Dict:
         now = _as_utc(now or utc_now())
-        if respect_monday_window and now.weekday() == 0 and now.time() < time(11, 0):
+        if respect_monday_window and (
+            now.weekday() != 0 or now.time() < time(11, 0)
+        ):
             return {"status": "before_window"}
         current_monday = monday_of_week(now.date())
         week_start = current_monday - timedelta(days=7)
