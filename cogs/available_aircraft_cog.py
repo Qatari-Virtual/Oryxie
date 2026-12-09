@@ -264,11 +264,12 @@ def _queue_group(assigned_before):
 class AvailabilityView(discord.ui.View):
     """Public, paginated aircraft availability list."""
 
-    def __init__(self, cog, rows, failed_count=0, page=0):
+    def __init__(self, cog, rows, failed_count=0, page=0, stopped_rows=None):
         super().__init__(timeout=None)
 
         self.cog = cog
         self.rows = rows
+        self.stopped_rows = list(stopped_rows or [])
         self.failed_count = failed_count
         self.page = page
         self.pages = self._build_pages()
@@ -276,11 +277,21 @@ class AvailabilityView(discord.ui.View):
         self._update_buttons()
 
     def _build_pages(self):
+        pages = []
+        if self.stopped_rows:
+            stopped_sorted = sorted(
+                self.stopped_rows,
+                key=lambda item: str(item.get("registration", "")).upper(),
+            )
+            pages.extend(
+                ("stopped", stopped_sorted[start:start + PAGE_SIZE])
+                for start in range(0, len(stopped_sorted), PAGE_SIZE)
+            )
+
         grouped = {"green": [], "yellow": [], "red": []}
         for row in sorted(self.rows, key=lambda item: item[0].upper()):
             grouped[_queue_group(row[4])].append(row)
 
-        pages = []
         for group in ("green", "yellow", "red"):
             rows = grouped[group]
             pages.extend(
@@ -325,11 +336,13 @@ class AvailabilityView(discord.ui.View):
             self.pages[self.page] if self.pages else ("green", [])
         )
         page_colors = {
+            "stopped": discord.Color.orange(),
             "green": discord.Color.green(),
             "yellow": discord.Color.yellow(),
             "red": discord.Color.red(),
         }
         group_labels = {
+            "stopped": "🛑 Stopped Flights (Needs Pilot)",
             "green": "🟢 Ready now",
             "yellow": "🟡 1–2 assigned flights ahead",
             "red": "🔴 3 or more assigned flights ahead",
@@ -338,14 +351,10 @@ class AvailabilityView(discord.ui.View):
         embed = discord.Embed(
             title=f"Qatari Virtual · Aircraft Availability · {group_labels[page_group]}",
             description=(
-                "Public live-schedule snapshot. **Available** means the next "
-                "unassigned active route can be requested.\n"
-                "This command only checks schedules; it never assigns a flight.\n\n"
-                "Aircraft are grouped by queue status: green first, then yellow, "
-                "then red. Queue status counts assigned flights before the next "
-                "unassigned route; it is not a guaranteed waiting time.\n"
-                "Use **Refresh** to check updated availability."
-                "\n\nUse **Previous**, **Next**, or **Refresh** to browse the live list."
+                "Stopped flights (airborne / TOD holds) are shown first, followed by "
+                "**on-ground** aircraft with claimable routes. In-flight aircraft are excluded.\n\n"
+                "Ground aircraft are grouped by queue status: green first, then yellow, "
+                "then red. Use **Previous**, **Next**, or **Refresh** to browse."
             ),
             color=page_colors[page_group],
         )
@@ -359,6 +368,24 @@ class AvailabilityView(discord.ui.View):
                 ),
                 inline=False,
             )
+        elif page_group == "stopped":
+            for item in page_rows:
+                reg = item.get("registration", "Unknown")
+                model = item.get("model") or "Model unknown"
+                tod_label = "TOD Hold" if item.get("stopped_at_tod") else "Airborne"
+                disp = item.get("stopped_display_time") or "N/A"
+                callsign = item.get("callsign") or "No callsign"
+                route = item.get("route") or "No route"
+                pilot = item.get("pilot") or "Unknown"
+                embed.add_field(
+                    name=f"🛑 {reg} · {model}",
+                    value=(
+                        f"**Status:** Stopped in air ({tod_label}) · **{disp}**\n"
+                        f"**Flight:** `{callsign}` ({route})\n"
+                        f"**Last pilot:** {pilot}"
+                    ),
+                    inline=False,
+                )
         else:
             for row in page_rows:
                 registration, model, route, active_count, assigned_count = row
@@ -416,7 +443,7 @@ class AvailabilityView(discord.ui.View):
     async def _edit(self, interaction, page, force_refresh=False):
         await interaction.response.defer()
         try:
-            rows, failed_count = await self.cog.collect_availability(
+            rows, failed_count, stopped_rows = await self.cog.collect_availability(
                 force_refresh=force_refresh
             )
             updated_view = AvailabilityView(
@@ -424,6 +451,7 @@ class AvailabilityView(discord.ui.View):
                 rows,
                 failed_count=failed_count,
                 page=page,
+                stopped_rows=stopped_rows,
             )
             updated_view.page = min(
                 max(0, page),
@@ -623,6 +651,57 @@ class AvailableAircraftCog(commands.Cog):
                         "/available-aircraft; using cached snapshots where available"
                     )
 
+            live_snapshot = None
+            try:
+                live_snapshot = await manager.get_live_fleet(
+                    ORG_ID,
+                    pilot_id=TOKEN_OWNER_ID,
+                )
+            except Exception:
+                log.warning(
+                    "Could not fetch live fleet snapshot for /available-aircraft; "
+                    "falling back to unfiltered ground list",
+                    exc_info=True,
+                )
+
+            fleet_by_id = {
+                str(_get(ac, "id", "") or _get(ac, "aircraft_id", "")): ac
+                for ac in fleet
+            }
+
+            stopped_rows = []
+            parked_ids = None
+            if live_snapshot is not None:
+                parked_ids = {
+                    str(ac.aircraft_id)
+                    for ac in live_snapshot.get_parked_aircraft()
+                }
+                for ac in live_snapshot.get_stopped_aircraft():
+                    reg = str(getattr(ac, "registration", "") or "").strip().upper()
+                    if not reg or reg in RETIRED_REGISTRATIONS:
+                        continue
+                    fleet_ac = fleet_by_id.get(str(ac.aircraft_id))
+                    model = _aircraft_model(fleet_ac) if fleet_ac else ""
+                    sched = ac.active_schedule or {}
+                    callsign = sched.get("callsign") or ac.multiplayer_callsign or "No callsign"
+                    route = (
+                        f"{sched.get('origin_icao')} → {sched.get('destination_icao')}"
+                        if sched.get("origin_icao") and sched.get("destination_icao")
+                        else "No route"
+                    )
+                    pilot = ac.last_pilot_username or ac.last_pilot_id or "Unknown"
+                    stopped_rows.append(
+                        {
+                            "registration": reg,
+                            "model": model,
+                            "callsign": callsign,
+                            "route": route,
+                            "stopped_display_time": ac.stopped_display_time,
+                            "stopped_at_tod": bool(ac.stopped_at_tod),
+                            "pilot": pilot,
+                        }
+                    )
+
             rows = []
             failed_count = len(fleet) if refresh_failed else 0
             for aircraft in fleet:
@@ -630,6 +709,8 @@ class AvailableAircraftCog(commands.Cog):
                     _get(aircraft, "id", "")
                     or _get(aircraft, "aircraft_id", "")
                 )
+                if parked_ids is not None and aircraft_id not in parked_ids:
+                    continue
                 cached = self._schedule_cache.get(aircraft_id)
                 if not cached:
                     if not refresh_failed:
@@ -641,7 +722,7 @@ class AvailableAircraftCog(commands.Cog):
                     rows.append(row)
 
             rows.sort(key=lambda row: row[0].upper())
-            return rows, failed_count
+            return rows, failed_count, stopped_rows
 
     async def search_availability(self, query):
         if not ORG_ID:
@@ -727,6 +808,55 @@ class AvailableAircraftCog(commands.Cog):
                 aircraft_registration = str(
                     _get(aircraft, "registration", "Unknown") or "Unknown"
                 )
+                live_manager = getattr(self.bot, "if_live_manager", None)
+                if live_manager is not None and aircraft_registration.upper() not in RETIRED_REGISTRATIONS:
+                    try:
+                        live_snapshot = await live_manager.get_live_fleet(
+                            ORG_ID,
+                            pilot_id=TOKEN_OWNER_ID,
+                        )
+                        live_ac = live_snapshot.get(aircraft_registration)
+                        if live_ac is not None and live_ac.is_actively_flying:
+                            sched = live_ac.active_schedule or {}
+                            cs = sched.get("callsign") or live_ac.multiplayer_callsign or "Active flight"
+                            route_txt = (
+                                f" (`{sched.get('origin_icao')} → {sched.get('destination_icao')}`)"
+                                if sched.get("origin_icao") and sched.get("destination_icao")
+                                else ""
+                            )
+                            pilot_txt = live_ac.last_pilot_username or live_ac.last_pilot_id or "Unknown pilot"
+                            await interaction.followup.send(
+                                f"✈️ **{aircraft_registration}** is currently **in flight** "
+                                f"(`{cs}`{route_txt} · {pilot_txt}) and is not parked on the ground.",
+                                ephemeral=True,
+                            )
+                            return
+                        if live_ac is not None and live_ac.is_stopped:
+                            sched = live_ac.active_schedule or {}
+                            cs = sched.get("callsign") or live_ac.multiplayer_callsign or "No callsign"
+                            route_txt = (
+                                f" (`{sched.get('origin_icao')} → {sched.get('destination_icao')}`)"
+                                if sched.get("origin_icao") and sched.get("destination_icao")
+                                else ""
+                            )
+                            pilot_txt = live_ac.last_pilot_username or live_ac.last_pilot_id or "Unknown pilot"
+                            tod_label = "TOD Hold" if live_ac.stopped_at_tod else "Airborne"
+                            await interaction.followup.send(
+                                f"🛑 **{aircraft_registration}** is currently **stopped in the air** "
+                                f"({tod_label} · **{live_ac.stopped_display_time}**)\n"
+                                f"**Flight:** `{cs}`{route_txt} · **Last pilot:** {pilot_txt}",
+                                ephemeral=True,
+                            )
+                            return
+                    except Exception:
+                        log.debug(
+                            "Could not check live state for registration search %s",
+                            aircraft_registration,
+                            exc_info=True,
+                        )
+                aircraft_registration = str(
+                    _get(aircraft, "registration", "Unknown") or "Unknown"
+                )
                 if row is None:
                     if aircraft_registration.upper() in RETIRED_REGISTRATIONS:
                         await interaction.followup.send(
@@ -751,13 +881,16 @@ class AvailableAircraftCog(commands.Cog):
                 )
                 return
 
-            rows, failed_count = await self.collect_availability()
+            rows, failed_count, stopped_rows = await self.collect_availability()
 
             view = AvailabilityView(
                 self,
                 rows,
                 failed_count,
+                stopped_rows=stopped_rows,
             )
+
+
 
             await interaction.followup.send(
                 embed=view.make_embed(),

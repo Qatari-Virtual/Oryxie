@@ -2,6 +2,7 @@
 import discord
 from discord.ext import commands
 import os
+import sys
 import asyncio
 from dotenv import load_dotenv
 import logging
@@ -21,6 +22,7 @@ from database.va_data_model import RankModel, AircraftModel, MultiplierModel
 from api.manager import InfiniteFlightAPIManager
 from api.crewcenter_manager import CrewCenterAPIManager
 from api.if_live_manager import IFLiveManager
+from api.oryxgate_manager import OryxGateManager
 from database.if_live_tokens_model import IFLiveTokensModel
 from database.stopped_flight_model import StoppedFlightModel
 from database.reengagement_model import ReengagementModel
@@ -83,6 +85,7 @@ class MyBot(commands.Bot):
         self.if_api_manager: InfiniteFlightAPIManager = None
         self.cc_api_manager: CrewCenterAPIManager = None
         self.if_live_manager: IFLiveManager = None
+        self.oryxgate_manager: OryxGateManager = None
         self.if_live_tokens_model: IFLiveTokensModel = None
         self.aircraft_name_map = {}
         self.livery_name_map = {}
@@ -180,6 +183,29 @@ class MyBot(commands.Bot):
             self.if_live_tokens_model = None
             aircraft_data = None
 
+        # --- Initialize OryxGate Manager (SAFE STARTUP) ---
+        try:
+            self.oryxgate_manager = OryxGateManager(self)
+            logging.info(
+                "[ORYXGATE-DEBUG] Startup init: base_url=%s is_configured=%s token_len=%s",
+                self.oryxgate_manager.base_url,
+                self.oryxgate_manager.is_configured,
+                len(self.oryxgate_manager.api_token),
+            )
+            if self.oryxgate_manager.is_configured:
+                await self.oryxgate_manager.connect()
+                try:
+                    health_payload = await self.oryxgate_manager.get_health()
+                    logging.info("[ORYXGATE-DEBUG] Startup /health OK: %s", health_payload)
+                    print("OryxGate Manager initialized and healthy.")
+                except Exception as health_err:
+                    logging.warning("OryxGate health check failed at startup (continuing): %s", health_err)
+            else:
+                logging.warning("ORYXGATE_API_TOKEN is not configured; OryxGate live fleet routing disabled.")
+        except Exception as e:
+            logging.warning("Failed to initialize OryxGate Manager (continuing): %s", e)
+            self.oryxgate_manager = None
+
         if aircraft_data and aircraft_data.get('result'):
             self.aircraft_name_map = {
                 aircraft['id']: aircraft['name']
@@ -224,18 +250,19 @@ class MyBot(commands.Bot):
             "cogs.available_aircraft_cog",
             "cogs.remove_assignment_cog",
             "cogs.stopped_flight_monitor",
-            "cogs.route_ready_notifications",
-            "cogs.pilot_reengagement_cog",
+            # [DISABLED-V3-LIMIT] "cogs.route_ready_notifications",
+            # [DISABLED-V3-LIMIT] "cogs.pilot_reengagement_cog",
             "cogs.takeoff_window_monitor",
             "cogs.potw_lotw_message",
             "cogs.activity_check",
             "cogs.checkride_tracker",
-            "cogs.christmas_operations",
+            # [DISABLED-V3-LIMIT] "cogs.christmas_operations",
             "cogs.events_announcement",
             "cogs.event_activity_checks",
             "cogs.event_claims",
             "cogs.event_management",
             "cogs.featured_routes",
+            "cogs.oryxgate_test_cog",
         )
         loaded_extensions = []
         for extension in extensions:
@@ -327,6 +354,9 @@ class MyBot(commands.Bot):
         if self.if_live_manager:
             await self.if_live_manager.close()
 
+        if self.oryxgate_manager:
+            await self.oryxgate_manager.close()
+
 async def start_bot():
     """
     Function to create and run the bot.
@@ -360,6 +390,10 @@ if __name__ == '__main__':
     )
     file_handler.setFormatter(formatter)
     root_logger.addHandler(file_handler)
+
+    stdout_handler = logging.StreamHandler(sys.stdout)
+    stdout_handler.setFormatter(formatter)
+    root_logger.addHandler(stdout_handler)
 
     # Silence noisy libraries
     logging.getLogger('httpx').setLevel(logging.WARNING)

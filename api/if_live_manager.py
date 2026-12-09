@@ -744,7 +744,8 @@ class IFLiveManager:
         if getattr(self, "_fleet_service", None) is None:
             from api.live_fleet_state import LiveFleetService
             v2_api = getattr(self.bot, "if_api_manager", None)
-            self._fleet_service = LiveFleetService(self, v2_api=v2_api)
+            oryxgate_manager = getattr(self.bot, "oryxgate_manager", None)
+            self._fleet_service = LiveFleetService(self, v2_api=v2_api, oryxgate_manager=oryxgate_manager)
         return self._fleet_service
 
     async def get_live_fleet(self, organization_id: str | None = None, force_refresh: bool = False, pilot_id: int = 1):
