@@ -299,6 +299,7 @@ class FeaturedRoutesModel:
                             flt
                             for flt in flight_numbers
                             if flt.startswith(self.MAINLINE_CODE)
+                            and "CLASSIC" not in flt
                         ),
                         None,
                     )

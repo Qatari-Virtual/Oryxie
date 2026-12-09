@@ -70,9 +70,18 @@ def build_featured_routes_embeds(
 ) -> List[discord.Embed]:
     airports_display = ", ".join(f"`{code}`" for code in selection.airports) or "Unknown"
     base_title = f"Featured Routes · {selection.feature_date.isoformat()}"
+    valid_until = datetime.combine(
+        selection.feature_date + timedelta(days=1),
+        time(hour=18, minute=0),
+        tzinfo=timezone.utc,
+    )
+    valid_ts = int(valid_until.timestamp())
     description = (
         f"**Airports:** {airports_display}\n"
-        f"**Date (UTC):** {selection.feature_date.isoformat()}"
+        f"**Date (UTC):** {selection.feature_date.isoformat()}\n\n"
+        f"✈️ **Qatar Airways Mainline** routes earn a **2x** multiplier, "
+        f"and **Codeshare** routes earn a **1.5x** multiplier.\n"
+        f"🕒 Valid for takeoff until <t:{valid_ts}:F> (<t:{valid_ts}:R>) in your local time."
     )
     footer_text = f"FRDATE={selection.feature_date.isoformat()}"
 
@@ -156,17 +165,50 @@ def build_featured_routes_embeds(
     return embeds
 
 
-def _expand_dispatch_options(
-    routes: List[FeaturedRoute],
-) -> List[Tuple[FeaturedRoute, Optional[str]]]:
-    expanded: List[Tuple[FeaturedRoute, Optional[str]]] = []
-    for route in routes:
-        if route.aircraft_icaos:
-            for aircraft_icao in route.aircraft_icaos:
-                expanded.append((route, aircraft_icao))
-        else:
-            expanded.append((route, None))
-    return expanded
+class FeaturedRouteAircraftSelectView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "FeaturedRoutesCog",
+        route: FeaturedRoute,
+    ):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.route = route
+        options = [
+            discord.SelectOption(
+                label=aircraft_icao[:100],
+                description=f"{route.airline_code} {route.flight_number} · {route.origin_icao} → {route.destination_icao}"[:100],
+                value=aircraft_icao,
+            )
+            for aircraft_icao in route.aircraft_icaos[:25]
+        ]
+        select = discord.ui.Select(
+            placeholder="Select aircraft to dispatch",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+        select.callback = self._aircraft_selected
+        self.add_item(select)
+
+    async def _aircraft_selected(self, interaction: discord.Interaction) -> None:
+        if not await _defer_ephemeral(interaction):
+            return
+        try:
+            aircraft_icao = interaction.data["values"][0]
+        except (KeyError, IndexError, TypeError):
+            await interaction.followup.send(
+                "That aircraft selection is invalid. Please open Dispatch again.",
+                ephemeral=True,
+            )
+            return
+        try:
+            await self.cog._send_route_links(interaction, self.route, aircraft_icao)
+        except discord.HTTPException:
+            logger.warning(
+                "Could not complete Feature Routes aircraft selection.",
+                exc_info=True,
+            )
 
 
 class FeaturedRouteSelectView(discord.ui.View):
@@ -181,23 +223,21 @@ class FeaturedRouteSelectView(discord.ui.View):
         self.cog = cog
         self.feature_date = feature_date
         self.routes = routes
-        self.options_list = _expand_dispatch_options(routes)
         self.page = page
-        self.page_count = max(1, math.ceil(len(self.options_list) / ROUTES_PER_PAGE))
+        self.page_count = max(1, math.ceil(len(self.routes) / ROUTES_PER_PAGE))
         self._add_page_items()
 
     def _add_page_items(self) -> None:
         start = self.page * ROUTES_PER_PAGE
-        page_items = self.options_list[start : start + ROUTES_PER_PAGE]
+        page_items = self.routes[start : start + ROUTES_PER_PAGE]
         options = []
-        for index, (route, aircraft_icao) in enumerate(page_items, start=start):
+        for index, route in enumerate(page_items, start=start):
             label = (
                 f"{route.airline_code} {route.flight_number} · "
                 f"{route.origin_icao}-{route.destination_icao}"
             )[:100]
             aircraft_label = (
-                aircraft_icao
-                or (", ".join(route.aircraft_names) if route.aircraft_names else None)
+                ", ".join(route.aircraft_icaos or route.aircraft_names)
                 or "Aircraft unavailable"
             )
             description = (
@@ -245,7 +285,7 @@ class FeaturedRouteSelectView(discord.ui.View):
             return
         try:
             selected_index = int(interaction.data["values"][0])
-            route, aircraft_icao = self.options_list[selected_index]
+            route = self.routes[selected_index]
         except (KeyError, IndexError, TypeError, ValueError):
             await interaction.followup.send(
                 "That route selection is invalid. Please open Dispatch again.",
@@ -253,6 +293,16 @@ class FeaturedRouteSelectView(discord.ui.View):
             )
             return
 
+        if len(route.aircraft_icaos) > 1:
+            await interaction.followup.send(
+                f"Select an aircraft for **{route.airline_code} {route.flight_number}** "
+                f"({route.origin_icao} → {route.destination_icao}):",
+                view=FeaturedRouteAircraftSelectView(self.cog, route),
+                ephemeral=True,
+            )
+            return
+
+        aircraft_icao = route.aircraft_icaos[0] if route.aircraft_icaos else None
         try:
             await self.cog._send_route_links(interaction, route, aircraft_icao)
         except discord.HTTPException:
