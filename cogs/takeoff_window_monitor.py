@@ -443,7 +443,7 @@ class TakeoffWindowMonitor(commands.Cog):
         active_tracked_schedule_ids = set()
         now = _utcnow()
 
-        async with await manager.get_client(TOKEN_OWNER_ID) as client:
+        if fleet_snapshot:
             for ac in fleet_snapshot:
                 # Use live_fleet_state as the single source of truth for parked status
                 if not getattr(ac, "is_parked", False):
@@ -460,6 +460,10 @@ class TakeoffWindowMonitor(commands.Cog):
                     if _status(sch) not in UNAVAILABLE_STATUSES
                 ]
                 if not active_schedules:
+                    active_sched = getattr(ac, "active_schedule", None)
+                    if active_sched:
+                        active_schedules = [active_sched]
+                if not active_schedules:
                     continue
 
                 # The first active schedule is the leg currently waiting to depart
@@ -470,6 +474,10 @@ class TakeoffWindowMonitor(commands.Cog):
 
                 crew = _crew_members(first_leg)
                 crew_ids = list(dict.fromkeys(filter(None, map(_crew_user_id, crew))))
+                if not crew_ids:
+                    last_pilot_id = str(getattr(ac, "last_pilot_id", "") or "").strip()
+                    if last_pilot_id:
+                        crew_ids = [last_pilot_id]
                 if not crew_ids:
                     continue
 
@@ -578,32 +586,34 @@ class TakeoffWindowMonitor(commands.Cog):
                     failed_unassign = []
 
                     if removable_ids:
-                        for if_user_id in removable_ids:
-                            try:
-                                await client.remove_crew(schedule_id, if_user_id)
-                                log.info(
-                                    "Unassigned crew %s from %s schedule %s after %dh takeoff limit expired",
-                                    if_user_id, registration, schedule_id, limit_hours
-                                )
-                                d, f = await self._send_unassign_dm(
-                                    registration,
-                                    callsign,
-                                    origin_icao,
-                                    destination_icao,
-                                    parked_icao,
-                                    limit_hours,
-                                    if_user_id,
-                                )
-                                if d:
-                                    delivered_unassign.append(d)
-                                if f:
-                                    failed_unassign.append(f)
-                            except Exception:
-                                log.exception(
-                                    "Could not remove crew %s from schedule %s on %s",
-                                    if_user_id, schedule_id, registration
-                                )
-                                failed_unassign.append(f"IF user `{if_user_id}`: removal call failed.")
+                        async with await manager.get_client(TOKEN_OWNER_ID) as client:
+                            for if_user_id in removable_ids:
+                                try:
+                                    await client.remove_crew(schedule_id, if_user_id)
+                                    log.info(
+                                        "Unassigned crew %s from %s schedule %s after %dh takeoff limit expired",
+                                        if_user_id, registration, schedule_id, limit_hours
+                                    )
+                                    d, f = await self._send_unassign_dm(
+                                        registration,
+                                        callsign,
+                                        origin_icao,
+                                        destination_icao,
+                                        parked_icao,
+                                        limit_hours,
+                                        if_user_id,
+                                    )
+                                    if d:
+                                        delivered_unassign.append(d)
+                                    if f:
+                                        failed_unassign.append(f)
+                                except Exception:
+                                    log.exception(
+                                        "Could not remove crew %s from schedule %s on %s",
+                                        if_user_id, schedule_id, registration
+                                    )
+                                    failed_unassign.append(f"IF user `{if_user_id}`: removal call failed.")
+
 
                     state["unassigned"] = 1
                     state["unassigned_at"] = now

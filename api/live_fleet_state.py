@@ -449,13 +449,105 @@ class LiveFleetSnapshot:
             for ac in self.aircraft_by_id.values()
         }
 
+    @classmethod
+    def from_oryxgate_payload(
+        cls,
+        payload: Dict[str, Any],
+        *,
+        organization_id: str = "",
+        refetch_count: int = 0,
+    ) -> "LiveFleetSnapshot":
+        """Build a LiveFleetSnapshot from an OryxGate GET /api/v1/fleet/live response."""
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+        aircraft_items = data.get("aircraft") or []
+
+        aircraft_by_id: Dict[str, LiveAircraftState] = {}
+        aircraft_by_reg: Dict[str, LiveAircraftState] = {}
+        schedules_by_aircraft: Dict[str, List[Any]] = {}
+        all_schedules: List[Any] = []
+
+        for item in aircraft_items:
+            if not isinstance(item, dict):
+                continue
+            ac_id = str(item.get("aircraft_id") or "").strip()
+            reg = str(item.get("registration") or "Unknown").strip().upper()
+            if not ac_id:
+                continue
+
+            state_str = str(item.get("state") or "").strip().upper()
+            is_on_ground = bool(item.get("is_on_ground", state_str == "ON_GROUND"))
+            is_stopped = bool(item.get("is_stopped", state_str == "STOPPED"))
+            is_actively_flying = bool(item.get("is_actively_flying", state_str == "IN_FLIGHT"))
+            is_parked = bool(state_str == "ON_GROUND" or (is_on_ground and not is_stopped and not is_actively_flying))
+
+            telemetry = item.get("telemetry") if isinstance(item.get("telemetry"), dict) else {}
+            multiplayer = item.get("multiplayer") if isinstance(item.get("multiplayer"), dict) else {}
+            pilot = item.get("pilot") if isinstance(item.get("pilot"), dict) else {}
+            active_schedule = item.get("active_schedule") if isinstance(item.get("active_schedule"), dict) else None
+            ac_schedules = [active_schedule] if active_schedule else []
+
+            if is_stopped:
+                persistence_state = int(AircraftPersistenceState.STOPPED)
+            elif is_actively_flying:
+                persistence_state = int(AircraftPersistenceState.IN_FLIGHT)
+            else:
+                persistence_state = int(AircraftPersistenceState.ON_GROUND)
+
+            ac_state = LiveAircraftState(
+                aircraft_id=ac_id,
+                content_aircraft_id=str(item.get("livery_content_id") or ""),
+                registration=reg,
+                organization_id=organization_id,
+                status=0,
+                is_on_ground=is_on_ground,
+                latitude=float(telemetry.get("latitude") or 0.0),
+                longitude=float(telemetry.get("longitude") or 0.0),
+                altitude=float(telemetry.get("altitude") or 0.0),
+                speed=float(telemetry.get("ground_speed") or 0.0),
+                heading=float(telemetry.get("heading") or 0.0),
+                vertical_speed=float(telemetry.get("vertical_speed") or 0.0),
+                persistence_state=persistence_state,
+                is_in_multiplayer=bool(multiplayer.get("is_in_multiplayer", False)),
+                v2_flight_id=multiplayer.get("flight_id"),
+                multiplayer_session_name=multiplayer.get("session_name"),
+                multiplayer_callsign=multiplayer.get("callsign"),
+                is_stopped=is_stopped,
+                is_actively_flying=is_actively_flying,
+                is_parked=is_parked,
+                stopped_since=parse_utc(item.get("stopped_since")),
+                stopped_at_tod=bool(item.get("stopped_at_tod", False)),
+                last_pilot_id=str(pilot["user_id"]) if pilot.get("user_id") else None,
+                last_pilot_username=str(pilot["username"]) if pilot.get("username") else None,
+                schedules=ac_schedules,
+                active_schedule=active_schedule,
+                has_active_routes=bool(active_schedule),
+            )
+            aircraft_by_id[ac_id] = ac_state
+            aircraft_by_reg[reg] = ac_state
+            if ac_schedules:
+                schedules_by_aircraft[ac_id] = ac_schedules
+                all_schedules.extend(ac_schedules)
+
+        return cls(
+            aircraft_by_id=aircraft_by_id,
+            aircraft_by_reg=aircraft_by_reg,
+            fleet_list=list(aircraft_by_id.values()),
+            all_schedules=all_schedules,
+            schedules_by_aircraft=schedules_by_aircraft,
+            timestamp=parse_utc(meta.get("timestamp")) or utcnow(),
+            refetch_count=refetch_count,
+            cache_age_seconds=float(meta.get("cache_age_seconds") or 0.0),
+        )
+
 
 class LiveFleetService:
     """Service that caches and consolidates v3 organization fleet and v2 multiplayer state."""
 
-    def __init__(self, v3_manager, v2_api=None):
+    def __init__(self, v3_manager, v2_api=None, oryxgate_manager=None):
         self.v3_manager = v3_manager
         self.v2_api = v2_api
+        self.oryxgate_manager = oryxgate_manager
 
         # Cache entries
         self._fleet_list: Optional[List[IFAircraft]] = None
@@ -1015,10 +1107,16 @@ class LiveFleetService:
         if not org_id:
             raise ValueError("IF_ORGANIZATION_ID is not configured.")
 
-        # Check snapshot cache (TTL matching individual position freshness)
+        # Check snapshot cache (TTL matching OryxGate or individual position freshness)
+        use_oryxgate = (
+            self.oryxgate_manager is not None
+            and getattr(self.oryxgate_manager, "is_configured", False)
+        )
+        snapshot_ttl = TTL_FLIGHTS_SECONDS if use_oryxgate else TTL_AIRCRAFT_POSITIONS
+
         if not force_refresh and self._cached_snapshot is not None:
             cache_age = now - self._snapshot_created_at
-            if cache_age < TTL_AIRCRAFT_POSITIONS:
+            if cache_age < snapshot_ttl:
                 self.cache_hits += 1
                 self._cached_snapshot.cache_age_seconds = cache_age
                 return self._cached_snapshot
@@ -1027,10 +1125,23 @@ class LiveFleetService:
             # Double check after acquiring lock
             if not force_refresh and self._cached_snapshot is not None:
                 cache_age = time.monotonic() - self._snapshot_created_at
-                if cache_age < TTL_AIRCRAFT_POSITIONS:
+                if cache_age < snapshot_ttl:
                     self.cache_hits += 1
                     self._cached_snapshot.cache_age_seconds = cache_age
                     return self._cached_snapshot
+
+            if use_oryxgate:
+                payload = await self.oryxgate_manager.get_live_fleet()
+                self.refetch_count += 1
+                self.last_refetch_time = utcnow()
+                self._snapshot_created_at = time.monotonic()
+                snapshot = LiveFleetSnapshot.from_oryxgate_payload(
+                    payload,
+                    organization_id=org_id,
+                    refetch_count=self.refetch_count,
+                )
+                self._cached_snapshot = snapshot
+                return snapshot
 
             async with await self.v3_manager.get_client(pilot_id) as client:
                 fleet = await self._get_fleet_list(client, org_id, force=force_refresh)

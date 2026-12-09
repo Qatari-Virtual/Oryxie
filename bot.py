@@ -22,6 +22,7 @@ from database.va_data_model import RankModel, AircraftModel, MultiplierModel
 from api.manager import InfiniteFlightAPIManager
 from api.crewcenter_manager import CrewCenterAPIManager
 from api.if_live_manager import IFLiveManager
+from api.oryxgate_manager import OryxGateManager
 from database.if_live_tokens_model import IFLiveTokensModel
 from database.stopped_flight_model import StoppedFlightModel
 from database.reengagement_model import ReengagementModel
@@ -84,6 +85,7 @@ class MyBot(commands.Bot):
         self.if_api_manager: InfiniteFlightAPIManager = None
         self.cc_api_manager: CrewCenterAPIManager = None
         self.if_live_manager: IFLiveManager = None
+        self.oryxgate_manager: OryxGateManager = None
         self.if_live_tokens_model: IFLiveTokensModel = None
         self.aircraft_name_map = {}
         self.livery_name_map = {}
@@ -180,6 +182,22 @@ class MyBot(commands.Bot):
             self.if_live_manager = None
             self.if_live_tokens_model = None
             aircraft_data = None
+
+        # --- Initialize OryxGate Manager (SAFE STARTUP) ---
+        try:
+            self.oryxgate_manager = OryxGateManager(self)
+            if self.oryxgate_manager.is_configured:
+                await self.oryxgate_manager.connect()
+                try:
+                    await self.oryxgate_manager.get_health()
+                    print("OryxGate Manager initialized and healthy.")
+                except Exception as health_err:
+                    logging.warning("OryxGate health check failed at startup (continuing): %s", health_err)
+            else:
+                logging.warning("ORYXGATE_API_TOKEN is not configured; OryxGate live fleet routing disabled.")
+        except Exception as e:
+            logging.warning("Failed to initialize OryxGate Manager (continuing): %s", e)
+            self.oryxgate_manager = None
 
         if aircraft_data and aircraft_data.get('result'):
             self.aircraft_name_map = {
@@ -327,6 +345,9 @@ class MyBot(commands.Bot):
 
         if self.if_live_manager:
             await self.if_live_manager.close()
+
+        if self.oryxgate_manager:
+            await self.oryxgate_manager.close()
 
 async def start_bot():
     """
