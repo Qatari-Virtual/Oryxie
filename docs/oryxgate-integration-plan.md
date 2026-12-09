@@ -120,3 +120,6 @@ Update `/available-aircraft` (`AvailabilityView`) so pilots see:
     - Following pages show `ON_GROUND` aircraft only with `green`/`yellow`/`red` booking availability; `IN_FLIGHT` aircraft are excluded from the list.
     - `/available-aircraft registration:<reg>` checks live state and explicitly reports when the aircraft is currently **in flight** or **stopped in the air**.
   - Verification: `py_compile` + `AvailabilityView` smoke test passed (`AVAIL_OK ['stopped', 'green']`).
+- **2026-12-09 (Test Cog & PM2 Debug Logging):**
+  - Added `"cogs.oryxgate_test_cog"` to `extensions` in `bot.py` and added `[ORYXGATE-DEBUG]` `INFO`-level startup diagnostics in `bot.py` (`setup_hook`).
+  - Added extensive `[ORYXGATE-DEBUG]` `INFO`/`WARNING`/`EXCEPTION` logging in `cogs/oryxgate_test_cog.py` (`_log_runtime_wiring`, `_log_payload_summary`, command invocation/timing/error logs) so OryxGate connectivity, token configuration, `LiveFleetService` wiring, and raw/interpreted fleet counts are visible in PM2 logs.

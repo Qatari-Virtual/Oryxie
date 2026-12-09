@@ -5,6 +5,8 @@ from __future__ import annotations
 import io
 import json
 import logging
+import time
+from collections import Counter
 from typing import Any, Dict, List
 
 import discord
@@ -141,6 +143,109 @@ class OryxGateTestCog(commands.Cog):
 
     def _get_manager(self) -> OryxGateManager | None:
         return getattr(self.bot, "oryxgate_manager", None)
+
+    def _log_runtime_wiring(self, context: str) -> None:
+        """Log OryxGate and LiveFleetService wiring details at INFO level for PM2 visibility."""
+        manager = self._get_manager()
+        if manager is None:
+            log.warning("[ORYXGATE-DEBUG] (%s) bot.oryxgate_manager is None", context)
+        else:
+            session = getattr(manager, "_session", None)
+            session_state = "none" if session is None else ("closed" if session.closed else "open")
+            log.info(
+                "[ORYXGATE-DEBUG] (%s) manager=%s base_url=%s is_configured=%s token_len=%s session=%s",
+                context,
+                type(manager).__name__,
+                getattr(manager, "base_url", None),
+                getattr(manager, "is_configured", None),
+                len(getattr(manager, "api_token", "") or ""),
+                session_state,
+            )
+
+        if_live = getattr(self.bot, "if_live_manager", None)
+        if if_live is None:
+            log.warning("[ORYXGATE-DEBUG] (%s) bot.if_live_manager is None", context)
+            return
+
+        fleet_svc = getattr(if_live, "_fleet_service", None)
+        if fleet_svc is None:
+            log.info(
+                "[ORYXGATE-DEBUG] (%s) if_live_manager present; _fleet_service not instantiated yet",
+                context,
+            )
+            return
+
+        svc_og = getattr(fleet_svc, "oryxgate_manager", None)
+        log.info(
+            "[ORYXGATE-DEBUG] (%s) fleet_service.oryxgate_manager=%s is_configured=%s cached_snapshot=%s",
+            context,
+            type(svc_og).__name__ if svc_og is not None else None,
+            getattr(svc_og, "is_configured", None) if svc_og is not None else None,
+            getattr(fleet_svc, "_cached_snapshot", None) is not None,
+        )
+
+    def _log_payload_summary(self, endpoint: str, payload: Dict[str, Any], elapsed_ms: float) -> None:
+        """Log a detailed summary of the OryxGate response payload for PM2 debugging."""
+        meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        log.info(
+            "[ORYXGATE-DEBUG] Response endpoint=%s elapsed_ms=%.1f success=%s top_keys=%s data_keys=%s meta={cached=%s, age=%s, req_id=%s, ts=%s}",
+            endpoint,
+            elapsed_ms,
+            payload.get("success"),
+            list(payload.keys()),
+            list(data.keys()),
+            meta.get("cached"),
+            meta.get("cache_age_seconds"),
+            meta.get("request_id"),
+            meta.get("timestamp"),
+        )
+
+        if endpoint == "health":
+            log.info(
+                "[ORYXGATE-DEBUG] Health detail: status=%s uptime=%s upstream=%s",
+                data.get("status") or payload.get("status"),
+                data.get("uptime_seconds") or data.get("uptime"),
+                data.get("upstream_status"),
+            )
+        elif endpoint.startswith("fleet_live"):
+            raw_aircraft = data.get("aircraft") or []
+            raw_states = Counter(
+                str(item.get("state") or "MISSING").strip().upper()
+                for item in raw_aircraft
+                if isinstance(item, dict)
+            )
+            snap = LiveFleetSnapshot.from_oryxgate_payload(payload)
+            in_flight = snap.get_active_flights()
+            parked = snap.get_parked_aircraft()
+            stopped = snap.get_stopped_aircraft()
+            log.info(
+                "[ORYXGATE-DEBUG] LiveFleet summary: raw_count=%d raw_states=%s snapshot_total=%d in_flight=%d parked=%d stopped=%d",
+                len(raw_aircraft),
+                dict(raw_states),
+                len(snap),
+                len(in_flight),
+                len(parked),
+                len(stopped),
+            )
+            if stopped:
+                log.info(
+                    "[ORYXGATE-DEBUG] Stopped regs: %s",
+                    [f"{ac.registration}(tod={ac.stopped_at_tod},since={ac.stopped_since})" for ac in stopped],
+                )
+            if in_flight:
+                log.info(
+                    "[ORYXGATE-DEBUG] In-flight regs: %s",
+                    [ac.registration for ac in in_flight],
+                )
+        elif endpoint == "fleet_stopped":
+            stopped_list = data.get("stopped_aircraft") or []
+            log.info(
+                "[ORYXGATE-DEBUG] StoppedFleet summary: count=%s len=%d regs=%s",
+                data.get("count"),
+                len(stopped_list),
+                [item.get("registration") for item in stopped_list if isinstance(item, dict)],
+            )
 
     async def _fetch_endpoint(self, manager: OryxGateManager, endpoint: str) -> Dict[str, Any]:
         if endpoint == "health":
@@ -303,23 +408,52 @@ class OryxGateTestCog(commands.Cog):
         endpoint: app_commands.Choice[str],
         mode: app_commands.Choice[str],
     ) -> None:
+        log.info(
+            "[ORYXGATE-DEBUG] /oryxgate-test invoked by user=%s (%s) guild=%s channel=%s endpoint=%s mode=%s",
+            interaction.user,
+            interaction.user.id,
+            interaction.guild_id,
+            interaction.channel_id,
+            endpoint.value,
+            mode.value,
+        )
         await interaction.response.defer(ephemeral=False, thinking=True)
+        self._log_runtime_wiring(f"cmd:{endpoint.value}")
 
         manager = self._get_manager()
         if manager is None:
+            log.warning("[ORYXGATE-DEBUG] Aborting /oryxgate-test: bot.oryxgate_manager is None")
             await interaction.followup.send("❌ `oryxgate_manager` is not initialized on this bot.", ephemeral=False)
             return
 
         if endpoint.value != "health" and not manager.is_configured:
+            log.warning(
+                "[ORYXGATE-DEBUG] Aborting /oryxgate-test: ORYXGATE_API_TOKEN missing (base_url=%s)",
+                manager.base_url,
+            )
             await interaction.followup.send(
                 "❌ `ORYXGATE_API_TOKEN` is not set in `.env`. Add it and restart the bot.",
                 ephemeral=False,
             )
             return
 
+        started = time.monotonic()
         try:
+            log.info("[ORYXGATE-DEBUG] Calling manager for endpoint=%s ...", endpoint.value)
             payload = await self._fetch_endpoint(manager, endpoint.value)
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            self._log_payload_summary(endpoint.value, payload, elapsed_ms)
         except OryxGateError as exc:
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            log.warning(
+                "[ORYXGATE-DEBUG] OryxGateError on endpoint=%s elapsed_ms=%.1f status=%s code=%s request_id=%s err=%s",
+                endpoint.value,
+                elapsed_ms,
+                exc.status_code,
+                exc.code,
+                exc.request_id,
+                exc,
+            )
             await interaction.followup.send(
                 f"❌ **OryxGate Error** (`{exc.code or 'ERROR'}`, status `{exc.status_code}`"
                 f"{f', req `{exc.request_id}`' if exc.request_id else ''}):\n{exc}",
@@ -327,7 +461,12 @@ class OryxGateTestCog(commands.Cog):
             )
             return
         except Exception as exc:
-            log.exception("Unexpected error calling OryxGate test endpoint %s", endpoint.value)
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            log.exception(
+                "[ORYXGATE-DEBUG] Unexpected error on endpoint=%s elapsed_ms=%.1f",
+                endpoint.value,
+                elapsed_ms,
+            )
             await interaction.followup.send(f"❌ Unexpected error: `{exc}`", ephemeral=False)
             return
 
@@ -339,6 +478,11 @@ class OryxGateTestCog(commands.Cog):
                 f"cached=`{meta.get('cached')}` · age=`{meta.get('cache_age_seconds')}s` · req=`{meta.get('request_id')}`"
             )
             chunks = _chunk_text(formatted, RAW_CHUNK_LIMIT)
+            log.info(
+                "[ORYXGATE-DEBUG] Sending raw response: bytes=%d chunks=%d",
+                len(formatted),
+                len(chunks),
+            )
             if len(chunks) == 1:
                 await interaction.followup.send(f"{header}\n```json\n{chunks[0]}\n```", ephemeral=False)
             else:
@@ -353,7 +497,14 @@ class OryxGateTestCog(commands.Cog):
                 )
             return
 
-        embeds = self._interpret_response(endpoint.value, payload)
+        try:
+            embeds = self._interpret_response(endpoint.value, payload)
+        except Exception as exc:
+            log.exception("[ORYXGATE-DEBUG] Interpreter failed for endpoint=%s", endpoint.value)
+            await interaction.followup.send(f"❌ Interpreter error: `{exc}`", ephemeral=False)
+            return
+
+        log.info("[ORYXGATE-DEBUG] Sending interpreted response: embed_pages=%d", len(embeds))
         if len(embeds) == 1:
             await interaction.followup.send(embed=embeds[0], ephemeral=False)
         else:
@@ -362,4 +513,6 @@ class OryxGateTestCog(commands.Cog):
 
 
 async def setup(bot: commands.Bot) -> None:
-    await bot.add_cog(OryxGateTestCog(bot))
+    cog = OryxGateTestCog(bot)
+    cog._log_runtime_wiring("cog_load")
+    await bot.add_cog(cog)

@@ -186,10 +186,17 @@ class MyBot(commands.Bot):
         # --- Initialize OryxGate Manager (SAFE STARTUP) ---
         try:
             self.oryxgate_manager = OryxGateManager(self)
+            logging.info(
+                "[ORYXGATE-DEBUG] Startup init: base_url=%s is_configured=%s token_len=%s",
+                self.oryxgate_manager.base_url,
+                self.oryxgate_manager.is_configured,
+                len(self.oryxgate_manager.api_token),
+            )
             if self.oryxgate_manager.is_configured:
                 await self.oryxgate_manager.connect()
                 try:
-                    await self.oryxgate_manager.get_health()
+                    health_payload = await self.oryxgate_manager.get_health()
+                    logging.info("[ORYXGATE-DEBUG] Startup /health OK: %s", health_payload)
                     print("OryxGate Manager initialized and healthy.")
                 except Exception as health_err:
                     logging.warning("OryxGate health check failed at startup (continuing): %s", health_err)
@@ -255,6 +262,7 @@ class MyBot(commands.Bot):
             "cogs.event_claims",
             "cogs.event_management",
             "cogs.featured_routes",
+            "cogs.oryxgate_test_cog",
         )
         loaded_extensions = []
         for extension in extensions:
