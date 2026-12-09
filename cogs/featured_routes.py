@@ -1,22 +1,27 @@
 import logging
 import math
 import re
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import List, Optional, Tuple
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from cogs.featured_routes_config import (
-    FEATURED_ROUTES_CHANNEL_ID,
-    FEATURED_ROUTES_STAFF_ROLE_IDS,
-)
-from database.featured_routes import (
+from database.featured_routes_model import (
     FeatureRouteSelection,
     FeaturedRoute,
     FeaturedRoutesDataError,
-    FeaturedRoutesIntegrationUnavailable,
+)
+
+FEATURED_ROUTES_CHANNEL_ID = 1580274661525028874
+FEATURED_ROUTES_MANAGER_ROLE_ID = 1150344935095152731
+FEATURED_ROUTES_EXECUTIVE_ROLE_ID = 1090751678564810913
+FEATURED_ROUTES_STAFF_ROLE_IDS = frozenset(
+    {
+        FEATURED_ROUTES_MANAGER_ROLE_ID,
+        FEATURED_ROUTES_EXECUTIVE_ROLE_ID,
+    }
 )
 
 logger = logging.getLogger("oryxie.cogs.featured_routes")
@@ -59,35 +64,35 @@ def _format_flight_time(seconds: Optional[int]) -> str:
     return f"{hours:02d}:{minutes:02d}"
 
 
-def build_featured_routes_embed(
+def build_featured_routes_embeds(
     selection: FeatureRouteSelection,
     routes: List[FeaturedRoute],
-) -> discord.Embed:
-    embed = discord.Embed(
-        title=f"Featured Routes · {selection.feature_date.isoformat()}",
-        description=(
-            f"**Airport:** {selection.airport_name} "
-            f"(`{selection.airport_icao}`)\n"
-            f"**Date (UTC):** {selection.feature_date.isoformat()}"
-        ),
-        color=0x8A1538,
+) -> List[discord.Embed]:
+    airports_display = ", ".join(f"`{code}`" for code in selection.airports) or "Unknown"
+    base_title = f"Featured Routes · {selection.feature_date.isoformat()}"
+    description = (
+        f"**Airports:** {airports_display}\n"
+        f"**Date (UTC):** {selection.feature_date.isoformat()}"
     )
+    footer_text = f"FRDATE={selection.feature_date.isoformat()}"
 
-    fields = []
+    fields: List[Tuple[str, str]] = []
     for category, field_title in (
         ("mainline", "Qatar Airways Mainline"),
         ("codeshare", "Codeshare"),
     ):
         category_routes = [route for route in routes if route.category == category]
-        lines = [
-            (
+        lines = []
+        for route in category_routes:
+            aircraft_display = (
+                ", ".join(route.aircraft_icaos or route.aircraft_names) or "Unknown"
+            )
+            lines.append(
                 f"{route.airline_emoji} | {route.flight_number} | "
                 f"{route.origin_icao} → {route.destination_icao} | "
                 f"{_format_flight_time(route.flight_time_seconds)} | "
-                f"{route.aircraft_name or route.aircraft_icao or 'Unknown'}"
+                f"{aircraft_display}"
             )
-            for route in category_routes
-        ]
         if not lines:
             lines = ["No routes available."]
 
@@ -111,25 +116,57 @@ def build_featured_routes_embed(
             suffix = "" if index == 0 else f" (continued {index + 1})"
             fields.append((f"{field_title}{suffix}", chunk))
 
-    if len(fields) > 25:
-        raise FeaturedRoutesDataError(
-            "The routes exceed the 25-field Discord embed limit."
-        )
+    embed_groups: List[List[Tuple[str, str]]] = []
+    current_group: List[Tuple[str, str]] = []
+    base_overhead = len(base_title) + 20 + len(description) + len(footer_text)
+    current_chars = base_overhead
+
     for name, value in fields:
-        embed.add_field(name=name, value=value, inline=False)
+        field_len = len(name) + len(value)
+        if current_group and (
+            len(current_group) >= 25 or current_chars + field_len > 5800
+        ):
+            embed_groups.append(current_group)
+            current_group = []
+            current_chars = base_overhead
+        current_group.append((name, value))
+        current_chars += field_len
 
-    total_length = (
-        len(embed.title or "")
-        + len(embed.description or "")
-        + sum(len(field.name) + len(field.value) for field in embed.fields)
-    )
-    if total_length > 6000:
-        raise FeaturedRoutesDataError(
-            "The routes exceed Discord's total embed character limit."
+    if current_group:
+        embed_groups.append(current_group)
+
+    total_parts = len(embed_groups)
+    embeds: List[discord.Embed] = []
+    for part_idx, group in enumerate(embed_groups, start=1):
+        title = (
+            base_title
+            if total_parts == 1
+            else f"{base_title} (Part {part_idx}/{total_parts})"
         )
+        embed = discord.Embed(
+            title=title,
+            description=description if part_idx == 1 else None,
+            color=0x8A1538,
+        )
+        for name, value in group:
+            embed.add_field(name=name, value=value, inline=False)
+        embed.set_footer(text=footer_text)
+        embeds.append(embed)
 
-    embed.set_footer(text=f"FRDATE={selection.feature_date.isoformat()}")
-    return embed
+    return embeds
+
+
+def _expand_dispatch_options(
+    routes: List[FeaturedRoute],
+) -> List[Tuple[FeaturedRoute, Optional[str]]]:
+    expanded: List[Tuple[FeaturedRoute, Optional[str]]] = []
+    for route in routes:
+        if route.aircraft_icaos:
+            for aircraft_icao in route.aircraft_icaos:
+                expanded.append((route, aircraft_icao))
+        else:
+            expanded.append((route, None))
+    return expanded
 
 
 class FeaturedRouteSelectView(discord.ui.View):
@@ -144,22 +181,28 @@ class FeaturedRouteSelectView(discord.ui.View):
         self.cog = cog
         self.feature_date = feature_date
         self.routes = routes
+        self.options_list = _expand_dispatch_options(routes)
         self.page = page
-        self.page_count = max(1, math.ceil(len(routes) / ROUTES_PER_PAGE))
+        self.page_count = max(1, math.ceil(len(self.options_list) / ROUTES_PER_PAGE))
         self._add_page_items()
 
     def _add_page_items(self) -> None:
         start = self.page * ROUTES_PER_PAGE
-        page_routes = self.routes[start : start + ROUTES_PER_PAGE]
+        page_items = self.options_list[start : start + ROUTES_PER_PAGE]
         options = []
-        for index, route in enumerate(page_routes, start=start):
+        for index, (route, aircraft_icao) in enumerate(page_items, start=start):
             label = (
                 f"{route.airline_code} {route.flight_number} · "
                 f"{route.origin_icao}-{route.destination_icao}"
             )[:100]
+            aircraft_label = (
+                aircraft_icao
+                or (", ".join(route.aircraft_names) if route.aircraft_names else None)
+                or "Aircraft unavailable"
+            )
             description = (
                 f"{_format_flight_time(route.flight_time_seconds)} · "
-                f"{route.aircraft_name or route.aircraft_icao or 'Aircraft unavailable'}"
+                f"{aircraft_label}"
             )[:100]
             options.append(
                 discord.SelectOption(
@@ -202,7 +245,7 @@ class FeaturedRouteSelectView(discord.ui.View):
             return
         try:
             selected_index = int(interaction.data["values"][0])
-            route = self.routes[selected_index]
+            route, aircraft_icao = self.options_list[selected_index]
         except (KeyError, IndexError, TypeError, ValueError):
             await interaction.followup.send(
                 "That route selection is invalid. Please open Dispatch again.",
@@ -211,7 +254,7 @@ class FeaturedRouteSelectView(discord.ui.View):
             return
 
         try:
-            await self.cog._send_route_links(interaction, route)
+            await self.cog._send_route_links(interaction, route, aircraft_icao)
         except discord.HTTPException:
             logger.warning(
                 "Could not complete Feature Routes selection interaction.",
@@ -261,6 +304,83 @@ class FeaturedRoutesDispatchView(discord.ui.View):
         await self.cog._open_dispatch(interaction)
 
 
+class FeaturedRoutesPreviewView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "FeaturedRoutesCog",
+        available_dates: List[Tuple[date, Tuple[str, ...]]],
+    ):
+        super().__init__(timeout=180)
+        self.cog = cog
+        today = _utc_today()
+        options = []
+        for feature_date, airports in available_dates[:25]:
+            label = feature_date.isoformat()
+            if feature_date == today:
+                label = f"{label} (Today)"
+            description = (", ".join(airports) or "No airports")[:100]
+            options.append(
+                discord.SelectOption(
+                    label=label[:100],
+                    description=description,
+                    value=feature_date.isoformat(),
+                )
+            )
+
+        select = discord.ui.Select(
+            placeholder="Select a date to preview",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+        select.callback = self._date_selected
+        self.add_item(select)
+
+    async def _date_selected(self, interaction: discord.Interaction) -> None:
+        try:
+            await interaction.response.defer()
+        except discord.HTTPException:
+            logger.warning(
+                "Could not acknowledge Feature Routes preview selection.",
+                exc_info=True,
+            )
+            return
+
+        try:
+            selected_date = date.fromisoformat(interaction.data["values"][0])
+        except (KeyError, IndexError, TypeError, ValueError):
+            await interaction.edit_original_response(
+                content="That date selection is invalid. Please run `/featured_routes_preview` again.",
+                embed=None,
+                view=self,
+            )
+            return
+
+        try:
+            selection, routes = await self.cog.model.get_routes_for_date(selected_date)
+            embeds = build_featured_routes_embeds(selection, routes)
+            await interaction.edit_original_response(
+                content=f"Preview for **{selected_date.isoformat()}** (UTC):",
+                embed=embeds[0],
+                view=self,
+            )
+            for extra_embed in embeds[1:]:
+                await interaction.followup.send(embed=extra_embed, ephemeral=True)
+        except FeaturedRoutesDataError as exc:
+            await interaction.edit_original_response(
+                content=f"Feature Routes preview unavailable for {selected_date.isoformat()}: {exc}",
+                embed=None,
+                view=self,
+            )
+        except Exception:
+            logger.exception("Could not load Feature Routes preview for %s.", selected_date)
+            await interaction.edit_original_response(
+                content="I couldn't load that Feature Routes preview. Check the bot logs.",
+                embed=None,
+                view=self,
+            )
+
+
 class FeaturedRoutesCog(commands.Cog):
     """Publishes daily feature routes and dispatches selected route links."""
 
@@ -293,8 +413,8 @@ class FeaturedRoutesCog(commands.Cog):
         self.dispatch_view.stop()
 
     def _is_staff(self, interaction: discord.Interaction) -> bool:
-        roles = getattr(interaction.user, "roles", [])
-        return any(role.id in self.staff_role_ids for role in roles)
+        perms = getattr(interaction.user, "guild_permissions", None)
+        return bool(perms and perms.administrator)
 
     async def _get_channel(self):
         if self.channel_id is None:
@@ -341,72 +461,27 @@ class FeaturedRoutesCog(commands.Cog):
 
     async def _publish_for_date(self, feature_date: date):
         channel = await self._get_channel()
-        publication = await self.model.get_publication(feature_date)
-        if publication and publication.get("status") == "published":
-            return publication, True
-
         existing_message = await self._find_existing_message(channel, feature_date)
         if existing_message:
-            if publication:
-                await self.model.mark_published(feature_date, existing_message.id)
-            else:
-                logger.warning(
-                    "Found a Feature Routes announcement for %s without a "
-                    "publication database record.",
-                    feature_date.isoformat(),
-                )
             return existing_message, True
 
         selection, routes = await self.model.get_routes_for_date(feature_date)
         if not routes:
             raise FeaturedRoutesDataError(
                 f"No mainline or codeshare routes were found for "
-                f"{selection.airport_name} ({selection.airport_icao}) on "
+                f"{', '.join(selection.airports)} on "
                 f"{feature_date.isoformat()}."
             )
-        embed = build_featured_routes_embed(selection, routes)
-
-        claimed = await self.model.claim_publication(
-            feature_date,
-            selection,
-            routes,
-            channel.id,
-        )
-        if not claimed:
-            publication = await self.model.get_publication(feature_date)
-            if publication and publication.get("status") == "published":
-                return publication, True
-            raise RuntimeError(
-                "A Feature Routes publication for this date is already in "
-                "progress. Check the channel before retrying."
-            )
-
-        try:
-            message = await channel.send(
+        embeds = build_featured_routes_embeds(selection, routes)
+        last_index = len(embeds) - 1
+        sent_messages = []
+        for idx, embed in enumerate(embeds):
+            msg = await channel.send(
                 embed=embed,
-                view=FeaturedRoutesDispatchView(self),
+                view=FeaturedRoutesDispatchView(self) if idx == last_index else None,
             )
-        except Exception as exc:
-            try:
-                await self.model.mark_failed(feature_date, str(exc))
-            except Exception:
-                logger.exception(
-                    "Could not record the failed Feature Routes publication."
-                )
-            raise
-
-        try:
-            await self.model.mark_published(feature_date, message.id)
-        except Exception as exc:
-            logger.exception(
-                "Feature Routes announcement was sent but publication state "
-                "could not be recorded."
-            )
-            raise RuntimeError(
-                "The announcement was sent, but its publication status could "
-                "not be recorded. Check the channel before retrying."
-            ) from exc
-        return message, False
+            sent_messages.append(msg)
+        return sent_messages[-1], False
 
     async def _open_dispatch(self, interaction: discord.Interaction) -> None:
         if not await _defer_ephemeral(interaction):
@@ -424,14 +499,7 @@ class FeaturedRoutesCog(commands.Cog):
                 )
                 return
             feature_date = date.fromisoformat(match.group(1))
-            publication = await self.model.get_publication(feature_date)
-            if not publication or publication.get("status") != "published":
-                await interaction.followup.send(
-                    "The saved route dispatch data is unavailable for this announcement.",
-                    ephemeral=True,
-                )
-                return
-            routes = self.model.routes_from_publication(publication)
+            _, routes = await self.model.get_routes_for_date(feature_date)
             if not routes:
                 await interaction.followup.send(
                     "There are no dispatchable routes in this announcement.",
@@ -442,6 +510,11 @@ class FeaturedRoutesCog(commands.Cog):
             await interaction.followup.send(
                 f"Select a route to dispatch (page 1 of {view.page_count}).",
                 view=view,
+                ephemeral=True,
+            )
+        except FeaturedRoutesDataError as exc:
+            await interaction.followup.send(
+                f"Could not load routes for this announcement: {exc}",
                 ephemeral=True,
             )
         except discord.HTTPException:
@@ -466,8 +539,9 @@ class FeaturedRoutesCog(commands.Cog):
         self,
         interaction: discord.Interaction,
         route: FeaturedRoute,
+        aircraft_icao: Optional[str],
     ) -> None:
-        if not route.aircraft_icao:
+        if not aircraft_icao:
             await interaction.followup.send(
                 "This route has no aircraft ICAO, so a SimBrief plan cannot be generated.",
                 ephemeral=True,
@@ -484,10 +558,10 @@ class FeaturedRoutesCog(commands.Cog):
         supported_aircraft = aircraft_data.get("infinite_flight", {})
         if (
             not isinstance(supported_aircraft, dict)
-            or route.aircraft_icao.upper() not in supported_aircraft
+            or aircraft_icao.upper() not in supported_aircraft
         ):
             await interaction.followup.send(
-                f"Aircraft type {route.aircraft_icao} is not listed in the "
+                f"Aircraft type {aircraft_icao} is not listed in the "
                 "SimBrief aircraft configuration.",
                 ephemeral=True,
             )
@@ -515,7 +589,7 @@ class FeaturedRoutesCog(commands.Cog):
             simbrief_link = simbrief_service.generate_dispatch_link(
                 origin=route.origin_icao,
                 destination=route.destination_icao,
-                aircraft_type=route.aircraft_icao,
+                aircraft_type=aircraft_icao,
                 callsign=callsign,
                 flight_number=route.flight_number,
             )
@@ -570,7 +644,7 @@ class FeaturedRoutesCog(commands.Cog):
             message, already_published = await self._publish_for_date(_utc_today())
             if already_published:
                 logger.info(
-                    "Feature Routes for %s were already published/recovered.",
+                    "Feature Routes for %s were already published.",
                     _utc_today().isoformat(),
                 )
             else:
@@ -578,8 +652,8 @@ class FeaturedRoutesCog(commands.Cog):
                     "Published Feature Routes announcement %s.",
                     message.id,
                 )
-        except FeaturedRoutesIntegrationUnavailable as exc:
-            logger.error("Feature Routes publication skipped: %s", exc)
+        except FeaturedRoutesDataError as exc:
+            logger.warning("Feature Routes publication skipped: %s", exc)
         except Exception:
             logger.exception("The scheduled Feature Routes publication failed.")
 
@@ -588,11 +662,14 @@ class FeaturedRoutesCog(commands.Cog):
         await self.bot.wait_until_ready()
 
     @app_commands.command(
-        name="review",
-        description="Review Feature Routes for a UTC date.",
+        name="featured_routes_preview",
+        description="Preview Feature Routes from available dates (±5 days UTC).",
     )
-    @app_commands.describe(feature_date="Date to review in YYYY-MM-DD format; defaults to today UTC.")
-    async def review(
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.describe(
+        feature_date="Optional specific date in YYYY-MM-DD format; omit to pick from ±5 days."
+    )
+    async def featured_routes_preview(
         self,
         interaction: discord.Interaction,
         feature_date: Optional[str] = None,
@@ -600,56 +677,67 @@ class FeaturedRoutesCog(commands.Cog):
         if not self._is_staff(interaction):
             try:
                 await interaction.response.send_message(
-                    "Limited to Executives and Managers only.",
+                    "Limited to Administrators only.",
                     ephemeral=True,
                 )
             except discord.HTTPException:
                 logger.warning(
-                    "Could not send /review permission response.",
+                    "Could not send /featured_routes_preview permission response.",
                     exc_info=True,
                 )
             return
         if not await _defer_ephemeral(interaction):
             return
         try:
-            target_date = _parse_feature_date(feature_date)
-            publication = await self.model.get_publication(target_date)
-            if publication:
-                selection = FeatureRouteSelection(
-                    feature_date=target_date,
-                    airport_name=publication["airport_name"],
-                    airport_icao=publication["airport_icao"],
-                )
-                routes = self.model.routes_from_publication(publication)
-                status = publication.get("status", "unknown")
-                embed = build_featured_routes_embed(selection, routes)
-                review_status = f"Publication status: **{status}**"
-                if publication.get("last_error"):
-                    review_status += (
-                        f"\nLast error: {str(publication['last_error'])[:1200]}"
-                    )
-            else:
+            if feature_date:
+                target_date = _parse_feature_date(feature_date)
                 selection, routes = await self.model.get_routes_for_date(target_date)
-                embed = build_featured_routes_embed(selection, routes)
-                review_status = "Preview — not published."
+                embeds = build_featured_routes_embeds(selection, routes)
+                await interaction.followup.send(
+                    content=f"Preview for **{target_date.isoformat()}** (UTC):",
+                    embed=embeds[0],
+                    ephemeral=True,
+                )
+                for extra_embed in embeds[1:]:
+                    await interaction.followup.send(embed=extra_embed, ephemeral=True)
+                return
+
+            today = _utc_today()
+            start_date = today - timedelta(days=5)
+            end_date = today + timedelta(days=5)
+            available_dates = await self.model.get_available_dates(
+                start_date, end_date
+            )
+            if not available_dates:
+                await interaction.followup.send(
+                    f"No featured routes are scheduled between "
+                    f"**{start_date.isoformat()}** and **{end_date.isoformat()}** (UTC).",
+                    ephemeral=True,
+                )
+                return
+
+            view = FeaturedRoutesPreviewView(self, available_dates)
             await interaction.followup.send(
-                content=review_status,
-                embed=embed,
+                f"Select a date to preview ({start_date.isoformat()} to {end_date.isoformat()} UTC):",
+                view=view,
                 ephemeral=True,
             )
         except ValueError as exc:
             await interaction.followup.send(str(exc), ephemeral=True)
-        except FeaturedRoutesIntegrationUnavailable as exc:
+        except FeaturedRoutesDataError as exc:
             await interaction.followup.send(
                 f"Feature Routes preview unavailable: {exc}",
                 ephemeral=True,
             )
         except discord.HTTPException:
-            logger.warning("Could not respond to /review interaction.", exc_info=True)
+            logger.warning(
+                "Could not respond to /featured_routes_preview interaction.",
+                exc_info=True,
+            )
         except Exception:
-            logger.exception("Could not review Feature Routes.")
+            logger.exception("Could not preview Feature Routes.")
             await interaction.followup.send(
-                "I couldn't load the Feature Routes review. Check the bot logs.",
+                "I couldn't load the Feature Routes preview. Check the bot logs.",
                 ephemeral=True,
             )
 
@@ -657,6 +745,7 @@ class FeaturedRoutesCog(commands.Cog):
         name="featured_routes_publish",
         description="Manually publish Feature Routes for a UTC date.",
     )
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(
         feature_date="Date to publish in YYYY-MM-DD format; defaults to today UTC."
     )
@@ -668,7 +757,7 @@ class FeaturedRoutesCog(commands.Cog):
         if not self._is_staff(interaction):
             try:
                 await interaction.response.send_message(
-                    "Limited to Executives and Managers only.",
+                    "Limited to Administrators only.",
                     ephemeral=True,
                 )
             except discord.HTTPException:
@@ -685,7 +774,7 @@ class FeaturedRoutesCog(commands.Cog):
             if already_published:
                 await interaction.followup.send(
                     f"Feature Routes for {target_date.isoformat()} were already "
-                    "published; no duplicate was sent.",
+                    "published in the channel; no duplicate was sent.",
                     ephemeral=True,
                 )
                 return
@@ -694,9 +783,9 @@ class FeaturedRoutesCog(commands.Cog):
                 f"{message.jump_url}",
                 ephemeral=True,
             )
-        except FeaturedRoutesIntegrationUnavailable as exc:
+        except FeaturedRoutesDataError as exc:
             await interaction.followup.send(
-                f"Publication is blocked: {exc}",
+                f"Publication skipped: {exc}",
                 ephemeral=True,
             )
         except ValueError as exc:

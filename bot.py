@@ -29,7 +29,7 @@ from database.reengagement_model import ReengagementModel
 from database.checkride_model import CheckrideModel
 from database.christmas_model import ChristmasModel
 from database.events_model import EventsModel
-from database.featured_routes import FeaturedRoutesModel
+from database.featured_routes_model import FeaturedRoutesModel
 try:
     from services.ai_service import AIService
 except ImportError:
@@ -75,7 +75,6 @@ class MyBot(commands.Bot):
         self.christmas_model: ChristmasModel = None
         self.events_model: EventsModel = None
         self.events_service: EventsService = None
-        self.featured_routes_db_manager: DatabaseManager = None
         self.featured_routes_model: FeaturedRoutesModel = None
         self.flightdata: FlightData = None
         # VA Data Models
@@ -112,12 +111,8 @@ class MyBot(commands.Bot):
         self.db_manager = DatabaseManager(self)
         self.pireps_model = PirepsModel(self.db_manager)
         self.routes_model = RoutesModel(self.db_manager)
-        self.featured_routes_db_manager = DatabaseManager(
-            self,
-            database_name="featured_routes",
-        )
         self.featured_routes_model = FeaturedRoutesModel(
-            self.featured_routes_db_manager,
+            self.db_manager,
             self.routes_model,
         )
         self.owd_route_model = OwdRouteModel(self.db_manager)
@@ -339,8 +334,6 @@ class MyBot(commands.Bot):
         if self.db_manager:
             await self.db_manager.close()
 
-        if self.featured_routes_db_manager:
-            await self.featured_routes_db_manager.close()
 
         if self.events_service:
             await self.events_service.close()

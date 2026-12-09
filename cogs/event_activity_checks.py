@@ -39,7 +39,6 @@ class EventCoordinatorActivityCog(commands.Cog):
             if self._startup_complete:
                 return
             await self.service.initialize()
-            await self.service.run_due_weekly_check()
             self._startup_complete = True
 
     @tasks.loop(time=time(hour=11, minute=0, tzinfo=timezone.utc))
