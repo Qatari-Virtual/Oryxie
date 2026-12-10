@@ -29,6 +29,7 @@ from database.reengagement_model import ReengagementModel
 from database.checkride_model import CheckrideModel
 from database.christmas_model import ChristmasModel
 from database.events_model import EventsModel
+from database.announcements_model import AnnouncementsModel
 from database.featured_routes_model import FeaturedRoutesModel
 try:
     from services.ai_service import AIService
@@ -74,6 +75,7 @@ class MyBot(commands.Bot):
         self.checkride_model: CheckrideModel = None
         self.christmas_model: ChristmasModel = None
         self.events_model: EventsModel = None
+        self.announcements_model: AnnouncementsModel = None
         self.events_service: EventsService = None
         self.featured_routes_model: FeaturedRoutesModel = None
         self.flightdata: FlightData = None
@@ -126,6 +128,7 @@ class MyBot(commands.Bot):
         self.checkride_model = CheckrideModel(self.db_manager)
         self.christmas_model = ChristmasModel(self.db_manager)
         self.events_model = EventsModel(self.db_manager)
+        self.announcements_model = AnnouncementsModel(self.db_manager)
         self.events_service = EventsService(self, self.events_model)
         
         # Initialize VA Data Models
@@ -253,6 +256,7 @@ class MyBot(commands.Bot):
             "cogs.checkride_tracker",
             # [DISABLED-V3-LIMIT] "cogs.christmas_operations",
             "cogs.events_announcement",
+            "cogs.announcements_sync",
             "cogs.event_activity_checks",
             "cogs.event_claims",
             "cogs.event_management",
