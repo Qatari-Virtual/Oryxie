@@ -26,8 +26,11 @@ FEATURED_ROUTES_STAFF_ROLE_IDS = frozenset(
 
 logger = logging.getLogger("oryxie.cogs.featured_routes")
 
-FEATURE_DATE_MARKER = re.compile(r"^FRDATE=(\d{4}-\d{2}-\d{2})$")
+FEATURE_DATE_MARKER = re.compile(r"Featured Routes \| (\d{4}-\d{2}-\d{2})")
+HEADING_EMOJI = "<:qatari:1094679033205227580>"
 ROUTES_PER_PAGE = 25
+MAINLINE_COLOR = 0x8A1538
+CODESHARE_COLOR = 0xD4AF37
 
 
 def _utc_today() -> date:
@@ -64,51 +67,152 @@ def _format_flight_time(seconds: Optional[int]) -> str:
     return f"{hours:02d}:{minutes:02d}"
 
 
-def build_featured_routes_embeds(
-    selection: FeatureRouteSelection,
-    routes: List[FeaturedRoute],
-) -> List[discord.Embed]:
-    airports_display = ", ".join(f"`{code}`" for code in selection.airports) or "Unknown"
-    base_title = f"Featured Routes · {selection.feature_date.isoformat()}"
+def _country_flag(iso_country: str) -> str:
+    code = (iso_country or "").strip().upper()
+    if len(code) == 2 and code.isascii() and code.isalpha():
+        return "".join(chr(0x1F1E6 + ord(ch) - ord("A")) for ch in code)
+    return "✈️"
+
+
+def _airport_info(flightdata, icao: str) -> Tuple[str, str]:
+    db = getattr(flightdata, "airports_db", None) or {}
+    row = db.get(icao.strip().upper()) or {}
+    city = str(row.get("municipality") or row.get("name") or icao).strip()
+    flag = _country_flag(str(row.get("iso_country") or ""))
+    return flag, city
+
+
+def _valid_until_timestamp(feature_date: date) -> int:
     valid_until = datetime.combine(
-        selection.feature_date + timedelta(days=1),
+        feature_date + timedelta(days=1),
         time(hour=18, minute=0),
         tzinfo=timezone.utc,
     )
-    valid_ts = int(valid_until.timestamp())
-    description = (
+    return int(valid_until.timestamp())
+
+
+def _format_mainline_lines(
+    selection: FeatureRouteSelection,
+    mainline_routes: List[FeaturedRoute],
+    flightdata=None,
+) -> List[str]:
+    if not mainline_routes:
+        return ["No routes available."]
+
+    by_airport: dict[str, dict[str, List[FeaturedRoute]]] = {}
+    for route in mainline_routes:
+        target = (
+            route.destination_icao
+            if route.origin_icao == "OTHH"
+            else route.origin_icao
+        )
+        bucket = by_airport.setdefault(target, {"out": [], "in": []})
+        if route.origin_icao == "OTHH":
+            bucket["out"].append(route)
+        else:
+            bucket["in"].append(route)
+
+    ordered_airports = [a for a in selection.airports if a in by_airport]
+    for a in by_airport:
+        if a not in ordered_airports:
+            ordered_airports.append(a)
+
+    lines: List[str] = []
+    for airport_icao in ordered_airports:
+        bucket = by_airport[airport_icao]
+        flag, city = _airport_info(flightdata, airport_icao)
+        out_routes = bucket["out"]
+        in_routes = bucket["in"]
+        pair_count = max(len(out_routes), len(in_routes))
+
+        block_lines = [f"{flag} **{city}** · `{airport_icao}`"]
+        for i in range(pair_count):
+            out_r = out_routes[i] if i < len(out_routes) else None
+            in_r = in_routes[i] if i < len(in_routes) else None
+            emoji = (out_r or in_r).airline_emoji
+            if out_r and in_r:
+                route_line = (
+                    f"{emoji} **{out_r.flight_number} ⇄ {in_r.flight_number}** · "
+                    f"{_format_flight_time(out_r.flight_time_seconds)} / "
+                    f"{_format_flight_time(in_r.flight_time_seconds)}"
+                )
+            elif out_r:
+                route_line = (
+                    f"{emoji} **{out_r.flight_number}** · "
+                    f"{out_r.origin_icao} → {out_r.destination_icao} · "
+                    f"{_format_flight_time(out_r.flight_time_seconds)}"
+                )
+            else:
+                route_line = (
+                    f"{emoji} **{in_r.flight_number}** · "
+                    f"{in_r.origin_icao} → {in_r.destination_icao} · "
+                    f"{_format_flight_time(in_r.flight_time_seconds)}"
+                )
+
+            aircraft_list: List[str] = []
+            for r in (out_r, in_r):
+                if not r:
+                    continue
+                for ac in (r.aircraft_icaos or r.aircraft_names):
+                    if ac not in aircraft_list:
+                        aircraft_list.append(ac)
+            ac_chips = " ".join(f"`{ac}`" for ac in aircraft_list) or "`Unknown`"
+            block_lines.append(route_line)
+            block_lines.append(ac_chips)
+
+        lines.append("\n".join(block_lines))
+    return lines
+
+
+def build_featured_routes_embeds(
+    selection: FeatureRouteSelection,
+    routes: List[FeaturedRoute],
+    flightdata=None,
+) -> List[discord.Embed]:
+    airports_display = ", ".join(f"`{code}`" for code in selection.airports) or "Unknown"
+    base_heading = (
+        f"## {HEADING_EMOJI} Featured Routes | {selection.feature_date.isoformat()}"
+    )
+    valid_ts = _valid_until_timestamp(selection.feature_date)
+    body_description = (
         f"**Airports:** {airports_display}\n"
         f"**Date (UTC):** {selection.feature_date.isoformat()}\n\n"
-        f"✈️ **Qatar Airways Mainline** routes earn a **2x** multiplier, "
-        f"and **Codeshare** routes earn a **1.5x** multiplier.\n"
-        f"🕒 Valid for takeoff until <t:{valid_ts}:F> (<t:{valid_ts}:R>) in your local time."
+        f"🇶🇦 **Qatar Airways Mainline** · **2.0×** multiplier\n"
+        f"🤝 **Codeshare** · **1.5×** multiplier\n"
+        f"⏳ Valid for takeoff until <t:{valid_ts}:F> (<t:{valid_ts}:R>)"
     )
-    footer_text = f"FRDATE={selection.feature_date.isoformat()}"
+    footer_text = "Happy flying! 🛫"
+    embed_color = MAINLINE_COLOR
 
     fields: List[Tuple[str, str]] = []
-    for category, field_title in (
-        ("mainline", "Qatar Airways Mainline"),
-        ("codeshare", "Codeshare"),
-    ):
-        category_routes = [route for route in routes if route.category == category]
-        lines = []
-        for route in category_routes:
-            aircraft_display = (
-                ", ".join(route.aircraft_icaos or route.aircraft_names) or "Unknown"
-            )
-            lines.append(
-                f"{route.airline_emoji} | {route.flight_number} | "
-                f"{route.origin_icao} → {route.destination_icao} | "
-                f"{_format_flight_time(route.flight_time_seconds)} | "
-                f"{aircraft_display}"
-            )
-        if not lines:
-            lines = ["No routes available."]
+    mainline_routes = [r for r in routes if r.category == "mainline"]
+    codeshare_routes = [r for r in routes if r.category == "codeshare"]
 
+    codeshare_lines = []
+    for route in codeshare_routes:
+        dep_flag, _ = _airport_info(flightdata, route.origin_icao)
+        ac_chips = " ".join(
+            f"`{ac}`" for ac in (route.aircraft_icaos or route.aircraft_names)
+        ) or "`Unknown`"
+        codeshare_lines.append(
+            f"{dep_flag} {route.airline_emoji} **{route.flight_number}** · "
+            f"{route.origin_icao} → {route.destination_icao} · "
+            f"{_format_flight_time(route.flight_time_seconds)}\n{ac_chips}"
+        )
+    if not codeshare_lines:
+        codeshare_lines = ["No routes available."]
+
+    sections = (
+        ("Qatar Airways Mainline", _format_mainline_lines(selection, mainline_routes, flightdata)),
+        ("Codeshare", codeshare_lines),
+    )
+
+    for field_title, lines in sections:
         chunks = []
         current = ""
         for line in lines:
-            candidate = f"{current}\n{line}" if current else line
+            separator = "\n\n" if current and field_title == "Qatar Airways Mainline" else "\n"
+            candidate = f"{current}{separator}{line}" if current else line
             if len(candidate) > 1024:
                 if not current:
                     raise FeaturedRoutesDataError(
@@ -127,7 +231,7 @@ def build_featured_routes_embeds(
 
     embed_groups: List[List[Tuple[str, str]]] = []
     current_group: List[Tuple[str, str]] = []
-    base_overhead = len(base_title) + 20 + len(description) + len(footer_text)
+    base_overhead = len(base_heading) + 20 + len(body_description) + len(footer_text)
     current_chars = base_overhead
 
     for name, value in fields:
@@ -147,15 +251,17 @@ def build_featured_routes_embeds(
     total_parts = len(embed_groups)
     embeds: List[discord.Embed] = []
     for part_idx, group in enumerate(embed_groups, start=1):
-        title = (
-            base_title
+        heading = (
+            base_heading
             if total_parts == 1
-            else f"{base_title} (Part {part_idx}/{total_parts})"
+            else f"{base_heading} (Part {part_idx}/{total_parts})"
+        )
+        part_description = (
+            f"{heading}\n{body_description}" if part_idx == 1 else heading
         )
         embed = discord.Embed(
-            title=title,
-            description=description if part_idx == 1 else None,
-            color=0x8A1538,
+            description=part_description,
+            color=embed_color,
         )
         for name, value in group:
             embed.add_field(name=name, value=value, inline=False)
@@ -408,7 +514,9 @@ class FeaturedRoutesPreviewView(discord.ui.View):
 
         try:
             selection, routes = await self.cog.model.get_routes_for_date(selected_date)
-            embeds = build_featured_routes_embeds(selection, routes)
+            embeds = build_featured_routes_embeds(
+                selection, routes, getattr(self.cog.bot, "flightdata", None)
+            )
             await interaction.edit_original_response(
                 content=f"Preview for **{selected_date.isoformat()}** (UTC):",
                 embed=embeds[0],
@@ -483,7 +591,7 @@ class FeaturedRoutesCog(commands.Cog):
         return channel
 
     async def _find_existing_message(self, channel, feature_date: date):
-        marker = f"FRDATE={feature_date.isoformat()}"
+        marker = f"Featured Routes | {feature_date.isoformat()}"
         after = datetime.combine(
             feature_date,
             time.min,
@@ -503,7 +611,7 @@ class FeaturedRoutesCog(commands.Cog):
             if self.bot.user and message.author.id != self.bot.user.id:
                 continue
             if any(
-                embed.footer and embed.footer.text == marker
+                marker in ((embed.description or "") + "\n" + (embed.title or ""))
                 for embed in message.embeds
             ):
                 return message
@@ -522,7 +630,9 @@ class FeaturedRoutesCog(commands.Cog):
                 f"{', '.join(selection.airports)} on "
                 f"{feature_date.isoformat()}."
             )
-        embeds = build_featured_routes_embeds(selection, routes)
+        embeds = build_featured_routes_embeds(
+            selection, routes, getattr(self.bot, "flightdata", None)
+        )
         last_index = len(embeds) - 1
         sent_messages = []
         for idx, embed in enumerate(embeds):
@@ -537,11 +647,15 @@ class FeaturedRoutesCog(commands.Cog):
         if not await _defer_ephemeral(interaction):
             return
         try:
-            marker_text = None
+            marker_text = ""
             if interaction.message and interaction.message.embeds:
-                footer = interaction.message.embeds[0].footer
-                marker_text = footer.text if footer else None
-            match = FEATURE_DATE_MARKER.fullmatch(marker_text or "")
+                first_embed = interaction.message.embeds[0]
+                marker_text = (
+                    (first_embed.description or "")
+                    + "\n"
+                    + (first_embed.title or "")
+                )
+            match = FEATURE_DATE_MARKER.search(marker_text)
             if not match:
                 await interaction.followup.send(
                     "This Feature Routes announcement has no valid date marker.",
@@ -549,6 +663,13 @@ class FeaturedRoutesCog(commands.Cog):
                 )
                 return
             feature_date = date.fromisoformat(match.group(1))
+            valid_ts = _valid_until_timestamp(feature_date)
+            if datetime.now(timezone.utc).timestamp() >= valid_ts:
+                await interaction.followup.send(
+                    f"These Featured Routes expired on <t:{valid_ts}:F>.",
+                    ephemeral=True,
+                )
+                return
             _, routes = await self.model.get_routes_for_date(feature_date)
             if not routes:
                 await interaction.followup.send(
@@ -658,14 +779,57 @@ class FeaturedRoutesCog(commands.Cog):
             )
             return
 
-        message = (
-            f"**{route.airline_code} {route.flight_number}** · "
-            f"{route.origin_icao} → {route.destination_icao}\n"
-            f"SimBrief: {simbrief_link}\n"
-            f"FlightAware: {flightaware_link}"
+        flightdata = getattr(self.bot, "flightdata", None)
+        dep_flag, dep_city = _airport_info(flightdata, route.origin_icao)
+        arr_flag, arr_city = _airport_info(flightdata, route.destination_icao)
+        is_codeshare = route.category == "codeshare"
+        multiplier_label = "1.5× Codeshare" if is_codeshare else "2.0× Mainline"
+        embed_color = MAINLINE_COLOR
+
+        dm_embed = discord.Embed(
+            title=f"✈️ Flight Dispatched · {route.flight_number}",
+            description=(
+                f"{dep_flag} **{dep_city}** (`{route.origin_icao}`)  "
+                f"──✈️──  "
+                f"{arr_flag} **{arr_city}** (`{route.destination_icao}`)"
+            ),
+            color=embed_color,
         )
+        dm_embed.add_field(
+            name="Flight Time",
+            value=_format_flight_time(route.flight_time_seconds),
+            inline=True,
+        )
+        dm_embed.add_field(name="Aircraft", value=f"`{aircraft_icao}`", inline=True)
+        dm_embed.add_field(name="Callsign", value=f"`{callsign}`", inline=True)
+        dm_embed.add_field(name="Multiplier", value=multiplier_label, inline=True)
+        dm_embed.set_footer(
+            text=(
+                f"Happy flying! 🛫 · Dispatched at "
+                f"{datetime.now(timezone.utc).strftime('%H:%M')} UTC"
+            )
+        )
+
+        dm_view = discord.ui.View(timeout=None)
+        dm_view.add_item(
+            discord.ui.Button(
+                label="Open SimBrief",
+                emoji="📋",
+                style=discord.ButtonStyle.link,
+                url=simbrief_link,
+            )
+        )
+        dm_view.add_item(
+            discord.ui.Button(
+                label="FlightAware",
+                emoji="🛰️",
+                style=discord.ButtonStyle.link,
+                url=flightaware_link,
+            )
+        )
+
         try:
-            await interaction.user.send(message)
+            await interaction.user.send(embed=dm_embed, view=dm_view)
         except discord.Forbidden:
             await interaction.followup.send(
                 "I couldn't DM you. Please enable direct messages from this server.",
@@ -742,7 +906,9 @@ class FeaturedRoutesCog(commands.Cog):
             if feature_date:
                 target_date = _parse_feature_date(feature_date)
                 selection, routes = await self.model.get_routes_for_date(target_date)
-                embeds = build_featured_routes_embeds(selection, routes)
+                embeds = build_featured_routes_embeds(
+            selection, routes, getattr(self.bot, "flightdata", None)
+        )
                 await interaction.followup.send(
                     content=f"Preview for **{target_date.isoformat()}** (UTC):",
                     embed=embeds[0],
