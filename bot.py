@@ -251,7 +251,7 @@ class MyBot(commands.Bot):
             "cogs.potw_lotw_message",
             "cogs.activity_check",
             "cogs.checkride_tracker",
-            # [DISABLED-V3-LIMIT] "cogs.christmas_operations",
+            "cogs.christmas_operations",
             "cogs.events_announcement",
             "cogs.event_activity_checks",
             "cogs.event_claims",

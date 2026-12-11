@@ -99,6 +99,27 @@ def _get(obj: Any, key: str, default: Any = None) -> Any:
 def _status(schedule: Any) -> Optional[int]:
     try:
         val = _get(schedule, "status")
+        if isinstance(val, str):
+            mapping = {
+                "UNKNOWN": 0,
+                "SCHEDULED": 1,
+                "BOARDING": 2,
+                "BOARDED": 3,
+                "TAXIING_TO_RUNWAY": 4,
+                "TAXIINGTORUNWAY": 4,
+                "IN_FLIGHT": 6,
+                "INFLIGHT": 6,
+                "DIVERTED": 7,
+                "DELAYED": 8,
+                "CANCELLED": 9,
+                "TAXIING_TO_PARKING": 10,
+                "TAXIINGTOPARKING": 10,
+                "ARRIVED": 11,
+                "COMPLETED": 11,
+            }
+            norm = val.strip().upper().replace(" ", "_")
+            if norm in mapping:
+                return mapping[norm]
         return int(val) if val is not None else None
     except (TypeError, ValueError):
         return None
@@ -440,6 +461,19 @@ class TakeoffWindowMonitor(commands.Cog):
             log.exception("Could not obtain live fleet snapshot for takeoff window monitor")
             return
 
+        oryxgate = getattr(self.bot, "oryxgate_manager", None)
+        use_oryxgate = bool(oryxgate is not None and getattr(oryxgate, "is_configured", False))
+
+        schedules_by_ac: Dict[str, List[Dict[str, Any]]] = {}
+        if use_oryxgate:
+            try:
+                sched_resp = await oryxgate.get_fleet_schedules()
+                for sch in (sched_resp.get("data") or {}).get("schedules") or []:
+                    if isinstance(sch, dict) and sch.get("aircraft_id"):
+                        schedules_by_ac.setdefault(str(sch["aircraft_id"]), []).append(sch)
+            except Exception:
+                log.warning("Could not fetch OryxGate /fleet/schedules for takeoff monitor; using snapshot schedules", exc_info=True)
+
         active_tracked_schedule_ids = set()
         now = _utcnow()
 
@@ -451,7 +485,7 @@ class TakeoffWindowMonitor(commands.Cog):
 
                 registration = str(getattr(ac, "registration", "") or "").strip().upper()
                 aircraft_id = str(getattr(ac, "aircraft_id", "") or "")
-                raw_schedules = getattr(ac, "schedules", []) or []
+                raw_schedules = schedules_by_ac.get(aircraft_id) or getattr(ac, "schedules", []) or []
 
                 # Filter active schedules in sequence order
                 active_schedules = [
@@ -474,10 +508,9 @@ class TakeoffWindowMonitor(commands.Cog):
 
                 crew = _crew_members(first_leg)
                 crew_ids = list(dict.fromkeys(filter(None, map(_crew_user_id, crew))))
-                if not crew_ids:
-                    last_pilot_id = str(getattr(ac, "last_pilot_id", "") or "").strip()
-                    if last_pilot_id:
-                        crew_ids = [last_pilot_id]
+                # Never fall back to ac.last_pilot_id on ON_GROUND persistent aircraft when schedule is unassigned
+                if _get(first_leg, "is_assigned") is False:
+                    continue
                 if not crew_ids:
                     continue
 
@@ -585,7 +618,69 @@ class TakeoffWindowMonitor(commands.Cog):
                     delivered_unassign = []
                     failed_unassign = []
 
-                    if removable_ids:
+                    if removable_ids and use_oryxgate:
+                        since_iso = effective_assigned_since.isoformat() + "Z"
+                        target_reg = registration or aircraft_id
+                        for if_user_id in removable_ids:
+                            try:
+                                flights_resp = await oryxgate.get_pilot_flights(
+                                    if_user_id,
+                                    since=since_iso,
+                                    limit=10,
+                                )
+                                flights = (flights_resp.get("data") or {}).get("flights") or []
+                                took_off = any(
+                                    isinstance(f, dict)
+                                    and f.get("has_taken_off")
+                                    and (
+                                        str(f.get("aircraft_id") or "") == aircraft_id
+                                        or str(f.get("callsign") or "").strip().upper() == callsign.strip().upper()
+                                    )
+                                    for f in flights
+                                )
+                                if took_off:
+                                    log.info(
+                                        "Skipping unassign for %s on %s schedule %s: OryxGate /pilots/flights shows takeoff since %s",
+                                        if_user_id, registration, schedule_id, since_iso,
+                                    )
+                                    continue
+                            except Exception:
+                                log.debug(
+                                    "Could not verify /pilots/%s/flights before unassigning %s; proceeding",
+                                    if_user_id, registration, exc_info=True,
+                                )
+
+                            try:
+                                await oryxgate.release_aircraft(
+                                    target_reg,
+                                    pilot_if_user_id=if_user_id,
+                                    schedule_id=schedule_id,
+                                    reason=f"Takeoff window expired ({limit_hours}h)",
+                                )
+                                log.info(
+                                    "Unassigned crew %s from %s schedule %s via OryxGate after %dh takeoff limit expired",
+                                    if_user_id, registration, schedule_id, limit_hours,
+                                )
+                                d, f = await self._send_unassign_dm(
+                                    registration,
+                                    callsign,
+                                    origin_icao,
+                                    destination_icao,
+                                    parked_icao,
+                                    limit_hours,
+                                    if_user_id,
+                                )
+                                if d:
+                                    delivered_unassign.append(d)
+                                if f:
+                                    failed_unassign.append(f)
+                            except Exception:
+                                log.exception(
+                                    "Could not release crew %s from schedule %s on %s via OryxGate",
+                                    if_user_id, schedule_id, registration,
+                                )
+                                failed_unassign.append(f"IF user `{if_user_id}`: removal call failed.")
+                    elif removable_ids:
                         async with await manager.get_client(TOKEN_OWNER_ID) as client:
                             for if_user_id in removable_ids:
                                 try:

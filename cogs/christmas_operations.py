@@ -362,6 +362,15 @@ class FrameSelectView(discord.ui.View):
             await interaction.response.send_message("❌ Frame not found. Please start dispatch again.", ephemeral=True)
             return
 
+        await interaction.response.defer()
+        ok, err = await self.cog.bot.christmas_service.check_frame_schedule_availability(
+            frame["if_org_aircraft_id"],
+            frame["registration"],
+        )
+        if not ok:
+            await interaction.followup.send(f"❌ {err}", ephemeral=True)
+            return
+
         view = OperationSelectView(self.cog, self.pilot, self.owner_discord_id, frame)
         embed = discord.Embed(
             title="🛫 Step 2: Select Christmas Operation",
@@ -372,7 +381,7 @@ class FrameSelectView(discord.ui.View):
             ),
             color=0x8A1538,
         )
-        await interaction.response.edit_message(content=None, embed=embed, view=view)
+        await interaction.edit_original_response(content=None, embed=embed, view=view)
 
 
 class OperationSelectView(discord.ui.View):
