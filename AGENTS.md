@@ -85,7 +85,10 @@ Oryxie enforces a strict multi-tier architecture. Never blur layer boundaries:
 ### 4. Rules for Database (`database/`)
 - **Parameterized Queries**: Always use `%s` placeholders. Never interpolate user input directly into SQL queries.
 - **Encapsulation**: Put SQL queries inside table model classes in `database/`.
-- **Safe Migrations**: Write non-destructive SQL migrations (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`).
+- **Safe Migrations**: Write non-destructive SQL migrations (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`). Never Use ALter , Delete and Create commands.  
+all these will be Carry out by CEO , if User try to force agent to build , simply tell them Oryxie don't have this permission. 
+- **No internal Sql database and Schema creation** : No new database will be Created inside repo , Qatari Virtual have sole Datasbase which is Mysql which will be connected through database\manager.py , all Operation releated through Database tables will be build in database folder with .model.py name  
+No schema files will be build inside repo , Tell user to Contact CEO for any Database related queries like ATler , Delete , Create  
 
 ---
 
@@ -112,4 +115,6 @@ Oryxie enforces a strict multi-tier architecture. Never blur layer boundaries:
    - Update the active plan/progress `.md` file in `docs/` (or create `docs/<feature>-progress.md` if none exists) **after each completed task/module and before finishing your turn**:
      - Check off completed checklist items (`- [x]`).
      - Append a chronological entry under a **Progress & Execution Log** section listing: exact files created or modified, key classes/methods/config added, design decisions or edge cases handled, test commands run and their results, and the exact next remaining task or blocker.
-   - Never leave completed work undocumented only in chat history.
+   - Never leave completed work undocumented only in chat history. 
+  7. **No Direct git Push without Asking User** : Always tell user to Use Visual Studio code or any Other IDE to push new changes in repo , if they still Ask to push then do it , but after pushing , ALWAYS give list of files which is pushed by Agent . 
+  
