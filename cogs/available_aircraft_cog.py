@@ -172,7 +172,29 @@ def _sorted_schedules(schedules):
 
 def _route_status_number(schedule):
     try:
-        return int(_get(schedule, "status", None))
+        raw = _get(schedule, "status", None)
+        if isinstance(raw, str):
+            mapping = {
+                "UNKNOWN": 0,
+                "SCHEDULED": 1,
+                "BOARDING": 2,
+                "BOARDED": 3,
+                "TAXIING_TO_RUNWAY": 4,
+                "TAXIINGTORUNWAY": 4,
+                "IN_FLIGHT": 6,
+                "INFLIGHT": 6,
+                "DIVERTED": 7,
+                "DELAYED": 8,
+                "CANCELLED": 9,
+                "TAXIING_TO_PARKING": 10,
+                "TAXIINGTOPARKING": 10,
+                "ARRIVED": 11,
+                "COMPLETED": 11,
+            }
+            norm = raw.strip().upper().replace(" ", "_")
+            if norm in mapping:
+                return mapping[norm]
+        return int(raw)
     except (TypeError, ValueError):
         return None
 
@@ -595,6 +617,18 @@ class AvailableAircraftCog(commands.Cog):
     async def collect_availability(self, force_refresh=False):
         if not ORG_ID:
             raise RuntimeError("IF_ORGANIZATION_ID is not configured")
+        manager = getattr(self.bot, "if_live_manager", None)
+        if manager is None:
+            raise RuntimeError("Infinite Flight Live manager is not initialized")
+        oryxgate = getattr(self.bot, "oryxgate_manager", None)
+        if oryxgate is not None and getattr(oryxgate, "is_configured", False):
+            return await self._collect_availability_oryxgate(
+                manager,
+                oryxgate,
+                force_refresh=force_refresh,
+            )
+        if not ORG_ID:
+            raise RuntimeError("IF_ORGANIZATION_ID is not configured")
 
         manager = getattr(self.bot, "if_live_manager", None)
 
@@ -602,6 +636,7 @@ class AvailableAircraftCog(commands.Cog):
             raise RuntimeError(
                 "Infinite Flight Live manager is not initialized"
             )
+
 
         async with await manager.get_client(TOKEN_OWNER_ID) as client:
             fleet = await self._get_fleet(client)
@@ -724,7 +759,180 @@ class AvailableAircraftCog(commands.Cog):
             rows.sort(key=lambda row: row[0].upper())
             return rows, failed_count, stopped_rows
 
+    def _partition_availability(self, fleet, live_snapshot, refresh_failed=False):
+        fleet_by_id = {
+            str(_get(ac, "id", "") or _get(ac, "aircraft_id", "")): ac
+            for ac in fleet
+        }
+
+        stopped_rows = []
+        parked_ids = None
+        if live_snapshot is not None:
+            parked_ids = {
+                str(ac.aircraft_id)
+                for ac in live_snapshot.get_parked_aircraft()
+            }
+            for ac in live_snapshot.get_stopped_aircraft():
+                reg = str(getattr(ac, "registration", "") or "").strip().upper()
+                if not reg or reg in RETIRED_REGISTRATIONS:
+                    continue
+                fleet_ac = fleet_by_id.get(str(ac.aircraft_id))
+                model = _aircraft_model(fleet_ac) if fleet_ac else ""
+                sched = ac.active_schedule or {}
+                callsign = sched.get("callsign") or ac.multiplayer_callsign or "No callsign"
+                route = (
+                    f"{sched.get('origin_icao')} → {sched.get('destination_icao')}"
+                    if sched.get("origin_icao") and sched.get("destination_icao")
+                    else "No route"
+                )
+                pilot = ac.last_pilot_username or ac.last_pilot_id or "Unknown"
+                stopped_rows.append(
+                    {
+                        "registration": reg,
+                        "model": model,
+                        "callsign": callsign,
+                        "route": route,
+                        "stopped_display_time": ac.stopped_display_time,
+                        "stopped_at_tod": bool(ac.stopped_at_tod),
+                        "pilot": pilot,
+                    }
+                )
+
+        rows = []
+        failed_count = len(fleet) if refresh_failed else 0
+        for aircraft in fleet:
+            aircraft_id = str(
+                _get(aircraft, "id", "")
+                or _get(aircraft, "aircraft_id", "")
+            )
+            if parked_ids is not None and aircraft_id not in parked_ids:
+                continue
+            cached = self._schedule_cache.get(aircraft_id)
+            if not cached:
+                if not refresh_failed:
+                    failed_count += 1
+                continue
+
+            row = self._availability_row(aircraft, cached[1])
+            if row:
+                rows.append(row)
+
+        rows.sort(key=lambda row: row[0].upper())
+        return rows, failed_count, stopped_rows
+
+    async def _collect_availability_oryxgate(self, manager, oryxgate, force_refresh=False):
+        live_snapshot = await manager.get_live_fleet(
+            ORG_ID,
+            pilot_id=TOKEN_OWNER_ID,
+        )
+        fleet = _available_fleet(list(live_snapshot))
+        fleet_service = getattr(self.bot, "fleet_service", None)
+        if fleet_service is not None and fleet:
+            try:
+                await fleet_service.enrich_fleet(fleet)
+            except Exception:
+                log.exception(
+                    "Could not enrich aircraft availability with VA database models."
+                )
+
+        now = time.monotonic()
+        cache_fresh = all(
+            (
+                str(_get(aircraft, "id", "") or _get(aircraft, "aircraft_id", ""))
+                in self._schedule_cache
+                and now
+                - self._schedule_cache[
+                    str(_get(aircraft, "id", "") or _get(aircraft, "aircraft_id", ""))
+                ][0]
+                < SCHEDULE_CACHE_SECONDS
+            )
+            for aircraft in fleet
+        )
+
+        refresh_failed = False
+        if force_refresh or not cache_fresh:
+            try:
+                sched_resp = await oryxgate.get_fleet_schedules()
+                organization_schedules = (sched_resp.get("data") or {}).get("schedules") or []
+                schedules_by_aircraft = {}
+                for schedule in organization_schedules:
+                    aircraft_id = str(_get(schedule, "aircraft_id") or "")
+                    if aircraft_id:
+                        schedules_by_aircraft.setdefault(
+                            aircraft_id, []
+                        ).append(schedule)
+
+                refreshed_at = time.monotonic()
+                for aircraft in fleet:
+                    aircraft_id = str(
+                        _get(aircraft, "id", "")
+                        or _get(aircraft, "aircraft_id", "")
+                    )
+                    if aircraft_id:
+                        self._schedule_cache[aircraft_id] = (
+                            refreshed_at,
+                            schedules_by_aircraft.get(aircraft_id, []),
+                        )
+            except Exception:
+                refresh_failed = True
+                log.exception(
+                    "Could not refresh OryxGate schedules for "
+                    "/available-aircraft; using cached snapshots where available"
+                )
+
+        return self._partition_availability(fleet, live_snapshot, refresh_failed=refresh_failed)
+
+    async def _search_availability_oryxgate(self, manager, oryxgate, query):
+        live_snapshot = await manager.get_live_fleet(
+            ORG_ID,
+            pilot_id=TOKEN_OWNER_ID,
+        )
+        fleet = list(live_snapshot)
+        fleet_service = getattr(self.bot, "fleet_service", None)
+        if fleet_service is not None and fleet:
+            try:
+                await fleet_service.enrich_fleet(fleet)
+            except Exception:
+                log.exception(
+                    "Could not enrich search availability with VA database models."
+                )
+        known_registrations = {
+            str(_get(aircraft, "registration", "") or "").strip().upper()
+            for aircraft in fleet
+        }
+        fleet.extend(
+            {
+                "id": f"retired:{registration}",
+                "registration": registration,
+            }
+            for registration in sorted(RETIRED_REGISTRATIONS - known_registrations)
+        )
+        aircraft, suggestions = _match_aircraft_registration(fleet, query)
+        if aircraft is None:
+            return None, suggestions
+
+        aircraft_id = str(
+            _get(aircraft, "id", "") or _get(aircraft, "aircraft_id", "")
+        )
+        aircraft_reg = str(_get(aircraft, "registration", "") or "").strip().upper()
+        if aircraft_reg in RETIRED_REGISTRATIONS:
+            aircraft_schedules = []
+        else:
+            sched_resp = await oryxgate.get_aircraft_schedules(aircraft_id or aircraft_reg)
+            aircraft_schedules = (sched_resp.get("data") or {}).get("schedules") or []
+
+        row = self._availability_row(aircraft, aircraft_schedules)
+        return (aircraft, row), []
+
     async def search_availability(self, query):
+        if not ORG_ID:
+            raise RuntimeError("IF_ORGANIZATION_ID is not configured")
+        manager = getattr(self.bot, "if_live_manager", None)
+        if manager is None:
+            raise RuntimeError("Infinite Flight Live manager is not initialized")
+        oryxgate = getattr(self.bot, "oryxgate_manager", None)
+        if oryxgate is not None and getattr(oryxgate, "is_configured", False):
+            return await self._search_availability_oryxgate(manager, oryxgate, query)
         if not ORG_ID:
             raise RuntimeError("IF_ORGANIZATION_ID is not configured")
 
@@ -733,6 +941,7 @@ class AvailableAircraftCog(commands.Cog):
             raise RuntimeError(
                 "Infinite Flight Live manager is not initialized"
             )
+
 
         async with await manager.get_client(TOKEN_OWNER_ID) as client:
             fleet = list(

@@ -86,8 +86,29 @@ def _haversine_nm(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 
 def _schedule_status(schedule: Any) -> Optional[int]:
+    raw = _get(schedule, "status")
+    if isinstance(raw, str):
+        mapping = {
+            "UNKNOWN": int(ScheduledFlightStatus.UNKNOWN),
+            "SCHEDULED": int(ScheduledFlightStatus.SCHEDULED),
+            "BOARDING": int(ScheduledFlightStatus.BOARDING),
+            "BOARDED": int(ScheduledFlightStatus.BOARDED),
+            "TAXIING_TO_RUNWAY": int(ScheduledFlightStatus.TAXIING_TO_RUNWAY),
+            "TAXIINGTORUNWAY": int(ScheduledFlightStatus.TAXIING_TO_RUNWAY),
+            "IN_FLIGHT": int(ScheduledFlightStatus.IN_FLIGHT),
+            "INFLIGHT": int(ScheduledFlightStatus.IN_FLIGHT),
+            "DIVERTED": int(ScheduledFlightStatus.DIVERTED),
+            "DELAYED": int(ScheduledFlightStatus.DELAYED),
+            "CANCELLED": int(ScheduledFlightStatus.CANCELLED),
+            "TAXIING_TO_PARKING": int(ScheduledFlightStatus.TAXIING_TO_PARKING),
+            "TAXIINGTOPARKING": int(ScheduledFlightStatus.TAXIING_TO_PARKING),
+            "ARRIVED": int(ScheduledFlightStatus.ARRIVED),
+            "COMPLETED": int(ScheduledFlightStatus.ARRIVED),
+        }
+        norm = raw.strip().upper().replace(" ", "_")
+        if norm in mapping:
+            return mapping[norm]
     try:
-        raw = _get(schedule, "status")
         return int(raw) if raw is not None else None
     except (TypeError, ValueError):
         return None
@@ -124,6 +145,8 @@ class ChristmasService:
         self._fleet_frames_cache: Optional[Dict[str, Dict[str, Any]]] = None
         self._dispatch_lock = asyncio.Lock()
         self._hangar_location_cache: Dict[str, Tuple[float, str]] = {}
+        self._frame_schedule_cache: Dict[str, Tuple[float, List[Any]]] = {}
+        self._frame_schedule_locks: Dict[str, asyncio.Lock] = {}
 
     def load_config(self, force_reload: bool = False) -> Dict[str, Any]:
         """Load Christmas 2026 operational config from JSON."""
@@ -468,6 +491,69 @@ class ChristmasService:
         db_fleet_svc = getattr(self.bot, "fleet_service", None)
         live_fleet_svc = getattr(manager, "fleet_service", None)
 
+        oryxgate = getattr(self.bot, "oryxgate_manager", None)
+        if oryxgate is not None and getattr(oryxgate, "is_configured", False):
+            try:
+                from api.live_fleet_state import LiveFleetSnapshot
+
+                payload = await oryxgate.get_live_fleet(status="ON_GROUND")
+                snapshot = LiveFleetSnapshot.from_oryxgate_payload(
+                    payload,
+                    organization_id=org_id,
+                )
+                fleet_list = list(snapshot.get_parked_aircraft())
+                if db_fleet_svc is not None and fleet_list:
+                    await db_fleet_svc.enrich_fleet(fleet_list)
+
+                eligible_frames: List[Dict[str, Any]] = []
+                for ac in fleet_list:
+                    reg = str(_get(ac, "registration", "") or "").strip().upper()
+                    if not reg or _strip_reg(reg) in locked_regs:
+                        continue
+                    if not (_get(ac, "is_on_ground", False) or _get(ac, "is_parked", False)):
+                        continue
+                    try:
+                        lat = float(_get(ac, "latitude"))
+                        lon = float(_get(ac, "longitude"))
+                    except (TypeError, ValueError):
+                        continue
+                    dist_nm = _haversine_nm(lat, lon, hub_lat, hub_lon)
+                    if dist_nm > radius_nm:
+                        continue
+
+                    db_ac = _get(ac, "db_aircraft") or {}
+                    db_icao = str(db_ac.get("icao") or "")
+                    livery_name = str(_get(ac, "livery_name") or db_ac.get("liveryname") or "")
+                    model_name = str(_get(ac, "model") or db_ac.get("name") or "")
+                    ok, canonical_icao, capacity = self.is_eligible_qr_passenger_frame(
+                        registration=reg,
+                        icao=db_icao,
+                        livery_name=livery_name,
+                        model_name=model_name,
+                    )
+                    if not ok or not canonical_icao:
+                        continue
+
+                    org_ac_id = str(_get(ac, "aircraft_id") or _get(ac, "id") or "")
+                    content_ac_id = str(_get(ac, "content_aircraft_id") or "")
+                    eligible_frames.append({
+                        "if_org_aircraft_id": org_ac_id,
+                        "content_aircraft_id": content_ac_id,
+                        "registration": reg,
+                        "icao": canonical_icao,
+                        "model": model_name or canonical_icao,
+                        "livery_name": livery_name or "Qatar Airways",
+                        "capacity": capacity,
+                        "distance_nm": round(dist_nm, 1),
+                        "uncrewed_schedules_count": 0,
+                    })
+
+                eligible_frames.sort(key=lambda item: item["registration"])
+                return eligible_frames, None
+            except Exception as exc:
+                log.exception("OryxGate ON_GROUND lookup failed in get_dispatchable_frames_at_hub")
+                return [], f"Could not load live fleet from OryxGate: {exc}"
+
         # Path A: Use warm snapshot from sync_loop / recent live fetch (<5 min) with 0 API calls
         cached_snap = getattr(live_fleet_svc, "_cached_snapshot", None) if live_fleet_svc is not None else None
         cached_at = float(getattr(live_fleet_svc, "_snapshot_created_at", 0.0) or 0.0) if live_fleet_svc is not None else 0.0
@@ -708,6 +794,59 @@ class ChristmasService:
         return self._filter_snapshot_frames_at_hub(
             fleet_list, locked_regs, hub_lat, hub_lon, radius_nm, hub_icao=hub_icao
         ), None
+
+    async def check_frame_schedule_availability(
+        self,
+        org_ac_id: str,
+        registration: str = "",
+    ) -> Tuple[bool, Optional[str]]:
+        """Check whether the selected frame has any crewed non-terminal schedules ahead."""
+        key = str(org_ac_id or registration or "").strip()
+        if not key:
+            return False, "Invalid aircraft identifier."
+
+        now = time.monotonic()
+        cached = self._frame_schedule_cache.get(key)
+        if cached and (now - cached[0]) < 60.0:
+            schedules = cached[1]
+        else:
+            lock = self._frame_schedule_locks.setdefault(key, asyncio.Lock())
+            async with lock:
+                now = time.monotonic()
+                cached = self._frame_schedule_cache.get(key)
+                if cached and (now - cached[0]) < 60.0:
+                    schedules = cached[1]
+                else:
+                    oryxgate = getattr(self.bot, "oryxgate_manager", None)
+                    if oryxgate is not None and getattr(oryxgate, "is_configured", False):
+                        try:
+                            resp = await oryxgate.get_aircraft_schedules(registration or org_ac_id)
+                            schedules = list((resp.get("data") or {}).get("schedules") or [])
+                            self._frame_schedule_cache[key] = (time.monotonic(), schedules)
+                        except Exception as exc:
+                            log.warning("OryxGate schedule check failed for %s: %s", key, exc)
+                            return False, f"Could not verify schedules for `{registration or org_ac_id}`: {exc}"
+                    else:
+                        manager = getattr(self.bot, "if_live_manager", None)
+                        if manager is None:
+                            return False, "Infinite Flight Live is unavailable."
+                        try:
+                            async with await manager.get_client(self.TOKEN_OWNER_ID) as client:
+                                schedules = list(await client.list_aircraft_schedules(org_ac_id) or [])
+                            self._frame_schedule_cache[key] = (time.monotonic(), schedules)
+                        except Exception as exc:
+                            log.warning("IF Live schedule check failed for %s: %s", key, exc)
+                            return False, f"Could not verify schedules for `{registration or org_ac_id}`: {exc}"
+
+        non_terminal = [
+            s for s in (schedules or []) if _schedule_status(s) not in TERMINAL_SCHEDULE_STATUSES
+        ]
+        if any(_get(s, "is_assigned") is True or bool(_get(s, "crew", [])) for s in non_terminal):
+            return (
+                False,
+                f"**{registration or org_ac_id}** already has crewed scheduled flights ahead. Please choose another frame.",
+            )
+        return True, None
 
     def _filter_snapshot_frames_at_hub(
         self,
@@ -1171,19 +1310,40 @@ class ChristmasService:
             if not leg or leg.get("status") != "OPEN":
                 return {"ok": False, "error": "That open return leg is no longer available."}
 
-            async with await manager.get_client(self.TOKEN_OWNER_ID) as client:
-                await client.assign_crew(
-                    str(schedule_id),
+            oryxgate = getattr(self.bot, "oryxgate_manager", None)
+            if oryxgate is not None and getattr(oryxgate, "is_configured", False):
+                reg_target = str(leg["registration"] or "").strip()
+                await oryxgate.claim_aircraft(
+                    reg_target,
                     pilot_if_id,
-                    int(PersistentFlightCrewMemberRole.CAPTAIN),
+                    schedule_id=str(schedule_id),
                 )
                 claimed = await self.bot.christmas_model.claim_open_leg(schedule_id, pilot_id)
                 if not claimed:
                     try:
-                        await client.remove_crew(str(schedule_id), pilot_if_id)
+                        await oryxgate.release_aircraft(
+                            reg_target,
+                            pilot_if_user_id=pilot_if_id,
+                            schedule_id=str(schedule_id),
+                            reason="Open return leg claim rollback",
+                        )
                     except Exception:
-                        log.warning("Rollback remove_crew failed for open leg %s", schedule_id)
+                        log.warning("Rollback release_aircraft failed for open leg %s", schedule_id)
                     return {"ok": False, "error": "That open return leg was claimed by someone else."}
+            else:
+                async with await manager.get_client(self.TOKEN_OWNER_ID) as client:
+                    await client.assign_crew(
+                        str(schedule_id),
+                        pilot_if_id,
+                        int(PersistentFlightCrewMemberRole.CAPTAIN),
+                    )
+                    claimed = await self.bot.christmas_model.claim_open_leg(schedule_id, pilot_id)
+                    if not claimed:
+                        try:
+                            await client.remove_crew(str(schedule_id), pilot_if_id)
+                        except Exception:
+                            log.warning("Rollback remove_crew failed for open leg %s", schedule_id)
+                        return {"ok": False, "error": "That open return leg was claimed by someone else."}
 
         cfg = self.load_config()
         origin = str(leg["origin_icao"]).upper()
@@ -1250,7 +1410,41 @@ class ChristmasService:
         origin_icao: str,
         destination_icao: str,
     ) -> Optional[Dict[str, Any]]:
-        """Auto-detect flight duration from IF API v2 recent flights."""
+        """Auto-detect flight duration from OryxGate pilot flights or IF API v2 recent flights."""
+        origin = str(origin_icao).upper()
+        dest = str(destination_icao).upper()
+
+        oryxgate = getattr(self.bot, "oryxgate_manager", None)
+        pilots_model = getattr(self.bot, "pilots_model", None)
+        if oryxgate is not None and getattr(oryxgate, "is_configured", False) and pilots_model is not None:
+            for uid in (pilot_discord_id, copilot_discord_id):
+                if not uid:
+                    continue
+                try:
+                    pilot_row = await pilots_model.get_pilot_by_discord_id(str(uid))
+                    if_uid = str((pilot_row or {}).get("ifuserid") or "").strip()
+                    if not if_uid:
+                        continue
+                    resp = await oryxgate.get_pilot_flights(if_uid, limit=10)
+                    for flight in (resp.get("data") or {}).get("flights") or []:
+                        if not isinstance(flight, dict):
+                            continue
+                        f_dep = str(flight.get("origin_icao") or flight.get("departure") or "").upper()
+                        f_arr = str(flight.get("destination_icao") or flight.get("arrival") or "").upper()
+                        if f_dep == origin and f_arr == dest:
+                            mins = self.parse_hhmm_to_minutes(str(flight.get("duration") or ""))
+                            if mins is None and flight.get("duration_seconds"):
+                                mins = int(flight["duration_seconds"]) // 60
+                            if mins and mins > 0:
+                                raw_dt = str(flight.get("created_at") or flight.get("date") or "")[:10]
+                                return {
+                                    "total_minutes": mins,
+                                    "duration_str": self.format_hhmm(mins),
+                                    "date": raw_dt or None,
+                                }
+                except Exception:
+                    log.debug("OryxGate pilot flights lookup failed for discord_id=%s", uid, exc_info=True)
+
         filing = getattr(self.bot, "pirep_filing_service", None)
         if filing is None:
             return None
@@ -1504,17 +1698,30 @@ class ChristmasService:
         if not active_legs:
             return
 
-        try:
-            snapshot = await manager.get_live_fleet(org_id)
-        except Exception as exc:
-            log.warning("Christmas sync could not fetch live fleet: %s", exc)
-            return
+        oryxgate = getattr(self.bot, "oryxgate_manager", None)
+        if oryxgate is not None and getattr(oryxgate, "is_configured", False):
+            try:
+                sched_resp = await oryxgate.get_fleet_schedules(include_inactive=True)
+                schedules_by_id = {
+                    str(_get(s, "id")): s
+                    for s in ((sched_resp.get("data") or {}).get("schedules") or [])
+                    if _get(s, "id")
+                }
+            except Exception as exc:
+                log.warning("Christmas sync could not fetch OryxGate schedules: %s", exc)
+                return
+        else:
+            try:
+                snapshot = await manager.get_live_fleet(org_id)
+            except Exception as exc:
+                log.warning("Christmas sync could not fetch live fleet: %s", exc)
+                return
 
-        schedules_by_id = {
-            str(_get(s, "id")): s
-            for s in (getattr(snapshot, "all_schedules", None) or [])
-            if _get(s, "id")
-        }
+            schedules_by_id = {
+                str(_get(s, "id")): s
+                for s in (getattr(snapshot, "all_schedules", None) or [])
+                if _get(s, "id")
+            }
         cancelled_codes: Set[str] = set()
 
         for leg in active_legs:

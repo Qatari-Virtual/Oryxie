@@ -7,7 +7,7 @@ import json
 import logging
 import time
 from collections import Counter
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import discord
 from discord import app_commands
@@ -246,8 +246,70 @@ class OryxGateTestCog(commands.Cog):
                 len(stopped_list),
                 [item.get("registration") for item in stopped_list if isinstance(item, dict)],
             )
+        elif endpoint in ("fleet_schedules", "fleet_aircraft_schedules"):
+            scheds = data.get("schedules") or []
+            assigned_cnt = sum(1 for s in scheds if isinstance(s, dict) and s.get("is_assigned"))
+            log.info(
+                "[ORYXGATE-DEBUG] Schedules summary: count=%s len=%d assigned=%d unassigned=%d",
+                data.get("count"),
+                len(scheds),
+                assigned_cnt,
+                len(scheds) - assigned_cnt,
+            )
+        elif endpoint == "fleet_aircraft":
+            log.info(
+                "[ORYXGATE-DEBUG] Aircraft summary: reg=%s state=%s is_on_ground=%s is_stopped=%s active_schedule=%s",
+                data.get("registration"),
+                data.get("state"),
+                data.get("is_on_ground"),
+                data.get("is_stopped"),
+                (data.get("active_schedule") or {}).get("callsign"),
+            )
+        elif endpoint == "flight_route":
+            pts = data.get("points") or []
+            log.info(
+                "[ORYXGATE-DEBUG] FlightRoute summary: flight_id=%s session_id=%s points=%d",
+                data.get("flight_id"),
+                data.get("session_id"),
+                len(pts),
+            )
+        elif endpoint == "flight_plan":
+            wps = data.get("waypoints") or []
+            log.info(
+                "[ORYXGATE-DEBUG] FlightPlan summary: flight_id=%s waypoints=%d sample=%s",
+                data.get("flight_id"),
+                len(wps),
+                wps[:8],
+            )
+        elif endpoint == "pilot_lookup":
+            log.info(
+                "[ORYXGATE-DEBUG] Pilot summary: pilot_id=%s callsign=%s is_flying=%s current_flight=%s",
+                data.get("pilot_id"),
+                data.get("callsign"),
+                data.get("is_flying"),
+                (data.get("current_flight") or {}).get("registration"),
+            )
+        elif endpoint == "pilot_flights":
+            flights = data.get("flights") or []
+            log.info(
+                "[ORYXGATE-DEBUG] PilotFlights summary: if_user_id=%s count=%s len=%d",
+                data.get("if_user_id"),
+                data.get("count"),
+                len(flights),
+            )
+        elif endpoint == "aircraft_catalog":
+            log.info(
+                "[ORYXGATE-DEBUG] AircraftCatalog summary: entries=%d",
+                len(data),
+            )
 
-    async def _fetch_endpoint(self, manager: OryxGateManager, endpoint: str) -> Dict[str, Any]:
+    async def _fetch_endpoint(
+        self,
+        manager: OryxGateManager,
+        endpoint: str,
+        target: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        clean_target = (target or "").strip() or None
         if endpoint == "health":
             return await manager.get_health()
         if endpoint == "fleet_live":
@@ -260,6 +322,26 @@ class OryxGateTestCog(commands.Cog):
             return await manager.get_live_fleet(status="STOPPED")
         if endpoint == "fleet_stopped":
             return await manager.get_stopped_fleet()
+        if endpoint == "fleet_schedules":
+            return await manager.get_fleet_schedules(registration_or_id=clean_target)
+        if endpoint == "aircraft_catalog":
+            return await manager.get_aircraft_catalog()
+
+        if not clean_target:
+            raise ValueError(f"The `target` parameter is required for `{endpoint}`.")
+
+        if endpoint == "fleet_aircraft":
+            return await manager.get_aircraft(clean_target)
+        if endpoint == "fleet_aircraft_schedules":
+            return await manager.get_aircraft_schedules(clean_target)
+        if endpoint == "flight_route":
+            return await manager.get_flight_route(clean_target)
+        if endpoint == "flight_plan":
+            return await manager.get_flight_plan(clean_target)
+        if endpoint == "pilot_lookup":
+            return await manager.get_pilot(clean_target)
+        if endpoint == "pilot_flights":
+            return await manager.get_pilot_flights(clean_target, limit=20)
         raise ValueError(f"Unsupported endpoint selection: {endpoint}")
 
     @staticmethod
@@ -374,6 +456,121 @@ class OryxGateTestCog(commands.Cog):
                 embeds.append(embed)
             return embeds
 
+        if endpoint in ("fleet_schedules", "fleet_aircraft_schedules"):
+            scheds = data.get("schedules") or []
+            count = data.get("count", len(scheds))
+            lines = []
+            for item in scheds:
+                if not isinstance(item, dict):
+                    continue
+                reg = item.get("registration") or "?"
+                cs = item.get("callsign") or "No callsign"
+                orig = item.get("origin_icao") or "???"
+                dest = item.get("destination_icao") or "???"
+                status = item.get("status") or "Unknown"
+                assigned = "Assigned" if item.get("is_assigned") else "Open"
+                lines.append(f"`{reg}` · `{cs}` ({orig}→{dest}) · {status} · **{assigned}**")
+
+            pages = [lines[i : i + ITEMS_PER_PAGE] for i in range(0, len(lines), ITEMS_PER_PAGE)] or [[]]
+            embeds = []
+            for idx, page_lines in enumerate(pages, start=1):
+                embed = discord.Embed(title=f"OryxGate Interpreter · {endpoint}", color=discord.Color.blue())
+                embed.add_field(name="Schedule Count", value=f"**{count}**", inline=True)
+                body = "\n".join(page_lines) if page_lines else "No schedules returned."
+                embed.add_field(name="Schedules", value=body[:1024], inline=False)
+                footer = self._build_footer(meta, idx, len(pages))
+                if footer:
+                    embed.set_footer(text=footer)
+                embeds.append(embed)
+            return embeds
+
+        if endpoint == "fleet_aircraft":
+            reg = data.get("registration", "Unknown")
+            state = data.get("state", "UNKNOWN")
+            sched = data.get("active_schedule") or {}
+            pilot = data.get("pilot") or {}
+            embed = discord.Embed(title=f"OryxGate Interpreter · {reg}", color=discord.Color.blue())
+            embed.add_field(name="State", value=f"`{state}`", inline=True)
+            embed.add_field(name="Pilot", value=f"{pilot.get('username') or pilot.get('user_id') or 'None'}", inline=True)
+            if sched:
+                embed.add_field(
+                    name="Active Schedule",
+                    value=(
+                        f"`{sched.get('callsign')}` ({sched.get('origin_icao')}→{sched.get('destination_icao')}) "
+                        f"· `{sched.get('status')}` · assigned=`{sched.get('is_assigned')}`"
+                    ),
+                    inline=False,
+                )
+            footer = self._build_footer(meta)
+            if footer:
+                embed.set_footer(text=footer)
+            return [embed]
+
+        if endpoint in ("flight_route", "flight_plan"):
+            embed = discord.Embed(title=f"OryxGate Interpreter · {endpoint}", color=discord.Color.blue())
+            embed.add_field(name="Flight ID", value=f"`{data.get('flight_id')}`", inline=True)
+            embed.add_field(name="Session ID", value=f"`{data.get('session_id')}`", inline=True)
+            if endpoint == "flight_route":
+                pts = data.get("points") or []
+                embed.add_field(name="Breadcrumb Points", value=f"**{len(pts)}**", inline=True)
+                if pts:
+                    last = pts[-1]
+                    embed.add_field(
+                        name="Latest Point",
+                        value=f"Lat `{last.get('latitude')}`, Lon `{last.get('longitude')}`, Alt `{last.get('altitude')}`, GS `{last.get('ground_speed')}`",
+                        inline=False,
+                    )
+            else:
+                wps = data.get("waypoints") or []
+                embed.add_field(name="Waypoints", value=f"**{len(wps)}**", inline=True)
+                if wps:
+                    embed.add_field(name="Route", value=" ".join(str(w) for w in wps)[:1024], inline=False)
+            footer = self._build_footer(meta)
+            if footer:
+                embed.set_footer(text=footer)
+            return [embed]
+
+        if endpoint == "pilot_lookup":
+            embed = discord.Embed(title=f"OryxGate Interpreter · Pilot {data.get('callsign', '')}", color=discord.Color.blue())
+            embed.add_field(name="Pilot ID", value=f"`{data.get('pilot_id')}`", inline=True)
+            embed.add_field(name="Callsign", value=f"`{data.get('callsign')}`", inline=True)
+            embed.add_field(name="Flying", value=f"`{data.get('is_flying')}`", inline=True)
+            cf = data.get("current_flight") or {}
+            if cf:
+                embed.add_field(
+                    name="Current Flight",
+                    value=f"`{cf.get('registration')}` · `{cf.get('callsign')}` · TOD=`{cf.get('stopped_at_tod')}`",
+                    inline=False,
+                )
+            footer = self._build_footer(meta)
+            if footer:
+                embed.set_footer(text=footer)
+            return [embed]
+
+        if endpoint == "pilot_flights":
+            flights = data.get("flights") or []
+            lines = [
+                f"`{f.get('callsign')}` ({f.get('origin_icao')}→{f.get('destination_icao')}) · active=`{f.get('is_active')}` · takeoff=`{f.get('has_taken_off')}`"
+                for f in flights[:ITEMS_PER_PAGE]
+                if isinstance(f, dict)
+            ]
+            embed = discord.Embed(title="OryxGate Interpreter · Pilot Flights", color=discord.Color.blue())
+            embed.add_field(name="Flights", value="\n".join(lines)[:1024] if lines else "No flights returned.", inline=False)
+            footer = self._build_footer(meta)
+            if footer:
+                embed.set_footer(text=footer)
+            return [embed]
+
+        if endpoint == "aircraft_catalog":
+            sample = [f"`{k}` → `{v}`" for k, v in list(data.items())[:25]]
+            embed = discord.Embed(title="OryxGate Interpreter · Aircraft Catalog", color=discord.Color.blue())
+            embed.add_field(name="Total Types", value=f"**{len(data)}**", inline=True)
+            embed.add_field(name="Sample (up to 25)", value=", ".join(sample)[:1024] if sample else "Empty", inline=False)
+            footer = self._build_footer(meta)
+            if footer:
+                embed.set_footer(text=footer)
+            return [embed]
+
         embed = discord.Embed(title=f"OryxGate Interpreter · {endpoint}", color=discord.Color.blue())
         embed.description = "No interpreter defined for this endpoint yet."
         return [embed]
@@ -387,6 +584,7 @@ class OryxGateTestCog(commands.Cog):
     @app_commands.describe(
         endpoint="Which OryxGate endpoint to call",
         mode="Return raw JSON or run the interpreter",
+        target="Optional/required target: registration/UUID, flight_id, or pilot identifier",
     )
     @app_commands.choices(
         endpoint=[
@@ -396,6 +594,14 @@ class OryxGateTestCog(commands.Cog):
             app_commands.Choice(name="Live Fleet - On Ground", value="fleet_live_on_ground"),
             app_commands.Choice(name="Live Fleet - Stopped", value="fleet_live_stopped"),
             app_commands.Choice(name="Stopped Fleet (GET /fleet/stopped)", value="fleet_stopped"),
+            app_commands.Choice(name="Fleet Schedules (GET /fleet/schedules)", value="fleet_schedules"),
+            app_commands.Choice(name="Aircraft Detail (GET /fleet/aircraft/{id})", value="fleet_aircraft"),
+            app_commands.Choice(name="Aircraft Schedules (GET /fleet/aircraft/{id}/schedules)", value="fleet_aircraft_schedules"),
+            app_commands.Choice(name="Flight Route (GET /flights/{id}/route)", value="flight_route"),
+            app_commands.Choice(name="Flight Plan (GET /flights/{id}/flightplan)", value="flight_plan"),
+            app_commands.Choice(name="Pilot Lookup (GET /pilots/{id})", value="pilot_lookup"),
+            app_commands.Choice(name="Pilot Flights (GET /pilots/{if_uid}/flights)", value="pilot_flights"),
+            app_commands.Choice(name="Aircraft Catalog (GET /aircraft/catalog)", value="aircraft_catalog"),
         ],
         mode=[
             app_commands.Choice(name="Raw JSON", value="raw"),
@@ -407,15 +613,17 @@ class OryxGateTestCog(commands.Cog):
         interaction: discord.Interaction,
         endpoint: app_commands.Choice[str],
         mode: app_commands.Choice[str],
+        target: Optional[str] = None,
     ) -> None:
         log.info(
-            "[ORYXGATE-DEBUG] /oryxgate-test invoked by user=%s (%s) guild=%s channel=%s endpoint=%s mode=%s",
+            "[ORYXGATE-DEBUG] /oryxgate-test invoked by user=%s (%s) guild=%s channel=%s endpoint=%s mode=%s target=%s",
             interaction.user,
             interaction.user.id,
             interaction.guild_id,
             interaction.channel_id,
             endpoint.value,
             mode.value,
+            target,
         )
         await interaction.response.defer(ephemeral=False, thinking=True)
         self._log_runtime_wiring(f"cmd:{endpoint.value}")
@@ -440,7 +648,7 @@ class OryxGateTestCog(commands.Cog):
         started = time.monotonic()
         try:
             log.info("[ORYXGATE-DEBUG] Calling manager for endpoint=%s ...", endpoint.value)
-            payload = await self._fetch_endpoint(manager, endpoint.value)
+            payload = await self._fetch_endpoint(manager, endpoint.value, target=target)
             elapsed_ms = (time.monotonic() - started) * 1000.0
             self._log_payload_summary(endpoint.value, payload, elapsed_ms)
         except OryxGateError as exc:
