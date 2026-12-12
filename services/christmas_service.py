@@ -280,7 +280,7 @@ class ChristmasService:
         livery_name: str = "",
         model_name: str = "",
     ) -> Tuple[bool, Optional[str], int]:
-        """Validate whether a frame is an eligible Qatar Airways passenger aircraft."""
+        """Validate whether a frame is an eligible Qatar Airways passenger aircraft using livery_name."""
         cfg = self.load_config()
         reg_upper = str(registration or "").strip().upper()
         reg_key = _strip_reg(reg_upper)
@@ -293,28 +293,12 @@ class ChristmasService:
         if reg_key in excluded_keys or is_cargo_registration(reg_upper) or is_cargo_registration(reg_key):
             return False, None, 0
 
-        if (
-            airline_name_for_registration(reg_upper) != "Qatar Airways"
-            or airline_name_for_registration(reg_key) != "Qatar Airways"
-        ):
-            return False, None, 0
-
-        frames_meta = self._load_fleet_frames()
-        frame_entry = frames_meta.get(reg_key)
-        if frame_entry:
-            frame_livery = str(frame_entry.get("livery") or "").strip().lower()
-            if frame_livery and ("cargo" in frame_livery or "qatar" not in frame_livery):
-                return False, None, 0
-
         livery_lower = str(livery_name or "").strip().lower()
-        if livery_lower and livery_lower not in ("standard", "va fleet", "unknown"):
-            if "cargo" in livery_lower or "qatar" not in livery_lower:
-                return False, None, 0
-        elif not frame_entry and not reg_key.startswith("A7"):
+        if "qatar" not in livery_lower or "cargo" in livery_lower:
             return False, None, 0
 
         caps = cfg.get("aircraft_capacities") or {}
-        candidate_icao = str(icao or (frame_entry or {}).get("icao") or "").strip().upper()
+        candidate_icao = str(icao or "").strip().upper()
         if not candidate_icao or candidate_icao == "XXXX":
             candidate_icao = self._infer_icao_from_model_name(model_name)
 
@@ -521,10 +505,23 @@ class ChristmasService:
                     if dist_nm > radius_nm:
                         continue
 
+                    content_ac_id = str(_get(ac, "content_aircraft_id") or "")
+                    livery_map = getattr(self.bot, "livery_name_map", None) or {}
+                    ac_name_map = getattr(self.bot, "aircraft_name_map", None) or {}
                     db_ac = _get(ac, "db_aircraft") or {}
                     db_icao = str(db_ac.get("icao") or "")
-                    livery_name = str(_get(ac, "livery_name") or db_ac.get("liveryname") or "")
-                    model_name = str(_get(ac, "model") or db_ac.get("name") or "")
+                    livery_name = str(
+                        _get(ac, "livery_name")
+                        or db_ac.get("liveryname")
+                        or livery_map.get(content_ac_id)
+                        or ""
+                    )
+                    model_name = str(
+                        _get(ac, "model")
+                        or db_ac.get("name")
+                        or ac_name_map.get(content_ac_id)
+                        or ""
+                    )
                     ok, canonical_icao, capacity = self.is_eligible_qr_passenger_frame(
                         registration=reg,
                         icao=db_icao,
@@ -535,7 +532,6 @@ class ChristmasService:
                         continue
 
                     org_ac_id = str(_get(ac, "aircraft_id") or _get(ac, "id") or "")
-                    content_ac_id = str(_get(ac, "content_aircraft_id") or "")
                     eligible_frames.append({
                         "if_org_aircraft_id": org_ac_id,
                         "content_aircraft_id": content_ac_id,

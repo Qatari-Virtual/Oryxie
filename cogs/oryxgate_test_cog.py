@@ -303,45 +303,113 @@ class OryxGateTestCog(commands.Cog):
                 len(data),
             )
 
+    @staticmethod
+    def _is_uuid(value: str) -> bool:
+        parts = value.strip().split("-")
+        return len(parts) == 5 and all(len(p) == n for p, n in zip(parts, (8, 4, 4, 4, 12)))
+
+    async def _resolve_target(
+        self,
+        manager: OryxGateManager,
+        endpoint: str,
+        target: Optional[str],
+    ) -> Optional[str]:
+        """Resolve or auto-discover a valid target value for endpoints that require one."""
+        clean = (target or "").strip() or None
+
+        if endpoint in ("health", "fleet_live", "fleet_live_in_flight", "fleet_live_on_ground", "fleet_live_stopped", "fleet_stopped", "fleet_schedules", "aircraft_catalog"):
+            return clean
+
+        if endpoint in ("fleet_aircraft", "fleet_aircraft_schedules"):
+            if clean:
+                return clean
+            live = await manager.get_live_fleet()
+            aircraft = ((live.get("data") or {}).get("aircraft") or [])
+            for ac in aircraft:
+                if isinstance(ac, dict) and ac.get("registration"):
+                    return str(ac["registration"])
+            raise ValueError("No aircraft found in /fleet/live to auto-select.")
+
+        if endpoint in ("flight_route", "flight_plan"):
+            if clean and self._is_uuid(clean):
+                return clean
+            if clean:
+                ac_resp = await manager.get_aircraft(clean)
+                mp = ((ac_resp.get("data") or {}).get("multiplayer") or {})
+                fid = mp.get("flight_id")
+                if fid:
+                    return str(fid)
+                raise ValueError(f"Aircraft `{clean}` has no active multiplayer `flight_id`.")
+            live = await manager.get_live_fleet(status="IN_FLIGHT")
+            for ac in ((live.get("data") or {}).get("aircraft") or []):
+                fid = ((ac.get("multiplayer") or {}).get("flight_id")) if isinstance(ac, dict) else None
+                if fid:
+                    return str(fid)
+            raise ValueError("No active IN_FLIGHT aircraft with a `flight_id` found right now.")
+
+        if endpoint == "pilot_lookup":
+            if clean:
+                return clean
+            live = await manager.get_live_fleet()
+            for ac in ((live.get("data") or {}).get("aircraft") or []):
+                uid = ((ac.get("pilot") or {}).get("user_id")) if isinstance(ac, dict) else None
+                if uid:
+                    return str(uid)
+            raise ValueError("No pilot `user_id` found in /fleet/live to auto-select.")
+
+        if endpoint == "pilot_flights":
+            if clean and self._is_uuid(clean):
+                return clean
+            if clean:
+                pilot_resp = await manager.get_pilot(clean)
+                uid = (pilot_resp.get("data") or {}).get("if_user_id")
+                if uid:
+                    return str(uid)
+                raise ValueError(f"Could not resolve `if_user_id` for pilot `{clean}`.")
+            live = await manager.get_live_fleet()
+            for ac in ((live.get("data") or {}).get("aircraft") or []):
+                uid = ((ac.get("pilot") or {}).get("user_id")) if isinstance(ac, dict) else None
+                if uid:
+                    return str(uid)
+            raise ValueError("No pilot `user_id` found in /fleet/live to auto-select.")
+
+        return clean
+
     async def _fetch_endpoint(
         self,
         manager: OryxGateManager,
         endpoint: str,
         target: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        clean_target = (target or "").strip() or None
+    ) -> tuple[Dict[str, Any], Optional[str]]:
+        resolved = await self._resolve_target(manager, endpoint, target)
         if endpoint == "health":
-            return await manager.get_health()
+            return await manager.get_health(), resolved
         if endpoint == "fleet_live":
-            return await manager.get_live_fleet()
+            return await manager.get_live_fleet(), resolved
         if endpoint == "fleet_live_in_flight":
-            return await manager.get_live_fleet(status="IN_FLIGHT")
+            return await manager.get_live_fleet(status="IN_FLIGHT"), resolved
         if endpoint == "fleet_live_on_ground":
-            return await manager.get_live_fleet(status="ON_GROUND")
+            return await manager.get_live_fleet(status="ON_GROUND"), resolved
         if endpoint == "fleet_live_stopped":
-            return await manager.get_live_fleet(status="STOPPED")
+            return await manager.get_live_fleet(status="STOPPED"), resolved
         if endpoint == "fleet_stopped":
-            return await manager.get_stopped_fleet()
+            return await manager.get_stopped_fleet(), resolved
         if endpoint == "fleet_schedules":
-            return await manager.get_fleet_schedules(registration_or_id=clean_target)
+            return await manager.get_fleet_schedules(registration_or_id=resolved), resolved
         if endpoint == "aircraft_catalog":
-            return await manager.get_aircraft_catalog()
-
-        if not clean_target:
-            raise ValueError(f"The `target` parameter is required for `{endpoint}`.")
-
+            return await manager.get_aircraft_catalog(), resolved
         if endpoint == "fleet_aircraft":
-            return await manager.get_aircraft(clean_target)
+            return await manager.get_aircraft(resolved), resolved
         if endpoint == "fleet_aircraft_schedules":
-            return await manager.get_aircraft_schedules(clean_target)
+            return await manager.get_aircraft_schedules(resolved), resolved
         if endpoint == "flight_route":
-            return await manager.get_flight_route(clean_target)
+            return await manager.get_flight_route(resolved), resolved
         if endpoint == "flight_plan":
-            return await manager.get_flight_plan(clean_target)
+            return await manager.get_flight_plan(resolved), resolved
         if endpoint == "pilot_lookup":
-            return await manager.get_pilot(clean_target)
+            return await manager.get_pilot(resolved), resolved
         if endpoint == "pilot_flights":
-            return await manager.get_pilot_flights(clean_target, limit=20)
+            return await manager.get_pilot_flights(resolved, limit=20), resolved
         raise ValueError(f"Unsupported endpoint selection: {endpoint}")
 
     @staticmethod
@@ -463,13 +531,20 @@ class OryxGateTestCog(commands.Cog):
             for item in scheds:
                 if not isinstance(item, dict):
                     continue
-                reg = item.get("registration") or "?"
+                reg = item.get("registration") or (str(item.get("aircraft_id") or "")[:8] or "?")
                 cs = item.get("callsign") or "No callsign"
                 orig = item.get("origin_icao") or "???"
                 dest = item.get("destination_icao") or "???"
                 status = item.get("status") or "Unknown"
-                assigned = "Assigned" if item.get("is_assigned") else "Open"
-                lines.append(f"`{reg}` · `{cs}` ({orig}→{dest}) · {status} · **{assigned}**")
+                seq = item.get("sequence")
+                crew_names = [
+                    str(c.get("username") or c.get("user_id") or "?")
+                    for c in (item.get("crew") or [])
+                    if isinstance(c, dict)
+                ]
+                crew_txt = ", ".join(crew_names) if crew_names else "Open"
+                seq_txt = f"#{seq} · " if seq is not None else ""
+                lines.append(f"`{reg}` · {seq_txt}`{cs}` ({orig}→{dest}) · `{status}` · **{crew_txt}**")
 
             pages = [lines[i : i + ITEMS_PER_PAGE] for i in range(0, len(lines), ITEMS_PER_PAGE)] or [[]]
             embeds = []
@@ -487,17 +562,52 @@ class OryxGateTestCog(commands.Cog):
         if endpoint == "fleet_aircraft":
             reg = data.get("registration", "Unknown")
             state = data.get("state", "UNKNOWN")
+            telem = data.get("telemetry") or {}
+            mp = data.get("multiplayer") or {}
             sched = data.get("active_schedule") or {}
             pilot = data.get("pilot") or {}
-            embed = discord.Embed(title=f"OryxGate Interpreter · {reg}", color=discord.Color.blue())
+            color = (
+                discord.Color.red()
+                if data.get("is_stopped")
+                else (discord.Color.green() if data.get("is_actively_flying") else discord.Color.blue())
+            )
+            embed = discord.Embed(title=f"OryxGate Interpreter · {reg}", color=color)
             embed.add_field(name="State", value=f"`{state}`", inline=True)
             embed.add_field(name="Pilot", value=f"{pilot.get('username') or pilot.get('user_id') or 'None'}", inline=True)
+            embed.add_field(
+                name="Telemetry",
+                value=(
+                    f"Alt `{round(float(telem.get('altitude') or 0)):,} ft` · "
+                    f"GS `{round(float(telem.get('ground_speed') or 0))} kts` · "
+                    f"HDG `{round(float(telem.get('heading') or 0))}°`"
+                ),
+                inline=False,
+            )
+            if data.get("is_stopped"):
+                tod_txt = "TOD Hold" if data.get("stopped_at_tod") else "Airborne"
+                embed.add_field(
+                    name="Stopped Details",
+                    value=f"{tod_txt} · **{data.get('stopped_display_time') or 'N/A'}**",
+                    inline=False,
+                )
+            if mp.get("is_in_multiplayer"):
+                embed.add_field(
+                    name="Multiplayer",
+                    value=f"{mp.get('session_name') or 'Server'} · `{mp.get('callsign')}` · `{mp.get('flight_id')}`",
+                    inline=False,
+                )
             if sched:
+                crew_names = [
+                    str(c.get("username") or c.get("user_id") or "?")
+                    for c in (sched.get("crew") or [])
+                    if isinstance(c, dict)
+                ]
                 embed.add_field(
                     name="Active Schedule",
                     value=(
                         f"`{sched.get('callsign')}` ({sched.get('origin_icao')}→{sched.get('destination_icao')}) "
                         f"· `{sched.get('status')}` · assigned=`{sched.get('is_assigned')}`"
+                        + (f" · crew: {', '.join(crew_names)}" if crew_names else "")
                     ),
                     inline=False,
                 )
@@ -512,17 +622,24 @@ class OryxGateTestCog(commands.Cog):
             embed.add_field(name="Session ID", value=f"`{data.get('session_id')}`", inline=True)
             if endpoint == "flight_route":
                 pts = data.get("points") or []
-                embed.add_field(name="Breadcrumb Points", value=f"**{len(pts)}**", inline=True)
+                embed.add_field(name="Breadcrumb Points", value=f"**{data.get('count', len(pts))}**", inline=True)
                 if pts:
-                    last = pts[-1]
+                    first, last = pts[0], pts[-1]
                     embed.add_field(
-                        name="Latest Point",
-                        value=f"Lat `{last.get('latitude')}`, Lon `{last.get('longitude')}`, Alt `{last.get('altitude')}`, GS `{last.get('ground_speed')}`",
+                        name="First → Latest Point",
+                        value=(
+                            f"Start: `{str(first.get('date') or '')[:19]}` · Alt `{round(float(first.get('altitude') or 0)):,} ft`\n"
+                            f"Latest: `{str(last.get('date') or '')[:19]}` · Lat `{round(float(last.get('latitude') or 0), 4)}`, "
+                            f"Lon `{round(float(last.get('longitude') or 0), 4)}` · Alt `{round(float(last.get('altitude') or 0)):,} ft` · "
+                            f"GS `{round(float(last.get('ground_speed') or 0))} kts`"
+                        ),
                         inline=False,
                     )
             else:
                 wps = data.get("waypoints") or []
                 embed.add_field(name="Waypoints", value=f"**{len(wps)}**", inline=True)
+                if data.get("last_update"):
+                    embed.add_field(name="Last Update", value=f"`{data.get('last_update')}`", inline=True)
                 if wps:
                     embed.add_field(name="Route", value=" ".join(str(w) for w in wps)[:1024], inline=False)
             footer = self._build_footer(meta)
@@ -531,15 +648,27 @@ class OryxGateTestCog(commands.Cog):
             return [embed]
 
         if endpoint == "pilot_lookup":
-            embed = discord.Embed(title=f"OryxGate Interpreter · Pilot {data.get('callsign', '')}", color=discord.Color.blue())
+            embed = discord.Embed(
+                title=f"OryxGate Interpreter · Pilot {data.get('callsign', '')}",
+                color=discord.Color.green() if data.get("is_flying") else discord.Color.blue(),
+            )
             embed.add_field(name="Pilot ID", value=f"`{data.get('pilot_id')}`", inline=True)
-            embed.add_field(name="Callsign", value=f"`{data.get('callsign')}`", inline=True)
+            embed.add_field(name="Name", value=f"{data.get('name') or 'Unknown'}", inline=True)
             embed.add_field(name="Flying", value=f"`{data.get('is_flying')}`", inline=True)
+            if data.get("discord_id"):
+                embed.add_field(name="Discord", value=f"<@{data.get('discord_id')}>", inline=True)
+            if data.get("if_user_id"):
+                embed.add_field(name="IF User ID", value=f"`{data.get('if_user_id')}`", inline=True)
             cf = data.get("current_flight") or {}
             if cf:
+                telem = cf.get("telemetry") or {}
                 embed.add_field(
                     name="Current Flight",
-                    value=f"`{cf.get('registration')}` · `{cf.get('callsign')}` · TOD=`{cf.get('stopped_at_tod')}`",
+                    value=(
+                        f"`{cf.get('registration')}` · `{cf.get('callsign')}` · TOD=`{cf.get('stopped_at_tod')}`\n"
+                        f"Alt `{round(float(telem.get('altitude') or 0)):,} ft` · "
+                        f"GS `{round(float(telem.get('ground_speed') or 0))} kts`"
+                    ),
                     inline=False,
                 )
             footer = self._build_footer(meta)
@@ -550,11 +679,14 @@ class OryxGateTestCog(commands.Cog):
         if endpoint == "pilot_flights":
             flights = data.get("flights") or []
             lines = [
-                f"`{f.get('callsign')}` ({f.get('origin_icao')}→{f.get('destination_icao')}) · active=`{f.get('is_active')}` · takeoff=`{f.get('has_taken_off')}`"
+                f"`{f.get('callsign')}` ({f.get('origin_icao')}→{f.get('destination_icao')}) · "
+                f"`{str(f.get('created_at') or '')[:10]}` · active=`{f.get('is_active')}` · takeoff=`{f.get('has_taken_off')}`"
                 for f in flights[:ITEMS_PER_PAGE]
                 if isinstance(f, dict)
             ]
             embed = discord.Embed(title="OryxGate Interpreter · Pilot Flights", color=discord.Color.blue())
+            embed.add_field(name="IF User ID", value=f"`{data.get('if_user_id')}`", inline=True)
+            embed.add_field(name="Count", value=f"**{data.get('count', len(flights))}**", inline=True)
             embed.add_field(name="Flights", value="\n".join(lines)[:1024] if lines else "No flights returned.", inline=False)
             footer = self._build_footer(meta)
             if footer:
@@ -647,9 +779,10 @@ class OryxGateTestCog(commands.Cog):
 
         started = time.monotonic()
         try:
-            log.info("[ORYXGATE-DEBUG] Calling manager for endpoint=%s ...", endpoint.value)
-            payload = await self._fetch_endpoint(manager, endpoint.value, target=target)
+            log.info("[ORYXGATE-DEBUG] Calling manager for endpoint=%s target=%s ...", endpoint.value, target)
+            payload, resolved_target = await self._fetch_endpoint(manager, endpoint.value, target=target)
             elapsed_ms = (time.monotonic() - started) * 1000.0
+            log.info("[ORYXGATE-DEBUG] Resolved target=%s for endpoint=%s", resolved_target, endpoint.value)
             self._log_payload_summary(endpoint.value, payload, elapsed_ms)
         except OryxGateError as exc:
             elapsed_ms = (time.monotonic() - started) * 1000.0
