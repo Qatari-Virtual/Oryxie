@@ -570,9 +570,11 @@ class FeaturedRoutesCog(commands.Cog):
         self.daily_publisher.cancel()
         self.dispatch_view.stop()
 
-    def _is_staff(self, interaction: discord.Interaction) -> bool:
-        perms = getattr(interaction.user, "guild_permissions", None)
-        return bool(perms and perms.administrator)
+    async def _is_staff(self, interaction: discord.Interaction) -> bool:
+        pilots_model = getattr(self.bot, "pilots_model", None)
+        if pilots_model is None:
+            return False
+        return await pilots_model.is_senior_management(str(interaction.user.id))
 
     async def _get_channel(self):
         if self.channel_id is None:
@@ -879,7 +881,6 @@ class FeaturedRoutesCog(commands.Cog):
         name="featured_routes_preview",
         description="Preview Feature Routes from available dates (±5 days UTC).",
     )
-    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(
         feature_date="Optional specific date in YYYY-MM-DD format; omit to pick from ±5 days."
     )
@@ -888,19 +889,13 @@ class FeaturedRoutesCog(commands.Cog):
         interaction: discord.Interaction,
         feature_date: Optional[str] = None,
     ) -> None:
-        if not self._is_staff(interaction):
-            try:
-                await interaction.response.send_message(
-                    "Limited to Administrators only.",
-                    ephemeral=True,
-                )
-            except discord.HTTPException:
-                logger.warning(
-                    "Could not send /featured_routes_preview permission response.",
-                    exc_info=True,
-                )
-            return
         if not await _defer_ephemeral(interaction):
+            return
+        if not await self._is_staff(interaction):
+            await interaction.followup.send(
+                "Limited to QRV001–QRV007 only.",
+                ephemeral=True,
+            )
             return
         try:
             if feature_date:
@@ -961,7 +956,6 @@ class FeaturedRoutesCog(commands.Cog):
         name="featured_routes_publish",
         description="Manually publish Feature Routes for a UTC date.",
     )
-    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(
         feature_date="Date to publish in YYYY-MM-DD format; defaults to today UTC."
     )
@@ -970,19 +964,13 @@ class FeaturedRoutesCog(commands.Cog):
         interaction: discord.Interaction,
         feature_date: Optional[str] = None,
     ) -> None:
-        if not self._is_staff(interaction):
-            try:
-                await interaction.response.send_message(
-                    "Limited to Administrators only.",
-                    ephemeral=True,
-                )
-            except discord.HTTPException:
-                logger.warning(
-                    "Could not send manual publication permission response.",
-                    exc_info=True,
-                )
-            return
         if not await _defer_ephemeral(interaction):
+            return
+        if not await self._is_staff(interaction):
+            await interaction.followup.send(
+                "Limited to QRV001–QRV007 only.",
+                ephemeral=True,
+            )
             return
         try:
             target_date = _parse_feature_date(feature_date)
