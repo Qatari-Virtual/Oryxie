@@ -1447,7 +1447,7 @@ class ChristmasOperationsCog(commands.Cog):
             name="✈️ Airlift Pipeline",
             value=(
                 f"> 🛬 **East → {hub}:** **{east_collected:,}** collected · **{east_reserved:,}** in transit · **{east_available:,}** left\n"
-                f"> 🛫 **{hub} Hub:** **{othh_available:,} PAX** ready for West · **{othh_reserved:,}** reserved *(Total: {othh_pool:,})*\n"
+                f"> 🇶🇦 **{hub} Hub:** **{othh_available:,} PAX** ready for West · **{othh_reserved:,}** reserved *(Total: {othh_pool:,})*\n"
                 f"> 🏠 **West Delivered:** **{west_delivered:,} PAX** home · **{active_dispatches}** active dispatches"
             ),
             inline=False,
