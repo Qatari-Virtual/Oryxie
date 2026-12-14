@@ -252,6 +252,7 @@ class MyBot(commands.Bot):
             "cogs.activity_check",
             "cogs.checkride_tracker",
             "cogs.christmas_operations",
+            "cogs.special_events",
             "cogs.events_announcement",
             "cogs.event_activity_checks",
             "cogs.event_claims",
