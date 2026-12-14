@@ -451,9 +451,17 @@ class ChristmasService:
         mins = self.parse_hhmm_to_minutes(raw_ft)
         if mins is None:
             try:
-                mins = int(float(raw_ft))
+                seconds = float(raw_ft)
             except (TypeError, ValueError):
-                mins = 0
+                seconds = 0.0
+            raw_multi = (pirep_row or {}).get("multi")
+            try:
+                mult_val = float(str(raw_multi).strip()) if raw_multi is not None else 1.0
+            except (TypeError, ValueError):
+                mult_val = 1.0
+            if 1.0 < mult_val <= 10.0:
+                seconds = seconds / mult_val
+            mins = int(round(seconds / 60.0)) if seconds > 0 else 0
         if dual_pilot and mins > 0:
             mins = mins * 2
         return max(0, mins)

@@ -547,3 +547,13 @@ Because the Live Board & pool now wait until **CrewCenter PIREP approval (`statu
 - **Verification:**
   - `py -3.12 -m py_compile services/christmas_service.py cogs/christmas_operations.py` → exit code `0`.
   - In-memory smoke test (dual-pilot `3x` vs `2x` CrewCenter submission + Mockup 3 embed + no `18-Day`) → `MOCKUP3_AND_2X3X_SMOKE_OK`.
+
+
+### Session 19 — Fix `flighttime` Seconds Parsing, Co-Pilot Embed Updates, & Direct Text+PNG Reward DMs (2026-12-14)
+- **Scope completed:**
+  1. **Fixed `pireps.flighttime` seconds parsing (`services/christmas_service.py`):** Updated `_extract_pirep_total_minutes()` to divide CrewCenter's `flighttime` (stored in multiplied seconds) by `multi` (when `1 < multi <= 10`) and by `60.0` so short/medium routes (`VABB`, `VTBS`) classify accurately as Economy (`<6h`) / Business (`6–12h`) instead of all defaulting to First Class.
+  2. **Fixed Co-Pilot embed updates (`cogs/christmas_operations.py`):** Added `await interaction.response.defer()` before DB lookups in both `DispatchCopilotModal.on_submit()` and `CpscConfirmView.copilot_select()`, then edited the original message (`edit_original_response` / `interaction.message.edit`) so Discord's 3-second deadline never drops the embed update.
+  3. **Direct Text + PNG Reward DMs (`cogs/christmas_operations.py`):** Updated `_send_reward_dms()` to send a direct text message (`content`) with the `1920×750` Reward Ticket PNG attached directly (`files=files`, no `embed`) so Discord renders the ticket full-size.
+- **Verification:**
+  - `py -3.12 -m py_compile services/christmas_service.py cogs/christmas_operations.py` → exit code `0`.
+  - In-memory smoke test (CrewCenter `37800/3 -> Economy`, `68400/3 -> Business`, `148500/3 -> First`, `DispatchCopilotModal` & `CpscConfirmView.copilot_select` defer+edit, and direct text+PNG DM) → `ALL_3_FIXES_SMOKE_OK`.

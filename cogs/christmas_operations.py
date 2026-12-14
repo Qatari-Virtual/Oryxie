@@ -269,19 +269,20 @@ class DispatchCopilotModal(discord.ui.Modal, title="Set Christmas Co-pilot"):
             await interaction.response.send_message("Only the requesting pilot can edit this dispatch.", ephemeral=True)
             return
 
+        await interaction.response.defer()
         copilot, error = await self.parent_view.cog.bot.christmas_service.resolve_copilot_by_callsign(
             self.callsign.value
         )
         if error or not copilot:
-            await interaction.response.send_message(f"❌ {error or 'Co-pilot lookup failed.'}", ephemeral=True)
+            await interaction.followup.send(f"❌ {error or 'Co-pilot lookup failed.'}", ephemeral=True)
             return
         if int(copilot["id"]) == int(self.parent_view.pilot["id"]):
-            await interaction.response.send_message("❌ You cannot assign yourself as co-pilot.", ephemeral=True)
+            await interaction.followup.send("❌ You cannot assign yourself as co-pilot.", ephemeral=True)
             return
 
         self.parent_view.copilot = copilot
         self.parent_view._refresh_buttons()
-        await interaction.response.edit_message(
+        await interaction.edit_original_response(
             embed=self.parent_view.build_embed(),
             view=self.parent_view,
         )
@@ -1120,14 +1121,15 @@ class CpscConfirmView(discord.ui.View):
         if chosen.id == self.owner_discord_id:
             await interaction.response.send_message("❌ You cannot select yourself as co-pilot.", ephemeral=True)
             return
+        await interaction.response.defer()
         pilot_row, err = await self.cog.bot.christmas_service.resolve_pilot_by_discord_id(chosen.id)
         if err or not pilot_row:
-            await interaction.response.send_message(f"❌ Co-pilot error: {err or 'Pilot not found.'}", ephemeral=True)
+            await interaction.followup.send(f"❌ Co-pilot error: {err or 'Pilot not found.'}", ephemeral=True)
             return
         self.copilot_override = pilot_row
         self.clear_copilot = False
         self._refresh_buttons()
-        await interaction.response.edit_message(
+        await interaction.message.edit(
             content=f"<@{self.owner_discord_id}>",
             embed=self.build_embed(),
             view=self,
@@ -1357,34 +1359,26 @@ class ChristmasOperationsCog(commands.Cog):
                 rate_label = note.get("cookie_rate_label") or "1:1"
                 split_note = " *(50/50 dual-pilot split)*" if note.get("dual_pilot") else ""
 
-                embed = discord.Embed(
-                    title=f"🎄 PIREP Approved · {dispatch_code} Leg {leg_num}",
-                    description=(
-                        f"Thanks for flying Qatar Virtual Christmas Operations 2026!\n\n"
-                        f"**Route:** `{note['origin_icao']}` ({note['origin_city']}) → "
-                        f"`{note['destination_icao']}` ({note['destination_city']})\n"
-                        f"**Flight:** `{note['flight_number']}` • **PIREP:** `#{note['pirep_id']}`\n"
-                        f"**Cabin Class:** **{cls_label}** (`{rate_label}` Cookie Rate)\n"
-                        f"**Reward Credited:** **+{tickets:,} {cls_label} Tickets**{split_note}\n"
-                        f"**Total Balance:** **{balance:,} Tickets** (🍪 **{cookie_val:,} Cookies** value)\n\n"
-                        "*Can be exchanged for Cookies once the Christmas Shop deploys!*"
-                    ),
-                    color=0x1E7E34,
-                )
-
                 files: List[discord.File] = []
                 png_bytes = note.get("png_bytes")
                 if png_bytes:
                     fname = f"christmas_ticket_{dispatch_code}_L{leg_num}.png"
                     files.append(discord.File(io.BytesIO(png_bytes), filename=fname))
-                    embed.set_image(url=f"attachment://{fname}")
+
+                dm_text = (
+                    f"🎄 **PIREP Approved · {dispatch_code} Leg {leg_num}**\n"
+                    "Thanks for flying Qatar Virtual Christmas Operations 2026!\n\n"
+                    f"**Route:** `{note['origin_icao']}` ({note['origin_city']}) → "
+                    f"`{note['destination_icao']}` ({note['destination_city']})\n"
+                    f"**Flight:** `{note['flight_number']}` • **PIREP:** `#{note['pirep_id']}`\n"
+                    f"**Cabin Class:** **{cls_label}** (`{rate_label}` Cookie Rate)\n"
+                    f"**Reward Credited:** **+{tickets:,} {cls_label} Tickets**{split_note}\n"
+                    f"**Total Balance:** **{balance:,} Tickets** (🍪 **{cookie_val:,} Cookies** value)\n\n"
+                    "*Can be exchanged for Cookies once the Christmas Shop deploys!*"
+                )
 
                 await user.send(
-                    content=(
-                        f"🎟️ Thanks for flying! Here are **+{tickets:,} ChristmasTickets** "
-                        "*(exchangeable in the Shop for Cookies once deployed)*."
-                    ),
-                    embed=embed,
+                    content=dm_text,
                     files=files,
                 )
             except (discord.Forbidden, discord.HTTPException) as exc:
