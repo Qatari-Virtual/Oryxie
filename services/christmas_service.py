@@ -446,6 +446,42 @@ class ChristmasService:
             return specs["BUSINESS"]
         return specs["ECONOMY"]
 
+    def classify_ticket_by_seconds(self, duration_seconds: int) -> Dict[str, Any]:
+        """Classify a flight into FIRST (12h+), BUSINESS (6-12h), or ECONOMY (<6h) from seconds."""
+        secs = max(0, int(duration_seconds or 0))
+        specs = self._ticket_class_specs()
+        if secs >= int(specs["FIRST"]["min_minutes"]) * 60:
+            return specs["FIRST"]
+        if secs >= int(specs["BUSINESS"]["min_minutes"]) * 60:
+            return specs["BUSINESS"]
+        return specs["ECONOMY"]
+
+    async def _resolve_route_ticket_class(
+        self,
+        origin_icao: str,
+        dest_icao: str,
+        pirep_row: Dict[str, Any],
+        dual_pilot: bool,
+    ) -> Dict[str, Any]:
+        """Classify ticket using the route's DB duration (seconds), falling back to PIREP flighttime."""
+        origin = str(origin_icao or "").strip().upper()
+        dest = str(dest_icao or "").strip().upper()
+        routes_model = getattr(self.bot, "routes_model", None)
+        if routes_model is not None and hasattr(routes_model, "find_route_by_icao") and origin and dest:
+            try:
+                route = await routes_model.find_route_by_icao(origin, dest)
+                duration_sec = int((route or {}).get("duration") or 0)
+                if duration_sec <= 0 and origin != dest:
+                    rev_route = await routes_model.find_route_by_icao(dest, origin)
+                    duration_sec = int((rev_route or {}).get("duration") or 0)
+                if duration_sec > 0:
+                    return self.classify_ticket_by_seconds(duration_sec)
+            except Exception:
+                log.exception("Failed to resolve route duration for %s -> %s", origin, dest)
+
+        total_mins = self._extract_pirep_total_minutes(pirep_row, dual_pilot=dual_pilot)
+        return self.classify_ticket_by_duration(total_mins)
+
     def _extract_pirep_total_minutes(self, pirep_row: Dict[str, Any], dual_pilot: bool) -> int:
         raw_ft = str((pirep_row or {}).get("flighttime") or "").strip()
         mins = self.parse_hhmm_to_minutes(raw_ft)
@@ -529,6 +565,64 @@ class ChristmasService:
 
         return None
 
+    async def _is_hangared_frame_at_hub(
+        self,
+        oryxgate: Any,
+        manager: Any,
+        org_ac_id: str,
+        registration: str,
+        hub_icao: str,
+        active_schedule: Any = None,
+    ) -> bool:
+        """Determine whether a hangared frame (no lat/lon) is at hub_icao using 5-min cached checks."""
+        hub = str(hub_icao or "OTHH").strip().upper()
+        if isinstance(active_schedule, dict):
+            sched_orig = str(active_schedule.get("origin_icao") or "").strip().upper()
+            if sched_orig:
+                return sched_orig == hub
+
+        cache_key = str(org_ac_id or registration).strip()
+        now_m = time.monotonic()
+        cached_entry = self._hangar_location_cache.get(cache_key)
+        if cached_entry is not None and (now_m - cached_entry[0]) < 300.0:
+            return cached_entry[1] == hub
+
+        try:
+            resp = await oryxgate.get_aircraft_schedules(registration or org_ac_id, include_inactive=True)
+            schedules = list((resp.get("data") or {}).get("schedules") or [])
+            inferred = self._infer_hub_from_schedules(schedules, hub)
+            if inferred is not None:
+                if inferred:
+                    self._hangar_location_cache[cache_key] = (time.monotonic(), hub)
+                else:
+                    self._hangar_location_cache[cache_key] = (time.monotonic(), "OTHER")
+                return inferred
+        except Exception as exc:
+            log.debug("OryxGate schedule inference failed for hangared %s: %s", registration, exc)
+
+        if manager is not None and org_ac_id:
+            try:
+                async with await manager.get_client(self.TOKEN_OWNER_ID) as client:
+                    if hasattr(client, "list_aircraft_flights"):
+                        page = await client.list_aircraft_flights(org_ac_id, page=1, page_size=1)
+                        items = getattr(page, "items", None) or []
+                        dest = (
+                            str(_get(items[0], "destinationIcao") or _get(items[0], "destination_icao") or "")
+                            .strip()
+                            .upper()
+                            if items
+                            else ""
+                        )
+                        if dest:
+                            self._hangar_location_cache[cache_key] = (time.monotonic(), dest)
+                            return dest == hub
+            except IFLiveRateLimitError:
+                log.warning("IF Live rate-limited checking hangared location for %s", registration)
+            except Exception as exc:
+                log.debug("IF Live flights check failed for hangared %s: %s", registration, exc)
+
+        return False
+
     async def get_dispatchable_frames_at_hub(self) -> Tuple[List[Dict[str, Any]], Optional[str]]:
         """List eligible QR passenger frames parked OR hangared at OTHH without crewed schedules ahead.
 
@@ -565,20 +659,23 @@ class ChristmasService:
                     await db_fleet_svc.enrich_fleet(fleet_list)
 
                 eligible_frames: List[Dict[str, Any]] = []
+                hangar_candidates: List[Dict[str, Any]] = []
                 for ac in fleet_list:
                     reg = str(_get(ac, "registration", "") or "").strip().upper()
-                    if not reg or _strip_reg(reg) in locked_regs:
+                    if not reg:
                         continue
                     if not (_get(ac, "is_on_ground", False) or _get(ac, "is_parked", False)):
                         continue
+
+                    dist_nm: Optional[float] = None
                     try:
                         lat = float(_get(ac, "latitude"))
                         lon = float(_get(ac, "longitude"))
+                        dist_nm = _haversine_nm(lat, lon, hub_lat, hub_lon)
+                        if dist_nm > radius_nm:
+                            continue
                     except (TypeError, ValueError):
-                        continue
-                    dist_nm = _haversine_nm(lat, lon, hub_lat, hub_lon)
-                    if dist_nm > radius_nm:
-                        continue
+                        dist_nm = None
 
                     content_ac_id = str(_get(ac, "content_aircraft_id") or "")
                     livery_map = getattr(self.bot, "livery_name_map", None) or {}
@@ -607,7 +704,7 @@ class ChristmasService:
                         continue
 
                     org_ac_id = str(_get(ac, "aircraft_id") or _get(ac, "id") or "")
-                    eligible_frames.append({
+                    frame_entry = {
                         "if_org_aircraft_id": org_ac_id,
                         "content_aircraft_id": content_ac_id,
                         "registration": reg,
@@ -615,9 +712,40 @@ class ChristmasService:
                         "model": model_name or canonical_icao,
                         "livery_name": livery_name or "Qatar Airways",
                         "capacity": capacity,
-                        "distance_nm": round(dist_nm, 1),
+                        "distance_nm": round(dist_nm, 1) if dist_nm is not None else 0.0,
                         "uncrewed_schedules_count": 0,
-                    })
+                        "is_xmas_locked": _strip_reg(reg) in locked_regs,
+                    }
+                    if dist_nm is not None:
+                        eligible_frames.append(frame_entry)
+                    else:
+                        hangar_candidates.append(
+                            {
+                                "frame": frame_entry,
+                                "active_schedule": _get(ac, "active_schedule"),
+                            }
+                        )
+
+                if hangar_candidates:
+                    sem = asyncio.Semaphore(3)
+
+                    async def _check_hangar(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                        f = item["frame"]
+                        async with sem:
+                            at_hub = await self._is_hangared_frame_at_hub(
+                                oryxgate=oryxgate,
+                                manager=manager,
+                                org_ac_id=f["if_org_aircraft_id"],
+                                registration=f["registration"],
+                                hub_icao=hub_icao,
+                                active_schedule=item.get("active_schedule"),
+                            )
+                        return f if at_hub else None
+
+                    checked = await asyncio.gather(*(_check_hangar(c) for c in hangar_candidates))
+                    for f in checked:
+                        if f is not None:
+                            eligible_frames.append(f)
 
                 eligible_frames.sort(key=lambda item: item["registration"])
                 return eligible_frames, None
@@ -876,6 +1004,18 @@ class ChristmasService:
         if not key:
             return False, "Invalid aircraft identifier."
 
+        if registration:
+            christmas_model = getattr(self.bot, "christmas_model", None)
+            if christmas_model is not None and hasattr(christmas_model, "get_active_legs_for_registration"):
+                active_for_reg = await christmas_model.get_active_legs_for_registration(registration)
+                if active_for_reg:
+                    code = active_for_reg[0].get("dispatch_code") or ""
+                    code_note = f" (`{code}`)" if code else ""
+                    return (
+                        False,
+                        f"**{registration}** already has a dispatched flight booked{code_note}. Contact staff to clear it.",
+                    )
+
         now = time.monotonic()
         cached = self._frame_schedule_cache.get(key)
         if cached and (now - cached[0]) < 60.0:
@@ -932,7 +1072,7 @@ class ChristmasService:
         now_m = time.monotonic()
         for ac in fleet_list:
             reg = str(_get(ac, "registration", "") or "").strip().upper()
-            if not reg or _strip_reg(reg) in locked_regs:
+            if not reg:
                 continue
 
             if int(_get(ac, "status", 0) or 0) != 0:
@@ -2234,8 +2374,12 @@ class ChristmasService:
             pilot_id = leg.get("pilot_id")
             copilot_id = leg.get("copilot_id")
             dual_pilot = bool(pilot_id and copilot_id and int(pilot_id) != int(copilot_id))
-            total_mins = self._extract_pirep_total_minutes(pirep_row, dual_pilot=dual_pilot)
-            class_spec = self.classify_ticket_by_duration(total_mins)
+            class_spec = await self._resolve_route_ticket_class(
+                origin_icao=str(leg.get("origin_icao") or ""),
+                dest_icao=str(leg.get("destination_icao") or ""),
+                pirep_row=pirep_row,
+                dual_pilot=dual_pilot,
+            )
             ticket_currency = class_spec["currency_name"]
 
             total_tickets = allocated_pax * ticket_per_pax

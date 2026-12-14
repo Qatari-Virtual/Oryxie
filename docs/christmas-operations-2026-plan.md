@@ -3,47 +3,43 @@
 > **Target Branch:** `dev`  
 > **Current State:**  
 > - MySQL table `christmas_dispatches` is **created and live** in production/dev DB.  
-> - [`database/christmas_model.py`](../database/christmas_model.py) (`ChristmasModel`) is **implemented** (with PIREP-approval gating in `get_pool_summary()`).  
-> - Phase 1 is **feature-complete** (**DB model updates, config JSON, `ChristmasService`, v7 `1920x750` Option B `BoardingPassService`, `ChristmasOperationsCog` w/ DM-on-approval delivery, validator recognition, and `bot.py` wiring**) — awaiting live test-bot verification before Phase 2 Shop / Cookie Drops.
+> - Phase 1 is **feature-complete** and updated with the **3-Class Ticket System**, **Mockup 3 ("Departure Board") Live Board**, **`📝 PIREPs` button + IF PublicApi v3 flow** (in channel `1578097344463896636`), **`📖 Guide` button**, **`3x` Lift / `2x` Non-Lift multipliers**, **`v4` 3-class `1920×750` Reward Ticket PNGs** (direct text + PNG DMs), **DM dispatch briefings** (`request_flight_cog` format), and **hangar-aware targeted `OTHH` aircraft lookup**.
 
 ---
 
-## 1. Confirmed Decisions & Operational Rules
+## 1. Confirmed Decisions & Operational Rules (Current)
 
 | Item | Final Decision |
 | :--- | :--- |
-| **Event Duration & Hub** | 18-day Christmas Operations 2026, central hub **`OTHH`** (Hamad International) |
-| **Overall Passenger Target** | **5,000 passengers** (`East Collection → OTHH → West Distribution`) |
+| **Central Hub & Target** | Central hub **`OTHH`** (Hamad International), **5,000 PAX** goal (`East Collection → OTHH → West Distribution`) |
 | **West 90% Eligibility Rule** | West dispatch allowed only if `(othh_pool - othh_reserved) >= ceil(0.90 * capacity)` |
-| **Max Active Dispatches / Pilot** | **2** concurrent dispatches per pilot (matches `MAX_BOOKED_AIRCRAFT = 2` in `RequestFlightCog`) |
-| **Fleet Eligibility** | **Qatar Airways passenger frames only** (exclude `A7-BFA` cargo, `A7BFC` retired, `B772`, and all partner-livery aircraft in [`cogs/airline_hubs.py`](../cogs/airline_hubs.py)) |
-| **Dispatch Flow Order** | **1. Select Frame parked at `OTHH` → 2. Select `EAST` or `WEST` → 3. Filter airports matching (`routes` + `route_aircraft` `OTHH → Dest`) ∩ (Predefined East/West list) → 4. Optional Co-pilot → 5. Confirm & SimBrief Briefing (Option B: no PNG at dispatch)** |
-| **Board & Ticket Update Timing** | **Updates only when the CrewCenter PIREP (`pirep_id`) is approved (`status = 1`)** by staff; credited pilot(s) then receive their **v7 PIREP-Approved Reward Ticket PNG + Ticket balance DM** |
-| **PIREP Command** | Dedicated **`/cpsc`** slash command (only PIREP command used for Christmas Ops; pilots do not use `/acars_live` or `/live_fleet_pirep` for Christmas legs) |
-| **`/cpsc` CrewCenter Payload** | `flightnum`: **`{registration} CHMS {dispatch_code} L{leg_number}`** (e.g., `A7-APC CHMS XMAS-0001 L1`), `aircraft_id`: **`11`**, `multi`: **fixed `3x` (`300000`) on every flight** *(configurable via `pirep_multiplier` in `christmas_2026_config.json`; IF Live v3 lift lookup removed)* |
-| **Ticket Rewards** | **1 Ticket per PAX** on passenger-carrying legs (`East Leg 2`, `West Leg 1`); **0 Tickets** on empty ferry/return legs (`East Leg 1`, `West Leg 2`, which still earn VA hours via `/cpsc`) |
-| **Dual-Pilot / 50-50 Split** | If takeoff and landing of a leg are done by 2 different pilots (pre-booked co-pilot OR mid-flight `StoppedFlightMonitor` recovery), split **Tickets 50/50** and **VA flight hours 50/50**; odd `1` ticket remainder goes to `pilot_id` (matching `submit_fleet_pirep`). **Option A:** `christmas_dispatches.pirep_id` links `pilot_id`'s PIREP and triggers PAX + 50/50 Ticket crediting once that `pirep_id` reaches `status = 1`. |
+| **Max Active Dispatches / Pilot** | **3** concurrent dispatches per pilot (`max_active_dispatches_per_pilot = 3`) |
+| **Fleet Eligibility** | **Qatar Airways passenger frames only** (exclude `A7-BFA` cargo, `A7BFC` retired, `B772`, and partner liveries in [`cogs/airline_hubs.py`](../cogs/airline_hubs.py)); includes both **parked** and **hangared (`HANGARED` / `is_fleet_active_slot=False`)** frames at `OTHH` |
+| **Dispatch Flow Order** | **1. Select Frame parked or hangared at `OTHH` → 2. Select `EAST` or `WEST` → 3. Filter airports matching (`routes` + `route_aircraft` `OTHH → Dest`) ∩ (Selected East/West list) → 4. Optional Co-pilot → 5. Confirm & DM Briefing** (`SimBrief` + `FlightAware` + rules sent to Pilot & Co-pilot DMs) |
+| **Pilot Responsibility Rule** | The dispatching pilot is responsible for bringing the aircraft back to `OTHH`; if unable to finish the return leg, they inform staff to reassign (`Claim Open Return Leg` button removed) |
+| **Board & Ticket Update Timing** | **Updates only when the CrewCenter PIREP (`pirep_id`) is approved (`status = 1`)** by staff; credited pilot(s) then receive a **direct text DM + full-size `v4` Reward Ticket PNG** |
+| **PIREP Filing (`📝 PIREPs` Button)** | **`/cpsc` removed** — pilots click **`📝 PIREPs`** on the Live Board, which starts a public, user-pinged flow in channel **`1578097344463896636`** using IF PublicApi v3 `fetch_aircraft_completed_flights` (latest 4 flights, `actualArrivalUtc` date, `UserSelect` Co-pilot selector, 8s timeout + v2/manual fallback) |
+| **CrewCenter PIREP Payload** | `flightnum`: **`{registration} CHMS {dispatch_code} L{leg_number}`** (e.g., `A7-APC CHMS XMAS-0001 L1`), `aircraft_id`: **`11`**, `multi`: **per-pilot `3x` (`300000`) for active org Lift pilots, `2x` (`200000`) for Non-Lift pilots** |
+| **3-Class Ticket Rewards & Cookie Rates** | **1 Ticket per PAX** on passenger-carrying legs (`East Leg 2`, `West Leg 1`); **0 Tickets** on empty ferry/return legs. Classified by total CrewCenter PIREP flight time (`pireps.flighttime / multi / 60`):<br>• 🥇 **First Class** (`>= 12:00` / `720+ min`): **`ChristmasTickets_First`** (**`3:1`** Cookies)<br>• 🥈 **Business Class** (`06:00–11:59` / `360–719 min`): **`ChristmasTickets_Business`** (**`2:1`** Cookies)<br>• 🥉 **Economy Class** (`< 06:00` / `< 360 min`): **`ChristmasTickets_Economy`** (**`1:1`** Cookies) |
+| **Fresh Event Launch** | Queries strictly use the 3 new `ChristmasTickets_*` currencies under `event_name = "christmas_2026"`, ignoring legacy `ChristmasTickets` test rows |
+| **Dual-Pilot / 50-50 Split** | Pre-booked co-pilot OR mid-flight `StoppedFlightMonitor` recovery splits **Tickets 50/50** and **VA flight hours 50/50** (odd `1` ticket goes to `pilot_id`) |
 | **Takeoff Window & Schedule Priority** | Keep [`TakeoffWindowMonitor`](../cogs/takeoff_window_monitor.py) (`6h` at `OTHH`, `12h` at outstations); block frames with crewed normal schedules ahead; insert Christmas legs ahead of uncrewed schedules |
-| **Live Operations Board Channel** | **`1575539152961798369`** (pinned embed found via `channel.pins()`, like [`HajjOperationsCog`](../cogs/hajj_operations.py)) |
-| **Log & Cookie Channels** | Reuse `CANDY_LOGS_CHANNEL_ID` (transaction/dispatch logs) and `GENERAL_CHAT_CHANNEL_ID` (Phase 2 Cookie Drops) |
-| **Admin Permissions** | `administrator=True` for now |
-| **Exchange Rate & Fresh Start** | `TICKET_TO_COOKIE_RATE = 1` (single constant); `event_name = "christmas_2026"` starts completely fresh at `0` for both Tickets and Cookies |
-| **UI Branding** | Keep config placeholders for Christmas banner URL, thumbnail URL, and embed/card colors |
+| **Channels** | Live Board: **`1575539152961798369`** • PIREPs Flow: **`1578097344463896636`** • Logs: `CANDY_LOGS_CHANNEL_ID` • Phase 2 Cookie Drops: `GENERAL_CHAT_CHANNEL_ID` |
+| **Live Board Buttons** | `🛫 Dispatch Flight` · `📝 PIREPs` · `🎟️ My Tickets` · `📋 My Dispatches` · `📖 Guide` *(auto-chunked ephemeral guide)* |
 
 ---
 
 ## 2. Core Build Scope (Phase 1 vs. Phase 2)
 
-### Phase 1 (Build Now — 4 Modules)
-1. **Live Operations Board** (in channel `1575539152961798369` with persistent buttons attached)
-2. **Dispatcher Code** (triggered by the `🛫 Dispatch Flight` button on the Live Board, plus PNG Boarding Pass & IF Live 2-leg scheduling)
-3. **`/cpsc` Command** (Christmas PIREP filing slash command + CrewCenter submission + `pirep_id` linking)
-4. **Christmas Ticket Code** (PIREP approval polling `status = 1`, atomic pool/ticket updates, 50/50 splits, `EventTransactionModel` strict `christmas_2026` isolation, transaction logging)
+### Phase 1 (Implemented & Verified)
+1. **Live Operations Board (Mockup 3 — "Departure Board")** in channel `1575539152961798369` with 5 persistent buttons (`🛫 Dispatch Flight`, `📝 PIREPs`, `🎟️ My Tickets`, `📋 My Dispatches`, `📖 Guide`).
+2. **Dispatcher (`🛫 Dispatch Flight`)**: Targeted 2-bulk-call + warm-snapshot `OTHH` lookup (supporting parked & hangared frames), 2-leg IF Live scheduling, and `request_flight_cog`-style DM briefings (`SimBrief` + `FlightAware` + rules).
+3. **PIREP Flow (`📝 PIREPs` → Channel `1578097344463896636`)**: IF PublicApi v3 completed flights selector + `UserSelect` Co-pilot selector + `3x` Lift / `2x` Non-Lift CrewCenter submission.
+4. **3-Class Ticket & `v4` PNG Rewards**: 2-min PIREP approval poller classifying flights (`First 3:1` / `Business 2:1` / `Economy 1:1`), crediting `ChristmasTickets_*`, and sending direct text + full-size `1920×750` `v4` Reward Ticket PNGs (bright yellow-gold First, QRV velvet burgundy Business, sapphire blue Economy, `Christmas Operation 2026` `.webp` banner, `APPROVED` stamp, no `"Capt."` prefix).
 
 ### Phase 2 (Deferred — Do Not Wire Yet)
-- Ticket → Cookie exchange UI (`TICKET_TO_COOKIE_RATE = 1`, include backend helper method stubbed/ready in `ChristmasService`)
-- Re-enabling [`cogs/special_events.py`](../cogs/special_events.py) (Cookie Dropper: 50–150 Cookies, first 5 claims, 20h cooldown on `GENERAL_CHAT_CHANNEL_ID`) with old `CHMS` PIREP loop **permanently disabled**
-- Re-enabling [`cogs/shop_cog.py`](../cogs/shop_cog.py) for the Christmas Shop
+- Ticket → Cookie exchange UI (`exchange_tickets_to_cookies(..., ticket_class=...)` helper ready in `ChristmasService` with `3:1` / `2:1` / `1:1` rates).
+- Re-enabling [`cogs/special_events.py`](../cogs/special_events.py) (Cookie Dropper) & [`cogs/shop_cog.py`](../cogs/shop_cog.py) (Christmas Shop).
 
 ---
 
@@ -557,3 +553,32 @@ Because the Live Board & pool now wait until **CrewCenter PIREP approval (`statu
 - **Verification:**
   - `py -3.12 -m py_compile services/christmas_service.py cogs/christmas_operations.py` → exit code `0`.
   - In-memory smoke test (CrewCenter `37800/3 -> Economy`, `68400/3 -> Business`, `148500/3 -> First`, `DispatchCopilotModal` & `CpscConfirmView.copilot_select` defer+edit, and direct text+PNG DM) → `ALL_3_FIXES_SMOKE_OK`.
+
+
+### Session 20 — Route-Duration (Seconds-Based) Ticket Classification (2026-12-14)
+- **Scope completed:** Switched 3-class ticket classification (`FIRST` / `BUSINESS` / `ECONOMY`) from CrewCenter PIREP `flighttime` to the scheduled route's `routes.duration` (stored in seconds in MySQL).
+- **Files modified:**
+  - [`services/christmas_service.py`](../services/christmas_service.py):
+    - Added `classify_ticket_by_seconds(duration_seconds)` (`>= 43200s` → First `3:1`, `>= 21600s` → Business `2:1`, `< 21600s` → Economy `1:1`).
+    - Added `_resolve_route_ticket_class(origin_icao, dest_icao, pirep_row, dual_pilot)` querying `routes_model.find_route_by_icao(origin, dest)` (with reverse `(dest, origin)` fallback if missing, and `_extract_pirep_total_minutes` fallback if no DB route duration exists).
+    - Updated `_poll_pending_pireps()` to classify tickets via `_resolve_route_ticket_class()`.
+- **Verification:**
+  - `python -m py_compile services/christmas_service.py` → exit code `0`.
+  - Inline route-seconds classification check (`classify_ticket_by_seconds(43200/43199/21600/21599)` and `_resolve_route_ticket_class('OTHH'->'KJFK', 'OTHH'->'EGLL', 'VABB'->'OTHH' w/ reverse fallback)`) → `ROUTE_SECONDS_OK`.
+  - `pytest --ignore=tests/test_live_fleet_integration.py` hit an unrelated collection error in root `test_real_fleet_status.py` (`ImportError: cannot import name '_aircraft_status_text' from 'cogs.stopped_flight_monitor'`).
+
+
+### Session 21 — Show Locked OTHH Frames With Staff-Clear Notice & Live Board `🇶🇦` Flag (2026-12-14)
+- **Scope completed:**
+  1. **Show locked OTHH frames in `/dispatch` (`services/christmas_service.py`):** Kept `christmas_dispatches`-locked registrations visible in `get_dispatchable_frames_at_hub()` (and `_filter_snapshot_frames_at_hub()`), and added an active-dispatch check at the start of `check_frame_schedule_availability()` so selecting a locked frame returns `"<REG> already has a dispatched flight booked (<CODE>). Contact staff to clear it."`.
+  2. **Live Board Qatar Flag (`cogs/christmas_operations.py`):** Updated `_build_board_embed()` OTHH Hub line to use `🇶🇦` (`> 🇶🇦 **{hub} Hub:** ...`).
+- **Verification:**
+  - `python -m py_compile services/christmas_service.py cogs/christmas_operations.py` → exit code `0`.
+  - Inline check (`check_frame_schedule_availability('id1', 'A7-AOH')` with active `XMAS-0001`) → `DISPATCH_LOCK_MSG_OK`.
+
+
+### Session 22 — Hangared-at-OTHH Detection in OryxGate Dispatch Path (2026-12-14)
+- **Scope completed:** Added hangared-aircraft hub detection to `get_dispatchable_frames_at_hub()` in [`services/christmas_service.py`](../services/christmas_service.py) so `ON_GROUND` frames without live coordinates (`latitude`/`longitude = None`) are checked via `active_schedule`, `oryxgate.get_aircraft_schedules(..., include_inactive=True)` (`_infer_hub_from_schedules`), and `IFLiveClient.list_aircraft_flights` fallback (all 5-minute cached in `_hangar_location_cache`).
+- **Verification:**
+  - `python -m py_compile services/christmas_service.py` → exit code `0`.
+  - Inline check (`_is_hangared_frame_at_hub` for `OTHH` arrived schedule and `KJFK` origin schedule) → `HANGAR_OTHH_OK`.
