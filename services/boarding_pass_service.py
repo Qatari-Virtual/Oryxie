@@ -29,6 +29,55 @@ CORNER_R = 28
 MAIN_LX = 125
 MAIN_RX = 1345
 LOGO_PATH = os.path.join("assets", "Qatar_virtual_logo_white.PNG")
+BANNER_PATH = os.path.join("assets", "christmas_operation_2026_banner.webp")
+
+_CLASS_THEMES = {
+    "FIRST": {
+        "label": "FIRST CLASS",
+        "rate_label": "3:1 COOKIE RATE",
+        "center_rgb": (176.0, 128.0, 20.0),
+        "edge_rgb": (64.0, 42.0, 6.0),
+        "glow_rgb": (105.0, 82.0, 16.0),
+        "card_fill": (52, 34, 6, 145),
+        "pax_fill": (62, 42, 8, 185),
+        "pill_fill": (62, 42, 4, 240),
+        "pill_outline": (255, 232, 122, 255),
+        "pill_text": (255, 245, 185, 255),
+    },
+    "BUSINESS": {
+        "label": "BUSINESS CLASS",
+        "rate_label": "2:1 COOKIE RATE",
+        "center_rgb": (132.0, 16.0, 52.0),
+        "edge_rgb": (48.0, 4.0, 18.0),
+        "glow_rgb": (76.0, 44.0, 14.0),
+        "card_fill": (44, 3, 18, 135),
+        "pax_fill": (52, 4, 20, 185),
+        "pill_fill": (62, 10, 32, 240),
+        "pill_outline": (228, 234, 244, 255),
+        "pill_text": (245, 248, 255, 255),
+    },
+    "ECONOMY": {
+        "label": "ECONOMY CLASS",
+        "rate_label": "1:1 COOKIE RATE",
+        "center_rgb": (24.0, 56.0, 128.0),
+        "edge_rgb": (8.0, 18.0, 48.0),
+        "glow_rgb": (42.0, 64.0, 105.0),
+        "card_fill": (10, 24, 62, 145),
+        "pax_fill": (12, 30, 74, 185),
+        "pill_fill": (12, 30, 74, 240),
+        "pill_outline": (140, 198, 255, 255),
+        "pill_text": (232, 244, 255, 255),
+    },
+}
+
+
+def _normalize_ticket_class(ticket_class: Optional[str]) -> str:
+    raw = str(ticket_class or "BUSINESS").strip().upper()
+    if "FIRST" in raw:
+        return "FIRST"
+    if "ECON" in raw:
+        return "ECONOMY"
+    return "BUSINESS"
 
 # ── Palette ───────────────────────────────────────────────────────────────────
 GOLD_LABEL = (224, 178, 72)
@@ -89,35 +138,66 @@ def _build_card_mask(w: int, h: int, r: int) -> Image.Image:
     return mask_2x.resize((w, h), Image.LANCZOS)
 
 
-def _build_velvet_background(w: int, h: int) -> Image.Image:
-    """Generate deep crimson-burgundy velvet radial background + golden ambient glows."""
+@functools.lru_cache(maxsize=4)
+def _load_transparent_banner(banner_path: str, max_w: int = 595, max_h: int = 136) -> Optional[Image.Image]:
+    """Load the Christmas Operation 2026 banner and strip its white background cleanly."""
+    if not banner_path or not os.path.exists(banner_path):
+        return None
+    try:
+        with Image.open(banner_path) as im:
+            rgba = im.convert("RGBA")
+        arr = np.array(rgba, dtype=np.float32)
+        r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
+        max_c = np.maximum(np.maximum(r, g), b)
+        min_c = np.minimum(np.minimum(r, g), b)
+        whiteness = np.clip((min_c - 208.0) / 42.0, 0.0, 1.0)
+        sat = (max_c - min_c) / np.maximum(max_c, 1.0)
+        is_bg = whiteness * np.clip(1.0 - sat * 4.0, 0.0, 1.0)
+        alpha = np.clip((1.0 - is_bg) * 255.0, 0.0, 255.0)
+        arr[..., 3] = np.minimum(arr[..., 3], alpha)
+        cleaned = Image.fromarray(arr.astype(np.uint8), mode="RGBA")
+        bbox = cleaned.getbbox()
+        if bbox:
+            cleaned = cleaned.crop(bbox)
+        scale = min(max_w / max(1, cleaned.width), max_h / max(1, cleaned.height))
+        new_w = max(1, int(cleaned.width * scale))
+        new_h = max(1, int(cleaned.height * scale))
+        if new_h < 116:
+            new_h = min(max_h, int(new_h * 1.18))
+        return cleaned.resize((new_w, new_h), Image.LANCZOS)
+    except Exception:
+        return None
+
+
+def _build_velvet_background(w: int, h: int, ticket_class: str = "BUSINESS") -> Image.Image:
+    """Generate class-themed velvet radial background + ambient glows."""
+    theme = _CLASS_THEMES[_normalize_ticket_class(ticket_class)]
+    cr, cg, cb = theme["center_rgb"]
+    er, eg, eb = theme["edge_rgb"]
+    gr, gg, gb = theme["glow_rgb"]
+
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
 
     cx, cy = w * 0.36, h * 0.48
     dist = np.sqrt(((xx - cx) / (w * 0.56)) ** 2 + ((yy - cy) / (h * 0.68)) ** 2)
     t = np.clip(dist, 0.0, 1.35) / 1.35
 
-    r_ch = 112.0 * (1.0 - t ** 1.35) + 42.0 * (t ** 1.35)
-    g_ch = 13.0 * (1.0 - t ** 1.25) + 3.0 * (t ** 1.25)
-    b_ch = 44.0 * (1.0 - t ** 1.25) + 17.0 * (t ** 1.25)
+    r_ch = cr * (1.0 - t ** 1.25) + er * (t ** 1.25)
+    g_ch = cg * (1.0 - t ** 1.25) + eg * (t ** 1.25)
+    b_ch = cb * (1.0 - t ** 1.25) + eb * (t ** 1.25)
 
     stub_shade = np.clip((xx - STUB_X) / 520.0, 0.0, 1.0)
     r_ch -= stub_shade * 12.0
-    b_ch -= stub_shade * 4.0
+    g_ch -= stub_shade * 6.0
+    b_ch -= stub_shade * 6.0
 
-    # Warm golden ambient shimmer along header gold rule
-    hdr_glow = np.exp(-(((xx - 860.0) / 360.0) ** 2 + ((yy - 132.0) / 88.0) ** 2))
-    r_ch += hdr_glow * 56.0
-    g_ch += hdr_glow * 34.0
-    b_ch += hdr_glow * 8.0
-
-    # Warm golden bokeh glow behind tree & bottom-right of stub
+    hdr_glow = np.exp(-(((xx - 720.0) / 430.0) ** 2 + ((yy - 95.0) / 95.0) ** 2))
     stub_glow = np.exp(-(((xx - 1745.0) / 210.0) ** 2 + ((yy - 635.0) / 150.0) ** 2))
     tree_glow = np.exp(-(((xx - 1742.0) / 150.0) ** 2 + ((yy - 415.0) / 120.0) ** 2))
-    warm = stub_glow * 0.85 + tree_glow * 0.45
-    r_ch += warm * 78.0
-    g_ch += warm * 48.0
-    b_ch += warm * 10.0
+    warm = hdr_glow * 0.95 + stub_glow * 0.85 + tree_glow * 0.45
+    r_ch += warm * gr
+    g_ch += warm * gg
+    b_ch += warm * gb
 
     # Faint illumination behind bottom-left ornaments
     bl_glow = np.exp(-(((xx - 72.0) / 140.0) ** 2 + ((yy - 670.0) / 120.0) ** 2))
@@ -822,10 +902,16 @@ def _draw_ticket_reward_pill(
     canvas.alpha_composite(pill_layer, (x0 - pad, y0 - pad))
 
 
-@functools.lru_cache(maxsize=2)
-def _build_static_template(logo_path: str = LOGO_PATH) -> Tuple[Image.Image, Image.Image]:
-    """Build and cache the static card artwork + rounded clip mask."""
-    img = _build_velvet_background(W, H)
+@functools.lru_cache(maxsize=6)
+def _build_static_template(
+    logo_path: str = LOGO_PATH,
+    banner_path: str = BANNER_PATH,
+    ticket_class: str = "BUSINESS",
+) -> Tuple[Image.Image, Image.Image]:
+    """Build and cache the static card artwork + rounded clip mask per ticket class."""
+    cls_key = _normalize_ticket_class(ticket_class)
+    theme = _CLASS_THEMES[cls_key]
+    img = _build_velvet_background(W, H, cls_key)
 
     wm_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     wm_draw = ImageDraw.Draw(wm_layer, "RGBA")
@@ -862,18 +948,31 @@ def _build_static_template(logo_path: str = LOGO_PATH) -> Tuple[Image.Image, Ima
     else:
         draw.text((MAIN_LX, logo_y + 10), "QATARI\nVIRTUAL", font=_font("segoeuib.ttf", 30), fill=WHITE)
 
-    sep_x = logo_right + 30
-    draw.line([(sep_x, 38), (sep_x, 124)], fill=(*GOLD_BRIGHT, 210), width=3)
+    sep_x = logo_right + 20
+    draw.line([(sep_x, 32), (sep_x, 124)], fill=(*GOLD_BRIGHT, 220), width=3)
 
-    f_qrv = _font("seguibl.ttf", 84)
-    qrv_x = sep_x + 30
-    qrv_bb = _draw_gold_gradient_text(img, qrv_x, 28, "QRV", f_qrv)
-    qrv_w = qrv_bb[2] - qrv_bb[0]
-    draw = ImageDraw.Draw(img, "RGBA")
-
-    ev_x = qrv_x + qrv_w + 26
-    draw.text((ev_x, 34), "CHRISTMAS", font=_font("segoeuib.ttf", 40), fill=WHITE)
-    draw.text((ev_x + 2, 82), "OPERATIONS 2026", font=_font("seguisb.ttf", 25), fill=GOLD_BRIGHT)
+    banner_img = _load_transparent_banner(banner_path)
+    if banner_img is not None:
+        avail_left = sep_x + 14
+        avail_right = 1035
+        bx = avail_left + max(0, (avail_right - avail_left - banner_img.width) // 2)
+        by = 6 + max(0, (136 - banner_img.height) // 2)
+        b_alpha = banner_img.split()[3]
+        glow_mask = b_alpha.filter(ImageFilter.GaussianBlur(radius=7.0))
+        white_glow = Image.new("RGBA", banner_img.size, (255, 250, 238, 0))
+        white_glow.putalpha(glow_mask.point(lambda p: min(255, int(p * 0.85))))
+        img.alpha_composite(white_glow, (bx, by))
+        img.alpha_composite(banner_img, (bx, by))
+        draw = ImageDraw.Draw(img, "RGBA")
+    else:
+        f_qrv = _font("seguibl.ttf", 84)
+        qrv_x = sep_x + 30
+        qrv_bb = _draw_gold_gradient_text(img, qrv_x, 28, "QRV", f_qrv)
+        qrv_w = qrv_bb[2] - qrv_bb[0]
+        draw = ImageDraw.Draw(img, "RGBA")
+        ev_x = qrv_x + qrv_w + 26
+        draw.text((ev_x, 34), "CHRISTMAS", font=_font("segoeuib.ttf", 40), fill=WHITE)
+        draw.text((ev_x + 2, 82), "OPERATIONS 2026", font=_font("seguisb.ttf", 25), fill=GOLD_BRIGHT)
 
     hdr_rule_y = 152
     rule_glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -897,14 +996,14 @@ def _build_static_template(logo_path: str = LOGO_PATH) -> Tuple[Image.Image, Ima
     hd.rounded_rectangle(
         [MAIN_LX, 184, 960, 378],
         radius=18,
-        fill=(44, 3, 18, 135),
+        fill=theme["card_fill"],
         outline=(232, 188, 86, 150),
         width=2,
     )
     hd.rounded_rectangle(
         [984, 184, MAIN_RX, 378],
         radius=18,
-        fill=(52, 4, 20, 185),
+        fill=theme["pax_fill"],
         outline=(248, 212, 112, 240),
         width=2,
     )
@@ -1046,7 +1145,7 @@ def _build_static_template(logo_path: str = LOGO_PATH) -> Tuple[Image.Image, Ima
     img.alpha_composite(glow_layer)
     img.alpha_composite(sharp_layer)
 
-    _draw_approved_stamp(img, cx=1182, cy=80, angle_deg=7.5)
+    _draw_approved_stamp(img, cx=1205, cy=78, angle_deg=7.5)
 
     card_mask = _build_card_mask(W, H, CORNER_R)
     return img, card_mask
@@ -1067,10 +1166,15 @@ def render_reward_ticket_png(
     flight_date: Optional[str] = None,
     tickets_earned: Optional[int] = None,
     logo_path: str = LOGO_PATH,
+    banner_path: str = BANNER_PATH,
+    ticket_class: str = "BUSINESS",
+    cookie_rate_label: Optional[str] = None,
 ) -> bytes:
     """Render a 1920x750 PIREP-Approved Christmas Reward Ticket PNG."""
+    cls_key = _normalize_ticket_class(ticket_class)
+    theme = _CLASS_THEMES[cls_key]
     with _BASE_LOCK:
-        base_img, card_mask = _build_static_template(logo_path)
+        base_img, card_mask = _build_static_template(logo_path, banner_path, cls_key)
 
     img = base_img.copy()
     draw = ImageDraw.Draw(img, "RGBA")
@@ -1092,6 +1196,24 @@ def render_reward_ticket_png(
     pax_x0, pax_x1 = 984, MAIN_RX
 
     draw.text((route_x0 + 26, 200), "ROUTE:", font=f_lbl, fill=GOLD_LABEL)
+    f_cls = _font("segoeuib.ttf", 19)
+    rate_txt = str(cookie_rate_label or theme["rate_label"]).strip().upper()
+    if "COOKIE" not in rate_txt:
+        rate_txt = f"{rate_txt} COOKIE RATE"
+    pill_txt = f"{theme['label']}  •  {rate_txt}"
+    p_bb = draw.textbbox((0, 0), pill_txt, font=f_cls)
+    pw = (p_bb[2] - p_bb[0]) + 34
+    px1 = 942
+    px0 = px1 - pw
+    py0, py1 = 198, 234
+    draw.rounded_rectangle(
+        [px0, py0, px1, py1],
+        radius=10,
+        fill=theme["pill_fill"],
+        outline=theme["pill_outline"],
+        width=2,
+    )
+    draw.text(((px0 + px1) / 2, (py0 + py1) / 2), pill_txt, font=f_cls, fill=theme["pill_text"], anchor="mm")
 
     arr_len, arr_gap = 104, 34
     f_icao = _font("seguibl.ttf", 84)
@@ -1198,7 +1320,7 @@ def render_reward_ticket_png(
         draw.text((cx, r2_y + 26), val, font=f_c2, fill=WHITE)
 
     r3_y = 530
-    cap_display = _clean_rank_prefix(pilot_name, ("Capt.", "CPT "), "Capt.")
+    cap_display = _clean_rank_prefix(pilot_name, ("Capt.", "CPT "), "")
     has_copilot = bool(copilot_name and copilot_name.strip())
     cap_max_w = 432 if has_copilot else (pax_x0 - MAIN_LX - 30)
     f_cap = _fit_font(draw, cap_display, "segoeuib.ttf", 35, 24, cap_max_w)
@@ -1257,6 +1379,10 @@ class BoardingPassService:
         branding = {**self._load_branding(), **(pass_data.get("branding") or {})}
         configured_logo = str(branding.get("logo_path") or "").strip()
         logo_path = configured_logo if configured_logo and os.path.exists(configured_logo) else LOGO_PATH
+        configured_banner = str(branding.get("banner_path") or "").strip()
+        banner_path = configured_banner if configured_banner and os.path.exists(configured_banner) else BANNER_PATH
+        ticket_class = str(pass_data.get("ticket_class") or "BUSINESS").strip().upper()
+        cookie_rate_label = pass_data.get("cookie_rate_label")
 
         dispatch_code = str(pass_data.get("dispatch_code") or "XMAS-0001").strip().upper()
         origin = str(
@@ -1318,4 +1444,7 @@ class BoardingPassService:
             flight_date=flight_date,
             tickets_earned=tickets_earned,
             logo_path=logo_path,
+            banner_path=banner_path,
+            ticket_class=ticket_class,
+            cookie_rate_label=cookie_rate_label,
         )

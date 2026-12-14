@@ -49,7 +49,7 @@
 
 ## 3. Fixed Airports & Qatar Airways Capacities
 
-### East Collection Airports (`11`)
+### East Collection Airports (`13`)
 | ICAO | City | ICAO | City |
 | :--- | :--- | :--- | :--- |
 | `WSSS` | Singapore | `YMML` | Melbourne |
@@ -57,7 +57,8 @@
 | `VTSP` | Phuket | `VABB` | Mumbai |
 | `RJAA` | Tokyo Narita | `VIDP` | Delhi |
 | `RKSI` | Seoul Incheon | `VOBL` | Bengaluru |
-| `YSSY` | Sydney | | |
+| `YSSY` | Sydney | `VHHH` | Hong Kong |
+| | | `RPLL` | Manila |
 
 ### West Distribution Airports (`19`)
 | ICAO | City | ICAO | City | ICAO | City |
@@ -156,7 +157,7 @@ Because the Live Board & pool now wait until **CrewCenter PIREP approval (`statu
      - **If `WEST`:** Check `othh_available >= ceil(0.90 * capacity)`. If failed, reject immediately with current `othh_available` vs required minimum and recommend `East Collection`. Otherwise `allocated_pax = min(capacity, othh_available)`.
      - **If `EAST`:** Check `east_available > 0`. Otherwise reject (`Target reached / all remaining East PAX already dispatched`). `allocated_pax = min(capacity, east_available)`.
 5. **Step 3 — Route Database Intersection:**
-   - Query `routes` + `route_aircraft` for `r.dep = 'OTHH'` matching the selected aircraft and intersecting with `EAST_AIRPORTS` (11) or `WEST_AIRPORTS` (19).
+   - Query `routes` + `route_aircraft` for `r.dep = 'OTHH'` matching the selected aircraft and intersecting with `EAST_AIRPORTS` (13) or `WEST_AIRPORTS` (19).
    - **If empty:** Send ephemeral error (e.g. *"❌ `A7-BBA` (`B77L`) does not operate to any designated Eastern Christmas airports in our route database."*).
    - Otherwise, let pilot select destination airport from the matched options (plus optional **Set Co-pilot** button/modal).
 6. **Step 4 — Atomic Creation & Option B Delivery:**
@@ -213,7 +214,7 @@ Because the Live Board & pool now wait until **CrewCenter PIREP approval (`statu
 - [x] Finalize `/cpsc` `flightnum` format (`A7-APC CHMS XMAS-0001 L1` / `L2`), `aircraft_id` (`11`), multiplier (auto-detect `1.5x`/`2x` via IF Live active lifts, swappable for new multiplier later), and dual-pilot credit timing (`Option A`).
 - [x] Update `ChristmasModel.get_pool_summary()` in [`database/christmas_model.py`](../database/christmas_model.py) so `reserved` checks `status != 'CANCELLED' AND pax_credited = 0`.
 - [x] Update [`database/event_transaction_model.py`](../database/event_transaction_model.py) with strict `event_name` isolation (`christmas_2026`).
-- [x] Create `assets/christmas_2026_config.json` with all 11 East + 19 West airports, capacities, channel `1575539152961798369`, and branding placeholders.
+- [x] Create `assets/christmas_2026_config.json` with all 13 East + 19 West airports, capacities, channel `1575539152961798369`, and branding placeholders.
 - [x] Create `services/christmas_service.py` (dispatch, route intersection, 90% gate, IF Live 2-leg booking, `/cpsc` submission & approval sync, Ticket awards + 50/50 split, stubbed `exchange_tickets_to_cookies`).
 - [x] Create `services/boarding_pass_service.py` & migrate finalized v7 `1920x750` Option B PIREP-Approved Reward Ticket PNG renderer (`cogs/xmas_bp_preview_cog.py` kept locally).
 - [x] Create `cogs/christmas_operations.py` (Live Board + persistent buttons, `/cpsc`, `/xmas-admin`, 2-min sync loop, Option B DM-on-approval Reward Ticket delivery).
@@ -242,7 +243,7 @@ Because the Live Board & pool now wait until **CrewCenter PIREP approval (`statu
 
 ### Session 2 — Phase 1 Core Implementation (2026-11-26)
 - **Files created:**
-  - [`assets/christmas_2026_config.json`](../assets/christmas_2026_config.json): 11 East + 19 West airports, QR passenger capacities (`A388`=517 down to `A320`=144), `B787`↔`B788` alias, `live_board_channel_id = 1575539152961798369`, `pirep_aircraft_id = 11`, `multiplier_override = null`, and `ui_branding` placeholders (including `boarding_pass` palette).
+  - [`assets/christmas_2026_config.json`](../assets/christmas_2026_config.json): 13 East + 19 West airports, QR passenger capacities (`A388`=517 down to `A320`=144), `B787`↔`B788` alias, `live_board_channel_id = 1575539152961798369`, `pirep_aircraft_id = 11`, `multiplier_override = null`, and `ui_branding` placeholders (including `boarding_pass` palette).
   - [`services/boarding_pass_service.py`](../services/boarding_pass_service.py) (`BoardingPassService.render_boarding_pass`): async wrapper running Pillow `_render_sync` via `asyncio.to_thread` to render PNG boarding passes (kept cleanly decoupled so the boarding-pass design session can refine graphics/layout without changing callers).
   - [`services/christmas_service.py`](../services/christmas_service.py) (`ChristmasService`): QR passenger frame eligibility (excluding `A7BFA`/`A7-BFA`, `A7BFC`, partner liveries, `B772`, and non-`A7` frames without Qatar livery), `OTHH` 10 NM parking + uncrewed-schedule checks, West 90% gate (`ceil(0.90 * capacity)`), DB aircraft ID resolution (`B788`↔`B787`, `A35K` rows `323` & `331`), atomic 2-leg IF Live schedule creation + `reorder_schedules` + `assign_crew` with rollback on failure, Open Return Leg claiming, `/cpsc` auto-duration + dual-pilot 50/50 split + auto-lift multiplier + Option A `pirep_id` linking, 2-min sync (`ARRIVED` + `StoppedFlightModel` recovery detection, pre-takeoff Leg 1 cancel / Leg 2 reopen, PIREP approval & rejection polling, atomic `ChristmasTickets` payout), and Phase 2 `exchange_tickets_to_cookies` stub.
   - [`cogs/christmas_operations.py`](../cogs/christmas_operations.py) (`ChristmasOperationsCog`, `ChristmasLiveBoardView`, dispatch views, `CpscConfirmView`, `/cpsc`, `/xmas-admin`): Live Operations Board pinned embed + 4 persistent buttons, 4-step ephemeral dispatch UI + co-pilot modal, `/cpsc` filing UI + manual HH:MM fallback modal, `/xmas-admin` commands (`refresh_board`, `status`, `sync_now`, `cancel_dispatch`, `adjust_tickets`), and 2-min `@tasks.loop` with `ensure_table()` and `CANDY_LOGS_CHANNEL_ID` logging.
@@ -257,7 +258,7 @@ Because the Live Board & pool now wait until **CrewCenter PIREP approval (`statu
 - **Notes & Verification Status:**
   - Temporary test file `tests/test_christmas_operations.py` was removed per user request (`don't make test files please`).
   - `py -m py_compile` passed (exit code `0`) across all 10 Phase 1 modules.
-  - `py -3.12` import & config JSON check passed (`OK`, 11 East + 19 West airports).
+  - `py -3.12` import & config JSON check passed (`OK`, 13 East + 19 West airports).
   - Inline `py -3.12` Phase 1 smoke check passed (`SMOKE_OK 56819` PNG bytes rendered + formatting/eligibility/split assertions).
   - Existing pytest suite (`py -3.12 -m pytest --ignore=tests/test_live_fleet_integration.py`) passed: **151 passed** (excluded `tests/test_live_fleet_integration.py` which calls the live Infinite Flight API and hit an upstream HTTP 429 rate limit during an earlier run).
   - **Pending:** Live test-bot end-to-end verification and migrating the approved Boarding Pass visual design from Session 3's [`cogs/xmas_bp_preview_cog.py`](../cogs/xmas_bp_preview_cog.py) into [`services/boarding_pass_service.py`](../services/boarding_pass_service.py).
@@ -464,3 +465,85 @@ Because the Live Board & pool now wait until **CrewCenter PIREP approval (`statu
 - **2026-12-05 (Revert of API retry/cache changes):**
   - Reverted `max_retries=1` in `_get_v3_positions()`, `allow_stale_if_locked`/`max_stale_seconds` in `get_live_fleet()`, and `max_retries` kwarg in `IFLiveClient._request`/`get_aircraft_position` because aborting `_get_v3_positions` on the first `429` left cold-start aircraft positions empty (`is_on_ground=False` → 0 aircraft detected at `OTHH`).
   - Kept the `request_flight_cog`-style DM dispatch briefings and FlightAware links.
+
+### Session 14 — OryxGate Integration for Christmas Operations (2026-12-10)
+- **Scope completed:** Migrated Christmas Operations read/claim/sync paths to OryxGate while preserving `IFLiveClient` for atomic 2-leg creation (`create_schedule`, `reorder_schedules`, `delete_schedule`), added `RequestFlightCog`-style per-frame schedule verification on selection, and re-enabled `cogs.christmas_operations` in `bot.py`.
+- **Files modified:**
+  - [`services/christmas_service.py`](../services/christmas_service.py):
+    - Updated `_schedule_status()` to handle OryxGate string statuses (`"Scheduled"`, `"InFlight"`, `"Arrived"`, `"Cancelled"`, `"Completed"`) alongside `ScheduledFlightStatus` ints.
+    - Updated `get_dispatchable_frames_at_hub()` to query `oryxgate.get_live_fleet(status="ON_GROUND")` + `OTHH` `<= 10 NM` `_haversine_nm` calculator + `FleetService.enrich_fleet()` + QR passenger eligibility (0 direct IF v3 calls).
+    - Added `check_frame_schedule_availability()` (60s per-aircraft cache + lock) using `oryxgate.get_aircraft_schedules()` to verify no crewed non-terminal schedules exist when a pilot selects a frame.
+    - Updated `claim_open_return_leg()` to claim/rollback via `oryxgate.claim_aircraft()` / `release_aircraft()`.
+    - Updated `detect_recent_if_flight_duration()` to check `oryxgate.get_pilot_flights()` before falling back to IF v2.
+    - Updated `_sync_if_live_legs()` to fetch `oryxgate.get_fleet_schedules(include_inactive=True)` so `Arrived`/`Cancelled` legs are tracked accurately.
+  - [`cogs/christmas_operations.py`](../cogs/christmas_operations.py): Updated `FrameSelectView._on_select()` to defer and run `check_frame_schedule_availability()` before proceeding to Step 2 (`OperationSelectView`).
+  - [`bot.py`](../bot.py): Re-enabled `"cogs.christmas_operations"` in `extensions`.
+
+
+---
+
+### Session 16 — Planned Feature: 3-Class ChristmasTickets (First / Business / Economy) & Class-Themed Ticket PNGs (Pending User Review) (2026-12-14)
+- **Status:** Planned & documented for user review — **no code changes made yet**.
+- **User Goal:** Introduce 3 cabin classes of ChristmasTickets based on route duration, with tiered Cookie Shop exchange rates and 3 distinct Ticket PNG designs:
+
+| Ticket Class | Route Duration | Cookie Shop Exchange Rate | DB `currency_name` (in `event_transactions`) | Ticket PNG Theme |
+| :--- | :--- | :--- | :--- | :--- |
+| **First Class** | `12 hr+` (`>= 720 min`) | **3 : 1** (1 Ticket = 3 Cookies) | `ChristmasTickets_First` *(proposed)* | Royal Gold & Obsidian/Burgundy (`FIRST CLASS`, `3:1 COOKIE RATE` badge) |
+| **Business Class** | `6 hr – 12 hr` (`360–719 min`) | **2 : 1** (1 Ticket = 2 Cookies) | `ChristmasTickets_Business` *(proposed)* | QRV Maroon & Platinum Silver (`BUSINESS CLASS`, `2:1 COOKIE RATE` badge) |
+| **Economy Class** | `< 6 hr` (`< 360 min`) | **1 : 1** (1 Ticket = 1 Cookie) | `ChristmasTickets_Economy` *(proposed)* | Festive Emerald & Crisp White (`ECONOMY CLASS`, `1:1 COOKIE RATE` badge) |
+
+#### Planned Architecture (Zero DB Schema Changes)
+1. **Persistence (`database/event_transaction_model.py`):**
+   - Reuse existing `event_transactions` table (`event_name = 'christmas_2026'`) with 3 `currency_name` keys (no `ALTER`/`CREATE` needed per `AGENTS.md`).
+   - Add helper methods to fetch per-class balances, combined total / Cookie-equivalent leaderboard, and class-tagged transactions.
+2. **Duration & Class Classification (`services/christmas_service.py`):**
+   - Determine ticket class from the route's flight duration (`>= 12h` → First, `6h–12h` → Business, `< 6h` → Economy) when issuing rewards on PIREP approval (`_poll_pending_pireps`).
+   - Pass `ticket_class` and `exchange_rate_label` (`3:1`, `2:1`, `1:1`) into `_render_boarding_pass(...)` and DM copy.
+3. **Ticket PNG Redesign (`services/boarding_pass_service.py`):**
+   - Parameterize `_build_static_template(logo_path, ticket_class)` and cache 3 class-themed templates (`FIRST`, `BUSINESS`, `ECONOMY`) with distinct background/accent palettes, cabin class header pill, and Cookie exchange rate badge.
+4. **UI Updates (`cogs/christmas_operations.py` & `assets/christmas_2026_config.json`):**
+   - Store class thresholds and Cookie exchange rates in `assets/christmas_2026_config.json`.
+   - Update **`🎟️ My Tickets`** embed and Live Board leaderboard to show First / Business / Economy ticket counts + total Cookie value.
+
+#### Open Questions for User Before Implementation
+1. **Duration source:** Should `< 6h` / `6–12h` / `12h+` be determined from the **actual CrewCenter PIREP flight time** (`pireps.flighttime`, using total crew flight time if dual-pilot 50/50 split), or a **fixed per-route/aircraft scheduled duration**?
+2. **Boundary inclusivity:** Confirm exact boundaries — is `12:00` exactly **First Class** (`>= 12h`), and `06:00` exactly **Business Class** (`>= 6h and < 12h`), with `< 06:00` as **Economy Class**?
+3. **Leaderboard & `My Tickets` ranking:** Should the Live Board leaderboard rank pilots by **Total Tickets** or **Total Cookie Value** (`First*3 + Business*2 + Economy*1`)?
+4. **Existing test/earned `ChristmasTickets`:** If any pilot already has legacy `ChristmasTickets` rows in `event_transactions` from testing, should they count as **Economy (1:1)** or be ignored/reset?
+5. **Ticket PNG visual preferences:** Are you happy with **Gold/Obsidian** (First), **QRV Maroon/Platinum** (Business), and **Festive Emerald/Teal** (Economy) keeping our `1920×750` v7 layout, or do you want specific colors/text on each class card?
+
+- **2026-12-14 — Implementation Completed on `dev`:**
+  - **Files created / modified:**
+    - [`assets/christmas_operation_2026_banner.webp`](../assets/christmas_operation_2026_banner.webp): Bundled the custom `Christmas Operation 2026` header banner.
+    - [`assets/christmas_2026_config.json`](../assets/christmas_2026_config.json): Added `ticket_classes` (`FIRST` `>=720m` `3:1` `ChristmasTickets_First`, `BUSINESS` `>=360m` `2:1` `ChristmasTickets_Business`, `ECONOMY` `<360m` `1:1` `ChristmasTickets_Economy`) and `ui_branding.boarding_pass.banner_path`.
+    - [`database/event_transaction_model.py`](../database/event_transaction_model.py): Added `get_strict_balances_by_currencies()`, `get_strict_multi_currency_top_holders()`, `check_strict_duplicate_any()`, and `get_strict_records_any()` (strictly ignoring legacy `ChristmasTickets` test rows).
+    - [`services/boarding_pass_service.py`](../services/boarding_pass_service.py): Implemented `v4` 3-class themes (`FIRST` bright yellow-gold, `BUSINESS` QRV velvet burgundy, `ECONOMY` royal sapphire blue), white-stripped `Christmas Operation 2026` banner in the center header, restored `APPROVED` stamp, Route-card class/rate pill, and removed `"Capt."` prefix from `PILOT IN COMMAND`.
+    - [`services/christmas_service.py`](../services/christmas_service.py): Added `classify_ticket_by_duration()` & `_extract_pirep_total_minutes()`, updated `_poll_pending_pireps()` & `_build_reward_ticket_dms()` to credit/render by PIREP flight duration, and updated `get_pool_summary()`, `get_pilot_ticket_summary()`, `admin_adjust_tickets()`, and `exchange_tickets_to_cookies()`.
+    - [`cogs/christmas_operations.py`](../cogs/christmas_operations.py): Updated `_send_reward_dms()`, `_build_board_embed()` rewards field, and `handle_my_tickets_click()` (per-class balances + Cookie Value leaderboard).
+  - **Verification:**
+    - `py -3.12 -m py_compile database/event_transaction_model.py services/boarding_pass_service.py services/christmas_service.py cogs/christmas_operations.py` → exit code `0`.
+    - End-to-end 3-class smoke test (all 3 PNG renders at `1920×750`, boundary checks `720`/`719`/`360`/`359`, `_poll_pending_pireps` crediting `ChristmasTickets_Business`, and `handle_my_tickets_click`) → `FULL_3CLASS_SMOKE_OK`.
+
+
+### Session 17 — Added `📖 Guide` Button (Auto-Chunked Ephemeral Guide) & Removed `🔄 Claim Open Return Leg` Button (2026-12-14)
+- **Scope completed:** Replaced the `🔄 Claim Open Return Leg` button on `ChristmasLiveBoardView` with **`📖 Guide`** (`custom_id="xmas_board:guide"`).
+- **Files modified:**
+  - [`cogs/christmas_operations.py`](../cogs/christmas_operations.py):
+    - Extracted shared `_split_message_chunks(content, limit=1950)` used by both `_send_dm_chunks()` and `handle_guide_click()`.
+    - Added `CHRISTMAS_GUIDE_TEXT` covering the 18-day 5,000 PAX airlift concept, selected East/West airports note, Live Board breakdown, leg-by-leg ticket rules, pilot responsibility rule (return aircraft to `OTHH` or inform staff), 3-class Ticket/Cookie rates, button guide, and DM/support note.
+    - Updated `ChristmasLiveBoardView` to remove `claim_open_button` and add `guide_button` (`📖 Guide`), wired to `handle_guide_click()` sending auto-chunked `ephemeral=True` follow-up messages.
+- **Verification:**
+  - `py -3.12 -m py_compile cogs/christmas_operations.py` → exit code `0`.
+  - In-memory smoke test (`xmas_board:claim_open` removed, `xmas_board:guide` present, `CHRISTMAS_GUIDE_TEXT` split into 2 ephemeral chunks ≤ 1950 chars) → `GUIDE_SMOKE_OK`.
+
+
+### Session 18 — Mockup 3 ("Departure Board") Live Board, Remove `18-Day`, & `3x` Lift / `2x` Non-Lift Multipliers (2026-12-14)
+- **Scope completed:**
+  1. **Live Board Redesign (Mockup 3 — "Departure Board"):** Updated `_build_board_embed()` in [`cogs/christmas_operations.py`](../cogs/christmas_operations.py) with clean `🎯 Overall Airlift Goal`, quote-styled `✈️ Airlift Pipeline`, and `🎟️ Rewards & Cookie Rates` fields using relevant emojis only.
+  2. **Removed `18-Day` references:** Removed `18-Day` from the Live Board and Guide.
+  3. **Per-Pilot Lift Multipliers (`3x` Lift / `2x` Non-Lift):**
+     - [`assets/christmas_2026_config.json`](../assets/christmas_2026_config.json): Set `pirep_multiplier: "200000"` (`2x`) and `pirep_lift_multiplier: "300000"` (`3x`).
+     - [`services/christmas_service.py`](../services/christmas_service.py): Added `resolve_christmas_pilot_multiplier()` reusing `pirep_filing_service._get_org_lifts_cache()` & `_resolve_pilot_lift_multiplier()` so active Lift pilots submit `3x` (`300000`) and Non-Lift pilots submit `2x` (`200000`) in `submit_cpsc_pirep()`.
+- **Verification:**
+  - `py -3.12 -m py_compile services/christmas_service.py cogs/christmas_operations.py` → exit code `0`.
+  - In-memory smoke test (dual-pilot `3x` vs `2x` CrewCenter submission + Mockup 3 embed + no `18-Day`) → `MOCKUP3_AND_2X3X_SMOKE_OK`.

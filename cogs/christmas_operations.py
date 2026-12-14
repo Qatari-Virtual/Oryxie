@@ -7,6 +7,7 @@ import io
 import logging
 import os
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import discord
@@ -16,6 +17,7 @@ from discord.ext import commands, tasks
 log = logging.getLogger(__name__)
 
 VIEW_TIMEOUT_SECONDS = 300
+CHRISTMAS_BOARD_BANNER_FILENAME = "christmas_operations_2026.webp"
 
 
 def _progress_bar(pct: float, length: int = 12, emojis: Optional[Dict[str, str]] = None) -> str:
@@ -50,14 +52,66 @@ CHRISTMAS_FLIGHT_RULES = (
 )
 
 
-async def _send_dm_chunks(user: discord.abc.Messageable, content: str, suppress_embeds: bool = True, limit: int = 1950) -> None:
-    """Send a DM, splitting into <= limit char chunks so briefings never hit Discord's 2000-char cap."""
+CHRISTMAS_GUIDE_TEXT = """### 🎄 **QRV Christmas Operations 2026 — Pilot Guide**
+
+Welcome to **Christmas Operations 2026**!
+This Christmas, **5,000 passengers** are travelling home from the East to the West, and we **Qatari Virtual Fleet pilots** are flying them through our hub in **Doha (`OTHH`)**:
+1. **Collect from the East:** Pilots fly out from `OTHH` to **selected Eastern airports** to pick up passengers and bring them to Doha (`OTHH`).
+2. **Wait at OTHH Hub:** Passengers brought in from the East wait in the **`OTHH` Transfer Pool**.
+3. **Deliver to the West:** Pilots then fly those passengers from `OTHH` to **selected Western airports** so they make it home for Christmas!
+
+> 📍 **Selected Airports Only:** Only specific chosen Eastern and Western airports are included in this event *(not all QRV routes)*. When you click **`🛫 Dispatch Flight`**, the menu will show you the exact airports you can fly to with your chosen aircraft.
+
+#### 📊 **How the Live Board Works**
+- The pinned **Live Board** updates automatically every few minutes and whenever a PIREP is approved.
+- It tracks **4 live numbers** toward our **5,000 PAX** goal:
+  - **Overall Progress** — How many passengers have safely reached the West.
+  - **East Collection** — How many passengers have been picked up from the East.
+  - **OTHH Transfer Pool** — How many passengers are currently waiting in Doha ready to fly West.
+  - **Active Fleet** — Live dispatches and PIREPs currently in progress.
+- *(Passengers are officially added to the board **only after your PIREP is approved** by staff.)*
+
+#### ✈️ **Which Legs Earn Tickets?**
+- **East Operations (Collecting Passengers):**
+  - **Leg 1 (`OTHH → East`):** Empty ferry flight to pick up passengers → **No tickets** *(still earns VA flight hours)*.
+  - **Leg 2 (`East → OTHH`):** Brings passengers back to Doha → **Earns ChristmasTickets!**
+- **West Operations (Delivering Passengers):**
+  - **Leg 1 (`OTHH → West`):** Flies passengers from Doha to their destination → **Earns ChristmasTickets!**
+  - **Leg 2 (`West → OTHH`):** Empty return flight back to Doha → **No tickets** *(still earns VA flight hours)*.
+
+#### 📌 **Pilot Responsibility Rule**
+- When you dispatch a round-trip route, **it is your responsibility to bring the aircraft back to `OTHH`**.
+- If you are unable to complete the return leg, **please inform staff** right away so they can assign it to another pilot.
+
+#### 🎟️ **Tickets & Cookie Shop**
+- You earn **1 Ticket per passenger** you carry on passenger legs *(Leg 2 for East, Leg 1 for West)*.
+- Longer flights earn **higher-class tickets** worth more **Cookies** in the Christmas Shop:
+  - 🥇 **First Class** *(12+ hr flights)* → **1 Ticket = 3 Cookies** (`3:1`)
+  - 🥈 **Business Class** *(6 – 12 hr flights)* → **1 Ticket = 2 Cookies** (`2:1`)
+  - 🥉 **Economy Class** *(under 6 hr flights)* → **1 Ticket = 1 Cookie** (`1:1`)
+- Flying with a **Co-pilot**? Flight time and passenger tickets are split **50/50** between both of you!
+
+#### 🔘 **What Each Button Does**
+- **`🛫 Dispatch Flight`** — Book a 2-leg round trip from `OTHH` (pick your aircraft, East or West, destination, and optional co-pilot). Your flight links will be sent to your **DMs**.
+- **`📝 PIREPs`** — File your completed Christmas flight for approval (**3x** for active Lift pilots, **2x** for Non-Lift pilots).
+- **`🎟️ My Tickets`** — Check your First / Business / Economy ticket balances, total Cookie value, and the leaderboard.
+- **`📋 My Dispatches`** — View your active Christmas flights and check if their PIREPs are filed.
+- **`📖 Guide`** — Opens this guide anytime!
+
+**NOTE:**
+- *Remember to keep your Discord **DMs open** so the bot can send your flight briefings and Reward Tickets!*
+- If you face any bugs or issues, DM **Ayush** or **Hamza**!
+
+🎄 **Merry Christmas!**"""
+
+
+def _split_message_chunks(content: str, limit: int = 1950) -> List[str]:
+    """Split text into <= limit char chunks at paragraph/line boundaries."""
     text = str(content or "")
     if len(text) <= limit:
-        await user.send(text, suppress_embeds=suppress_embeds)
-        return
+        return [text]
 
-    chunks = []
+    chunks: List[str] = []
     current = ""
     for block in text.split("\n\n"):
         candidate = f"{current}\n\n{block}" if current else block
@@ -80,8 +134,12 @@ async def _send_dm_chunks(user: discord.abc.Messageable, content: str, suppress_
                         current = line[:limit]
     if current:
         chunks.append(current)
+    return chunks
 
-    for chunk in chunks:
+
+async def _send_dm_chunks(user: discord.abc.Messageable, content: str, suppress_embeds: bool = True, limit: int = 1950) -> None:
+    """Send a DM, splitting into <= limit char chunks so briefings never hit Discord's 2000-char cap."""
+    for chunk in _split_message_chunks(content, limit=limit):
         await user.send(chunk, suppress_embeds=suppress_embeds)
 
 
@@ -1029,7 +1087,8 @@ class CpscConfirmView(discord.ui.View):
             if pax > 0
             else "**0 Tickets** *(empty ferry leg — still earns VA hours)*"
         )
-        mult_label = service.get_christmas_multiplier()["multiplier_label"]
+        non_lift_lbl = service.get_christmas_multiplier(has_active_lift=False)["multiplier_label"]
+        lift_lbl = service.get_christmas_multiplier(has_active_lift=True)["multiplier_label"]
         copilot_line = f"`{cop_callsign}`" if cop_callsign else "None (Solo · 100% hours)"
         embed = discord.Embed(
             title="🎄 Confirm Christmas PIREP",
@@ -1039,7 +1098,7 @@ class CpscConfirmView(discord.ui.View):
                 f"**Flight Date (UTC):** `{self.flight_date}`\n"
                 f"**Duration:** {dur_text}\n"
                 f"**Co-Pilot:** {copilot_line}\n"
-                f"**CrewCenter Aircraft ID:** `11` • **Multiplier:** **{mult_label}**\n"
+                f"**CrewCenter Aircraft ID:** `11` • **Multiplier:** **{lift_lbl}** *(Lift)* / **{non_lift_lbl}** *(Non-Lift)*\n"
                 f"**Tickets:** {tickets_note}"
             ),
             color=0x8A1538,
@@ -1192,13 +1251,13 @@ class ChristmasLiveBoardView(discord.ui.View):
         await self.cog.handle_dispatch_click(interaction)
 
     @discord.ui.button(
-        label="🔄 Claim Open Return Leg",
-        style=discord.ButtonStyle.primary,
-        custom_id="xmas_board:claim_open",
+        label="📖 Guide",
+        style=discord.ButtonStyle.secondary,
+        custom_id="xmas_board:guide",
     )
-    async def claim_open_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def guide_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True, thinking=True)
-        await self.cog.handle_claim_open_click(interaction)
+        await self.cog.handle_guide_click(interaction)
 
     @discord.ui.button(
         label="📝 PIREPs",
@@ -1293,6 +1352,9 @@ class ChristmasOperationsCog(commands.Cog):
                 leg_num = int(note["leg_number"])
                 tickets = int(note["tickets_earned"])
                 balance = int(note["new_balance"])
+                cookie_val = int(note.get("cookie_value") or balance)
+                cls_label = note.get("ticket_class_label") or "Economy Class"
+                rate_label = note.get("cookie_rate_label") or "1:1"
                 split_note = " *(50/50 dual-pilot split)*" if note.get("dual_pilot") else ""
 
                 embed = discord.Embed(
@@ -1302,8 +1364,9 @@ class ChristmasOperationsCog(commands.Cog):
                         f"**Route:** `{note['origin_icao']}` ({note['origin_city']}) → "
                         f"`{note['destination_icao']}` ({note['destination_city']})\n"
                         f"**Flight:** `{note['flight_number']}` • **PIREP:** `#{note['pirep_id']}`\n"
-                        f"**Reward Credited:** **+{tickets:,} ChristmasTickets**{split_note}\n"
-                        f"**Total Balance:** **{balance:,} ChristmasTickets**\n\n"
+                        f"**Cabin Class:** **{cls_label}** (`{rate_label}` Cookie Rate)\n"
+                        f"**Reward Credited:** **+{tickets:,} {cls_label} Tickets**{split_note}\n"
+                        f"**Total Balance:** **{balance:,} Tickets** (🍪 **{cookie_val:,} Cookies** value)\n\n"
                         "*Can be exchanged for Cookies once the Christmas Shop deploys!*"
                     ),
                     color=0x1E7E34,
@@ -1342,13 +1405,13 @@ class ChristmasOperationsCog(commands.Cog):
         branding = cfg.get("ui_branding") or {}
         title = str(
             branding.get("board_title")
-            or "<:Christmas:1453377550716895463> QATAR VIRTUAL | CHRISTMAS OPERATIONS 2026"
+            or "🎄 QATAR VIRTUAL | CHRISTMAS OPERATIONS 2026"
         )
         color = _parse_hex_color(branding.get("board_color_hex"), 0x8A1538)
         bar_emojis = branding.get("bar_emojis")
         has_custom_bar = isinstance(bar_emojis, dict) and any(bar_emojis.values())
         hub = str(cfg.get("hub_icao") or "OTHH").strip().upper()
-        target = int(summary.get("target_pax") or cfg.get("target_pax") or 0)
+        target = int(summary.get("target_pax") or cfg.get("target_pax") or 5000)
         east_collected = int(summary.get("east_collected") or 0)
         east_reserved = int(summary.get("east_reserved") or 0)
         east_available = int(summary.get("east_available") or 0)
@@ -1356,10 +1419,9 @@ class ChristmasOperationsCog(commands.Cog):
         othh_reserved = int(summary.get("othh_reserved") or 0)
         othh_available = int(summary.get("othh_available") or 0)
         west_delivered = int(summary.get("west_delivered") or 0)
+        active_dispatches = int(summary.get("active_dispatches") or 0)
 
         overall_pct = (west_delivered / target * 100.0) if target > 0 else 0.0
-        east_pct = (east_collected / target * 100.0) if target > 0 else 0.0
-        remaining_pax = max(0, target - west_delivered)
 
         def _fmt_bar(pct: float) -> str:
             raw = _progress_bar(pct, length=12, emojis=bar_emojis if has_custom_bar else None)
@@ -1368,9 +1430,8 @@ class ChristmasOperationsCog(commands.Cog):
         embed = discord.Embed(
             title=title,
             description=(
-                "🎅 **CHRISTMAS OPERATIONS 2026** 🎄\n"
-                f"East Collection → Doha (`{hub}`) → West Delivery\n"
-                "Dispatch below; click **📝 PIREPs** after landing to file each leg."
+                f"✈️ Holiday Airlift (`East → {hub} → West`) • "
+                "Click **🛫 Dispatch Flight** to start or **📖 Guide** for rules."
             ),
             color=color,
         )
@@ -1380,44 +1441,39 @@ class ChristmasOperationsCog(commands.Cog):
             embed.set_thumbnail(url=branding["board_thumbnail_url"])
 
         embed.add_field(
-            name="🎯 ✦ West delivery · Overall goal",
+            name="🎯 Overall Airlift Goal",
             value=(
-                f"**{west_delivered:,} / {target:,} PAX delivered** · **{overall_pct:.1f}%**\n"
-                f"{_fmt_bar(overall_pct)}\n"
-                f"**{remaining_pax:,} PAX** remaining to the target"
+                f"{_fmt_bar(overall_pct)} **{overall_pct:.1f}%** • "
+                f"**{west_delivered:,} / {target:,} PAX** delivered"
             ),
             inline=False,
         )
 
         embed.add_field(
-            name="🎄 Collection & transfer",
+            name="✈️ Airlift Pipeline",
             value=(
-                f"**East collection → {hub}**\n"
-                f"{_fmt_bar(east_pct)} **{east_pct:.1f}%** · **{east_collected:,} PAX** collected\n"
-                f"Allocated, not yet credited: **{east_reserved:,} PAX**\n"
-                f"Available to collect: **{east_available:,} PAX**\n\n"
-                f"**{hub} transfer pool**\n"
-                f"**{othh_available:,} PAX** available for West dispatch\n"
-                f"At hub: **{othh_pool:,} PAX** · Reserved outbound: **{othh_reserved:,} PAX**"
+                f"> 🛬 **East → {hub}:** **{east_collected:,}** collected · **{east_reserved:,}** in transit · **{east_available:,}** left\n"
+                f"> 🛫 **{hub} Hub:** **{othh_available:,} PAX** ready for West · **{othh_reserved:,}** reserved *(Total: {othh_pool:,})*\n"
+                f"> 🏠 **West Delivered:** **{west_delivered:,} PAX** home · **{active_dispatches}** active dispatches"
             ),
             inline=False,
         )
 
         ticket_rate = int(cfg.get("ticket_per_pax") or 1)
-        ticket_unit = "ChristmasTicket" if ticket_rate == 1 else "ChristmasTickets"
-        multiplier_label = self.bot.christmas_service.get_christmas_multiplier()["multiplier_label"]
+        ticket_unit = "Ticket" if ticket_rate == 1 else "Tickets"
+        lift_lbl = self.bot.christmas_service.get_christmas_multiplier(has_active_lift=True)["multiplier_label"]
+        non_lift_lbl = self.bot.christmas_service.get_christmas_multiplier(has_active_lift=False)["multiplier_label"]
         embed.add_field(
-            name="🎟️ Passenger rewards · 🍪",
+            name="🎟️ Rewards & Cookie Rates",
             value=(
-                f"**{ticket_rate:,} {ticket_unit} per passenger** · credited after PIREP approval\n"
-                f"CrewCenter multiplier: **{multiplier_label}** · dual-crew ticket rewards are split evenly\n"
-                "Empty positioning and return legs earn no passenger tickets."
+                f"**1 PAX = {ticket_rate:,} {ticket_unit}** ({lift_lbl} Lift / {non_lift_lbl} Non-Lift) • "
+                "🍪 **3:1** First *(12h+)* • **2:1** Business *(6–12h)* • **1:1** Economy *(<6h)*"
             ),
             inline=False,
         )
 
         now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        embed.set_footer(text=f"Qatar Virtual · Christmas Operations 2026 · 🎄 Updated {now_utc}")
+        embed.set_footer(text=f"Qatar Virtual • Christmas Operations 2026 • 🎄 Updated {now_utc}")
         return embed
 
     async def refresh_live_board(self) -> Optional[discord.Message]:
@@ -1449,18 +1505,65 @@ class ChristmasOperationsCog(commands.Cog):
 
         summary = await self.bot.christmas_service.get_pool_summary()
         embed = self._build_board_embed(summary)
+        banner_file = None
+        branding = cfg.get("ui_branding") or {}
+        has_configured_banner = bool(branding.get("board_banner_url") or branding.get("banner_url"))
+        banner_path = (
+            Path(__file__).resolve().parent.parent
+            / "assets"
+            / CHRISTMAS_BOARD_BANNER_FILENAME
+        )
+
+        if not has_configured_banner:
+            banner_attachment = next(
+                (
+                    attachment
+                    for attachment in (self.board_message.attachments if self.board_message else [])
+                    if attachment.filename == CHRISTMAS_BOARD_BANNER_FILENAME
+                ),
+                None,
+            )
+            if banner_attachment:
+                embed.set_image(url=f"attachment://{CHRISTMAS_BOARD_BANNER_FILENAME}")
+            else:
+                if banner_path.is_file():
+                    embed.set_image(url=f"attachment://{CHRISTMAS_BOARD_BANNER_FILENAME}")
+                    banner_file = discord.File(
+                        str(banner_path),
+                        filename=CHRISTMAS_BOARD_BANNER_FILENAME,
+                    )
+                else:
+                    log.warning("Christmas Live Board banner image not found: %s", banner_path)
 
         if self.board_message is not None:
             try:
-                await self.board_message.edit(embed=embed, view=self.persistent_view)
+                attachments = list(self.board_message.attachments)
+                if banner_file:
+                    attachments.append(banner_file)
+                if attachments:
+                    await self.board_message.edit(
+                        embed=embed,
+                        view=self.persistent_view,
+                        attachments=attachments,
+                    )
+                else:
+                    await self.board_message.edit(embed=embed, view=self.persistent_view)
                 return self.board_message
             except discord.NotFound:
                 self.board_message = None
+                if banner_file:
+                    banner_file = discord.File(
+                        str(banner_path),
+                        filename=CHRISTMAS_BOARD_BANNER_FILENAME,
+                    )
             except Exception as exc:
                 log.warning("Failed editing Christmas Live Board: %s", exc)
                 return self.board_message
 
-        msg = await channel.send(embed=embed, view=self.persistent_view)
+        if banner_file:
+            msg = await channel.send(embed=embed, view=self.persistent_view, file=banner_file)
+        else:
+            msg = await channel.send(embed=embed, view=self.persistent_view)
         try:
             await msg.pin()
         except Exception as exc:
@@ -1579,18 +1682,32 @@ class ChristmasOperationsCog(commands.Cog):
                 return
 
             info = await self.bot.christmas_service.get_pilot_ticket_summary(int(pilot["id"]))
-            lb_lines = [
-                f"`#{i}` **{r['callsign']}** — {int(r['total_balance']):,} Tickets"
-                for i, r in enumerate(info["top_holders"], 1)
-            ] or ["No Tickets earned yet."]
+            lb_lines = []
+            for i, r in enumerate(info["top_holders"], 1):
+                c_val = int(r.get("cookie_value") if r.get("cookie_value") is not None else r.get("total_balance", 0))
+                t_val = int(r.get("total_tickets") if r.get("total_tickets") is not None else r.get("total_balance", 0))
+                lb_lines.append(f"`#{i}` **{r['callsign']}** — 🍪 **{c_val:,}** (`{t_val:,} Tickets`)")
+            if not lb_lines:
+                lb_lines = ["No Tickets earned yet."]
+
             recent_lines = [
                 f"• `{int(r['amount']):+}` — {r['reason']}"
                 for r in info["recent"]
             ] or ["No Ticket transactions yet."]
 
+            first_b = int(info.get("first_balance") or 0)
+            biz_b = int(info.get("business_balance") or 0)
+            eco_b = int(info.get("economy_balance") or 0)
+            cookie_val = int(info.get("cookie_value") or 0)
+
             embed = discord.Embed(
                 title=f"🎟️ ChristmasTickets · {pilot.get('callsign')}",
-                description=f"**Current Balance:** **{info['balance']:,} ChristmasTickets**",
+                description=(
+                    f"🥇 **First Class** *(12h+ · 3:1)*: **{first_b:,}** Tickets\n"
+                    f"🥈 **Business Class** *(6–12h · 2:1)*: **{biz_b:,}** Tickets\n"
+                    f"🥉 **Economy Class** *(<6h · 1:1)*: **{eco_b:,}** Tickets\n\n"
+                    f"**Total Tickets:** **{info['balance']:,}** • **Cookie Value:** 🍪 **{cookie_val:,} Cookies**"
+                ),
                 color=0x8A1538,
             )
             embed.add_field(name="🏆 Leaderboard (Top 10)", value="\n".join(lb_lines), inline=False)
@@ -1633,6 +1750,17 @@ class ChristmasOperationsCog(commands.Cog):
             log.exception("Failed handling Christmas my-dispatches button for Discord user %s", interaction.user.id)
             await interaction.followup.send(
                 f"❌ Could not load active Christmas dispatches right now: {exc}",
+                ephemeral=True,
+            )
+
+    async def handle_guide_click(self, interaction: discord.Interaction) -> None:
+        try:
+            for chunk in _split_message_chunks(CHRISTMAS_GUIDE_TEXT, limit=1950):
+                await interaction.followup.send(chunk, ephemeral=True)
+        except Exception as exc:
+            log.exception("Failed handling Christmas guide button for Discord user %s", interaction.user.id)
+            await interaction.followup.send(
+                f"❌ Could not open the Pilot Guide right now: {exc}",
                 ephemeral=True,
             )
 

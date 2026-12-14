@@ -233,3 +233,136 @@ class EventTransactionModel:
             """
             args = (ev, curr, int(limit))
         return await self.db.fetch_all(query, args) or []
+
+
+    async def get_strict_balances_by_currencies(
+        self,
+        pilot_id: int,
+        currency_names: List[str],
+        event_name: Optional[str] = None,
+    ) -> Dict[str, int]:
+        """Fetch per-currency balances strictly isolated to one event_name."""
+        ev = event_name or self.event_name
+        clean = [str(c) for c in (currency_names or []) if c]
+        if not clean:
+            return {}
+        placeholders = ", ".join(["%s"] * len(clean))
+        query = f"""
+            SELECT currency_name, COALESCE(SUM(amount), 0) AS balance
+            FROM event_transactions
+            WHERE pilot_id = %s
+              AND event_name = %s
+              AND currency_name IN ({placeholders})
+            GROUP BY currency_name
+        """
+        rows = await self.db.fetch_all(query, (int(pilot_id), ev, *clean)) or []
+        out = {c: 0 for c in clean}
+        for row in rows:
+            cname = str(row.get("currency_name") or "")
+            if cname in out:
+                out[cname] = int(row.get("balance") or 0)
+        return out
+
+    async def get_strict_multi_currency_top_holders(
+        self,
+        currency_rates: Dict[str, int],
+        limit: int = 10,
+        event_name: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Fetch top holders across tiered ticket currencies ranked by Cookie Value."""
+        ev = event_name or self.event_name
+        clean = {str(k): int(v) for k, v in (currency_rates or {}).items() if k}
+        if not clean:
+            return []
+        currencies = list(clean.keys())
+        placeholders = ", ".join(["%s"] * len(currencies))
+        case_parts = " + ".join(
+            f"CASE WHEN et.currency_name = %s THEN et.amount * %s ELSE 0 END"
+            for _ in currencies
+        )
+        case_args: List[Any] = []
+        for curr, rate in clean.items():
+            case_args.extend([curr, rate])
+
+        query = f"""
+            SELECT
+                et.pilot_id,
+                p.callsign,
+                p.discordid,
+                COALESCE(SUM(et.amount), 0) AS total_tickets,
+                COALESCE(SUM({case_parts}), 0) AS cookie_value
+            FROM event_transactions et
+            JOIN pilots p ON et.pilot_id = p.id
+            WHERE p.status = 1
+              AND et.event_name = %s
+              AND et.currency_name IN ({placeholders})
+            GROUP BY et.pilot_id, p.callsign, p.discordid
+            HAVING total_tickets > 0 OR cookie_value > 0
+            ORDER BY cookie_value DESC, total_tickets DESC
+            LIMIT %s
+        """
+        args = (*case_args, ev, *currencies, int(limit))
+        return await self.db.fetch_all(query, args) or []
+
+    async def check_strict_duplicate_any(
+        self,
+        pilot_id: int,
+        reason_pattern: str,
+        currency_names: List[str],
+        event_name: Optional[str] = None,
+    ) -> bool:
+        """Check whether a transaction already exists across any of the given currencies."""
+        ev = event_name or self.event_name
+        clean = [str(c) for c in (currency_names or []) if c]
+        if not clean:
+            return False
+        placeholders = ", ".join(["%s"] * len(clean))
+        query = f"""
+            SELECT id
+            FROM event_transactions
+            WHERE pilot_id = %s
+              AND event_name = %s
+              AND currency_name IN ({placeholders})
+              AND reason LIKE %s
+            LIMIT 1
+        """
+        result = await self.db.fetch_one(query, (int(pilot_id), ev, *clean, reason_pattern))
+        return result is not None
+
+    async def get_strict_records_any(
+        self,
+        limit: int = 25,
+        pilot_id: Optional[int] = None,
+        currency_names: Optional[List[str]] = None,
+        event_name: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Fetch recent transactions across any of the given currencies."""
+        ev = event_name or self.event_name
+        clean = [str(c) for c in (currency_names or []) if c]
+        if not clean:
+            return []
+        placeholders = ", ".join(["%s"] * len(clean))
+        if pilot_id is not None:
+            query = f"""
+                SELECT et.*, p.callsign
+                FROM event_transactions et
+                LEFT JOIN pilots p ON et.pilot_id = p.id
+                WHERE et.event_name = %s
+                  AND et.currency_name IN ({placeholders})
+                  AND et.pilot_id = %s
+                ORDER BY et.id DESC
+                LIMIT %s
+            """
+            args = (ev, *clean, int(pilot_id), int(limit))
+        else:
+            query = f"""
+                SELECT et.*, p.callsign
+                FROM event_transactions et
+                LEFT JOIN pilots p ON et.pilot_id = p.id
+                WHERE et.event_name = %s
+                  AND et.currency_name IN ({placeholders})
+                ORDER BY et.id DESC
+                LIMIT %s
+            """
+            args = (ev, *clean, int(limit))
+        return await self.db.fetch_all(query, args) or []

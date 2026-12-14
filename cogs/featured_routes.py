@@ -84,7 +84,7 @@ def _airport_info(flightdata, icao: str) -> Tuple[str, str]:
 
 def _valid_until_timestamp(feature_date: date) -> int:
     valid_until = datetime.combine(
-        feature_date + timedelta(days=1),
+        feature_date,
         time(hour=18, minute=0),
         tzinfo=timezone.utc,
     )
@@ -176,7 +176,7 @@ def build_featured_routes_embeds(
     valid_ts = _valid_until_timestamp(selection.feature_date)
     body_description = (
         f"**Airports:** {airports_display}\n"
-        f"**Date (UTC):** {selection.feature_date.isoformat()}\n\n"
+        f"**Featured Date (UTC):** {selection.feature_date.isoformat()}\n\n"
         f"🇶🇦 **Qatar Airways Mainline** · **2.0×** multiplier\n"
         f"🤝 **Codeshare** · **1.5×** multiplier\n"
         f"⏳ Valid for takeoff until <t:{valid_ts}:F> (<t:{valid_ts}:R>)"
@@ -595,7 +595,7 @@ class FeaturedRoutesCog(commands.Cog):
     async def _find_existing_message(self, channel, feature_date: date):
         marker = f"Featured Routes | {feature_date.isoformat()}"
         after = datetime.combine(
-            feature_date,
+            feature_date - timedelta(days=1),
             time.min,
             tzinfo=timezone.utc,
         ) - timedelta(seconds=1)
@@ -856,17 +856,19 @@ class FeaturedRoutesCog(commands.Cog):
 
     @tasks.loop(time=time(hour=18, minute=0, tzinfo=timezone.utc))
     async def daily_publisher(self) -> None:
+        target_date = _utc_today() + timedelta(days=1)
         try:
-            message, already_published = await self._publish_for_date(_utc_today())
+            message, already_published = await self._publish_for_date(target_date)
             if already_published:
                 logger.info(
                     "Feature Routes for %s were already published.",
-                    _utc_today().isoformat(),
+                    target_date.isoformat(),
                 )
             else:
                 logger.info(
-                    "Published Feature Routes announcement %s.",
+                    "Published Feature Routes announcement %s for %s.",
                     message.id,
+                    target_date.isoformat(),
                 )
         except FeaturedRoutesDataError as exc:
             logger.warning("Feature Routes publication skipped: %s", exc)
@@ -957,7 +959,7 @@ class FeaturedRoutesCog(commands.Cog):
         description="Manually publish Feature Routes for a UTC date.",
     )
     @app_commands.describe(
-        feature_date="Date to publish in YYYY-MM-DD format; defaults to today UTC."
+        feature_date="Date in featured_routes (YYYY-MM-DD); defaults to active/upcoming UTC feature date."
     )
     async def featured_routes_publish(
         self,
@@ -973,7 +975,15 @@ class FeaturedRoutesCog(commands.Cog):
             )
             return
         try:
-            target_date = _parse_feature_date(feature_date)
+            if feature_date:
+                target_date = _parse_feature_date(feature_date)
+            else:
+                now_utc = datetime.now(timezone.utc)
+                target_date = (
+                    now_utc.date() + timedelta(days=1)
+                    if now_utc.hour >= 18
+                    else now_utc.date()
+                )
             message, already_published = await self._publish_for_date(target_date)
             if already_published:
                 await interaction.followup.send(
