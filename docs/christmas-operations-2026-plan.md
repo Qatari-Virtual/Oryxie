@@ -582,3 +582,12 @@ Because the Live Board & pool now wait until **CrewCenter PIREP approval (`statu
 - **Verification:**
   - `python -m py_compile services/christmas_service.py` → exit code `0`.
   - Inline check (`_is_hangared_frame_at_hub` for `OTHH` arrived schedule and `KJFK` origin schedule) → `HANGAR_OTHH_OK`.
+
+
+### Session 23 — Activate 2026-Branded Cookie Dropper (`cogs/special_events.py`) (2026-12-14)
+- **Scope completed:**
+  - Updated [`cogs/special_events.py`](../cogs/special_events.py): Switched `EVENT_NAME` to `"christmas_2026"`, kept festive red embed color (`0xc41e3a`) with 2026 footer via shared `build_cookie_drop_embed()`, migrated all Cookie drop/balance/admin DB calls to strict `event_transaction_model` methods (`check_strict_duplicate`, `add_strict_transaction`, `get_strict_balance`, `get_strict_top_holders`, `get_strict_records`), and removed `pirep_checker` / `poll_pireps` so legacy 2025 `CHMS` PIREP payouts cannot run.
+  - Wired `"cogs.special_events"` into [`bot.py`](../bot.py) `extensions` (no `shop_cog.py` changes yet).
+- **Verification:**
+  - `python -m py_compile cogs/special_events.py bot.py` → exit code `0`.
+  - Inline check (`EVENT_NAME == 'christmas_2026'`, maroon `0x8A1538`, `pirep_checker` removed) → `COOKIE_DROPPER_2026_OK`.
