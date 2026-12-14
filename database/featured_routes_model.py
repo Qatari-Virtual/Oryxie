@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -100,6 +101,59 @@ class FeaturedRoutesModel:
             None,
         )
 
+    @staticmethod
+    def _norm_key(value: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", (value or "").lower())
+
+    def _airline_code_for_livery(self, livery: Optional[str]) -> Optional[str]:
+        norm_livery = self._norm_key(livery or "")
+        if not norm_livery or norm_livery in ("generic", "standard"):
+            return None
+
+        mapping = self._load_emoji_mapping()
+        emoji_name_to_code: List[Tuple[str, str]] = []
+        for code, emoji_str in mapping.items():
+            m = re.match(r"^<a?:([A-Za-z0-9_]+):\d+>$", emoji_str)
+            if m:
+                emoji_name_to_code.append((self._norm_key(m.group(1)), code))
+
+        emoji_name_to_code.sort(key=lambda item: len(item[0]), reverse=True)
+        for norm_emoji_name, code in emoji_name_to_code:
+            if norm_emoji_name and (
+                norm_livery == norm_emoji_name
+                or norm_livery.startswith(norm_emoji_name)
+                or norm_emoji_name.startswith(norm_livery)
+            ):
+                return code
+        return None
+
+    def _resolve_codeshare_airline_and_emoji(
+        self,
+        flight_number: str,
+        route: Dict,
+    ) -> Tuple[str, str]:
+        mapping = self._load_emoji_mapping()
+
+        livery_candidates: List[str] = []
+        if route.get("livery"):
+            livery_candidates.append(str(route["livery"]))
+        for ac in route.get("aircraft") or []:
+            if ac.get("livery"):
+                livery_candidates.append(str(ac["livery"]))
+
+        for livery in livery_candidates:
+            code = self._airline_code_for_livery(livery)
+            if code and code in mapping:
+                return code, mapping[code]
+
+        flt_code = self._airline_code_for_flight(flight_number)
+        if flt_code and flt_code in mapping:
+            return flt_code, mapping[flt_code]
+
+        prefix_match = re.match(r"^([A-Z0-9]+?)(?=\d{2,}|\s|$)", flight_number.strip().upper())
+        fallback_code = prefix_match.group(1) if prefix_match else flight_number.strip().upper()[:2]
+        return fallback_code, "✈️"
+
     def _build_route_entry(
         self,
         category: str,
@@ -109,6 +163,7 @@ class FeaturedRoutesModel:
         destination_icao: str,
         duration,
         aircraft: List[Dict],
+        airline_emoji: Optional[str] = None,
     ) -> FeaturedRoute:
         origin = str(origin_icao or "").strip().upper()
         destination = str(destination_icao or "").strip().upper()
@@ -121,11 +176,7 @@ class FeaturedRoutesModel:
                 "destination ICAO codes."
             )
 
-        emoji = self._load_emoji_mapping().get(airline_code)
-        if not emoji:
-            raise FeaturedRoutesDataError(
-                f"No emoji is configured for airline code {airline_code}."
-            )
+        emoji = airline_emoji or self._load_emoji_mapping().get(airline_code) or "✈️"
 
         try:
             flight_time_seconds = int(duration) if duration is not None else None
@@ -318,17 +369,14 @@ class FeaturedRoutesModel:
                     )
 
         for codeshare_number in selection.codeshare_flight_numbers:
-            airline_code = self._airline_code_for_flight(codeshare_number)
-            if not airline_code:
-                raise FeaturedRoutesDataError(
-                    f"Codeshare flight {codeshare_number} does not match an "
-                    "airline code in codeshare_emoji_mapping.json."
-                )
             route = await self.routes_model.find_route_by_fltnum(codeshare_number)
             if not route:
                 raise FeaturedRoutesDataError(
                     f"No route record matches codeshare flight {codeshare_number}."
                 )
+            airline_code, airline_emoji = self._resolve_codeshare_airline_and_emoji(
+                codeshare_number, route
+            )
             _merge_entry(
                 self._build_route_entry(
                     "codeshare",
@@ -338,6 +386,7 @@ class FeaturedRoutesModel:
                     route.get("arr"),
                     route.get("duration"),
                     route.get("aircraft") or [],
+                    airline_emoji=airline_emoji,
                 )
             )
 

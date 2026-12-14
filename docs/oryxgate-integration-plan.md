@@ -6,11 +6,14 @@
 
 ## Upstream Contract & Boundaries
 
-- **OryxGate Supported Scope (`docs/developer-guide.md`):**
-  - `GET /api/v1/health` (unauthenticated)
-  - `GET /api/v1/fleet/live` (optional `?status=STOPPED|IN_FLIGHT|ON_GROUND`, Bearer auth)
-  - `GET /api/v1/fleet/stopped` (Bearer auth)
-  - **Do NOT integrate** `/api/v1/fleet/events` or `POST` endpoints yet (still undergoing testing in OryxGate).
+- **OryxGate Supported Scope (`OryxGate/docs/developer-guide.md`):**
+  - **System & Fleet:** `GET /api/v1/health`, `GET /api/v1/fleet/live` (optional `?status=STOPPED|IN_FLIGHT|ON_GROUND`), `GET /api/v1/fleet/stopped`
+  - **Schedules & Aircraft:** `GET /api/v1/fleet/schedules`, `GET /api/v1/fleet/aircraft/{registration_or_id}`, `GET /api/v1/fleet/aircraft/{registration_or_id}/schedules`
+  - **Crew Claim / Release:** `POST /api/v1/fleet/aircraft/{registration_or_id}/claim`, `POST /api/v1/fleet/aircraft/{registration_or_id}/release`
+  - **Flights & Telemetry:** `GET /api/v1/flights/{flight_id}/route`, `GET /api/v1/flights/{flight_id}/flightplan`
+  - **Pilots & History:** `GET /api/v1/pilots/{identifier}`, `GET /api/v1/pilots/{if_user_id}/flights`, `POST /api/v1/pilots/identify`
+  - **CrewCenter / PIREPs:** `GET /api/v1/aircraft/catalog`, `POST /api/v1/pireps`
+  - **Still in testing (Do NOT integrate yet):** `GET /api/v1/fleet/events`
 - **Polling & Caching Rules:**
   - Poll at `>= 20s` intervals (OryxGate caches live fleet for 20s and runs a 180s traffic-gated background warmer).
   - Never pass `force_refresh=true` in cog polling loops.
@@ -82,19 +85,47 @@ Update `/available-aircraft` (`AvailabilityView`) so pilots see:
   - Add a `@tasks.loop(seconds=60)` loop (with `try...except Exception` + `cog_unload()` cleanup) polling `oryxgate_manager.get_stopped_fleet()`.
   - Integrate with `StoppedFlightModel` (`if_stopped_flight_incidents`, `if_stopped_flight_dm_events`) to track incident lifecycle, pilot warning DMs, recovery waves, and staff channel alerts (`StoppedFlightClaimView`).
   - Keep `/announce-stopped-flight` (0 API calls) intact.
-  - On `stopped_claim:<REG>` button click, verify the aircraft is still in `/fleet/stopped` before executing `remove_crew` / `assign_crew` via `if_live_manager`.
-- [ ] **2.2 Related Live Flight Cogs**
-  - Assess `cogs/live_flights.py` (if re-enabled) to source active `IN_FLIGHT` aircraft from `GET /api/v1/fleet/live?status=IN_FLIGHT` (0 IF calls; route-progress `%` deferred until `/flights/{id}/route` is cleared).
-  - Keep `cogs/route_ready_notifications.py` disabled until `/api/v1/fleet/events` is cleared in `docs/developer-guide.md`.
+  - On `stopped_claim:<REG>` button click, verify the aircraft is still stopped via `GET /api/v1/fleet/aircraft/{reg}` and swap crew via `POST /api/v1/fleet/aircraft/{reg}/release` + `POST /api/v1/fleet/aircraft/{reg}/claim` (with `if_live_manager` fallback if needed).
+- [ ] **2.2 Related Live Flight Cogs (`cogs/live_flights.py`, `cogs/flight_board_cog.py`)**
+  - Re-enable `cogs/live_flights.py` using `GET /api/v1/fleet/live?status=IN_FLIGHT` + `GET /api/v1/flights/{flight_id}/route` and `/flightplan` (waypoints + route-progress `%`, 0 direct IF calls).
+  - Migrate `cogs/flight_board_cog.py` to source departures/arrivals from `GET /api/v1/fleet/live` + `GET /api/v1/fleet/schedules`.
 - [ ] **2.3 Verify Phase 2**
   - Run `pytest` and verify all tests pass.
 
 ---
 
-## Phase 3: Future Expansion (To Be Designed Later)
+## Phase 3: Booking, Dispatch & Assignment Cogs
 
-- Migrate `POST` write actions (`/fleet/aircraft/{id}/claim`, `/release`, `/pireps`), `/fleet/events`, and `/flights/{id}/route` once cleared in OryxGate `docs/developer-guide.md`.
-- Gradually retire remaining direct IF v2/v3 calls where OryxGate provides full parity.
+- [ ] **3.1 `cogs/request_flight_cog.py` (`/request-flight`, `/current-assignments`)**
+  - Use `GET /api/v1/fleet/schedules` for `/current-assignments`.
+  - Use `GET /api/v1/fleet/aircraft/{reg}` + `GET /api/v1/fleet/aircraft/{reg}/schedules?unassigned_only=true` in `show_aircraft_route()`.
+  - Use `POST /api/v1/fleet/aircraft/{reg}/claim` for single/existing schedule claims (keeping `IFLiveClient` only where multi-leg atomic chain/reorder is required).
+- [ ] **3.2 `cogs/remove_assignment_cog.py` (`/remove-assignment`)**
+  - List pilot's active schedules via `GET /api/v1/fleet/schedules` and unassign via `POST /api/v1/fleet/aircraft/{reg}/release`.
+- [ ] **3.3 `cogs/christmas_operations.py` / `services/christmas_service.py` (Christmas Dispatch)**
+  - Frame discovery: `GET /api/v1/fleet/live?status=ON_GROUND` + `OTHH` `<= 10 NM` distance calculator (`0` IF v3 position/flights calls).
+  - Per-frame schedule check on selection: `GET /api/v1/fleet/aircraft/{reg}/schedules` (mirroring `RequestFlightCog` per-selection check).
+  - Keep `IFLiveClient` for atomic 2-leg `create_schedule` + `reorder_schedules` on confirmation; re-enable `cogs.christmas_operations` in `bot.py`.
+
+---
+
+## Phase 4: PIREPs, Pilot Verification & Activity Cogs
+
+- [ ] **4.1 PIREP & Telemetry Cogs (`cogs/fleet_pirep_cog.py`, `cogs/ascaris_cog.py`, `cogs/pirep_validator.py`, `cogs/pireps.py`)**
+  - Use `GET /api/v1/pilots/{if_user_id}/flights` + `GET /api/v1/flights/{flight_id}/route` for flight duration detection and validation.
+  - Use `GET /api/v1/aircraft/catalog` and `POST /api/v1/pireps` for CrewCenter PIREP submission where applicable.
+- [ ] **4.2 Pilot Lookup & Activity (`cogs/member_verification.py`, `cogs/roster.py`, `cogs/activity_check.py`)**
+  - Use `POST /api/v1/pilots/identify` and `GET /api/v1/pilots/{identifier}` for IFC/Discord/IF user ID resolution.
+  - Use `GET /api/v1/pilots/{if_user_id}/flights?since=...` in `activity_check.py` to check recent flight activity.
+
+---
+
+## Phase 5: Event-Driven Notifications & Legacy Retirement (Future)
+
+- [ ] **5.1 `cogs/route_ready_notifications.py` (and `cogs/pilot_reengagement_cog.py`)**
+  - Re-enable `cogs/route_ready_notifications.py` once `GET /api/v1/fleet/events` (`TAKEOFF`, `LANDING`, `STOPPED_TOD`, `RESUMED`) is cleared out of testing in `OryxGate/docs/developer-guide.md`.
+- [ ] **5.2 Retire Direct IF v2/v3 Polling Paths**
+  - Gradually retire remaining direct IF v2/v3 read paths in `api/live_fleet_state.py` and cogs once all phases are verified in production.
 
 ---
 
@@ -123,3 +154,9 @@ Update `/available-aircraft` (`AvailabilityView`) so pilots see:
 - **2026-12-09 (Test Cog & PM2 Debug Logging):**
   - Added `"cogs.oryxgate_test_cog"` to `extensions` in `bot.py` and added `[ORYXGATE-DEBUG]` `INFO`-level startup diagnostics in `bot.py` (`setup_hook`).
   - Added extensive `[ORYXGATE-DEBUG]` `INFO`/`WARNING`/`EXCEPTION` logging in `cogs/oryxgate_test_cog.py` (`_log_runtime_wiring`, `_log_payload_summary`, command invocation/timing/error logs) so OryxGate connectivity, token configuration, `LiveFleetService` wiring, and raw/interpreted fleet counts are visible in PM2 logs.
+- **2026-12-10 (New OryxGate Endpoints + Test Cog + Phase 1 Cogs Upgrade):**
+  - Expanded `api/oryxgate_manager.py` (`OryxGateManager`) with all newly verified OryxGate endpoints from `OryxGate/docs/developer-guide.md`: `get_fleet_schedules`, `get_aircraft`, `get_aircraft_schedules`, `claim_aircraft`, `release_aircraft`, `get_flight_route`, `get_flight_plan`, `get_pilot`, `get_pilot_flights`, `identify_pilot`, `get_aircraft_catalog`, and `submit_pirep`.
+  - Updated `cogs/oryxgate_test_cog.py` (`/oryxgate-test`) with choices, optional/required `target` parameter, `[ORYXGATE-DEBUG]` payload summaries, and interpreter embeds for all new read endpoints (`fleet_schedules`, `fleet_aircraft`, `fleet_aircraft_schedules`, `flight_route`, `flight_plan`, `pilot_lookup`, `pilot_flights`, `aircraft_catalog`).
+  - Updated Phase 1.2 (`cogs/available_aircraft_cog.py`): `collect_availability` and `search_availability` now use `oryxgate_manager.get_fleet_schedules()` and `get_aircraft_schedules()` when OryxGate is configured (0 direct IF v3 calls), with string/int schedule status handling and IF v3 fallback preserved.
+  - Updated Phase 1.4 (`cogs/takeoff_window_monitor.py`): `_run_cycle()` now fetches `oryxgate_manager.get_fleet_schedules()`, respects `is_assigned` / `crew` (preventing `last_pilot_id` false positives on unassigned `ON_GROUND` persistent aircraft), verifies actual takeoffs via `get_pilot_flights(since=...)` before expiring, and releases expired crew via `oryxgate_manager.release_aircraft(...)` (0 direct IF v3 calls).
+  - Updated `docs/oryxgate-integration-plan.md` with the expanded endpoint scope and future Phases 2–5 roadmap.

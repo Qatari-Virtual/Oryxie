@@ -10,14 +10,14 @@
   },
   "hub_parked_radius_nm": 10.0,
   "target_pax": 5000,
-  "west_min_pool_ratio": 0.90,
+  "west_min_pool_ratio": 0.9,
   "max_active_dispatches_per_pilot": 3,
   "live_board_channel_id": 1575539152961798369,
   "pirep_channel_id": 1578097344463896636,
   "pirep_aircraft_id": 11,
   "ticket_per_pax": 1,
-  "pirep_multiplier": "300000",
-  "pirep_multiplier_label": "3x",
+  "pirep_multiplier": "200000",
+  "pirep_multiplier_label": "2x",
   "east_airports": {
     "WSSS": "Singapore",
     "VTBS": "Bangkok",
@@ -29,7 +29,9 @@
     "YBBN": "Brisbane",
     "VABB": "Mumbai",
     "VIDP": "Delhi",
-    "VOBL": "Bengaluru"
+    "VOBL": "Bengaluru",
+    "VHHH": "Hong Kong",
+    "RPLL": "Manila"
   },
   "west_airports": {
     "KJFK": "New York",
@@ -100,7 +102,33 @@
       "text_dark_hex": "#1A1116",
       "text_light_hex": "#FFFFFF",
       "text_muted_hex": "#6E5A65",
-      "logo_path": ""
+      "logo_path": "",
+      "banner_path": "assets/christmas_operation_2026_banner.webp"
     }
-  }
+  },
+  "ticket_classes": {
+    "FIRST": {
+      "label": "First Class",
+      "min_minutes": 720,
+      "cookie_rate": 3,
+      "rate_label": "3:1",
+      "currency_name": "ChristmasTickets_First"
+    },
+    "BUSINESS": {
+      "label": "Business Class",
+      "min_minutes": 360,
+      "cookie_rate": 2,
+      "rate_label": "2:1",
+      "currency_name": "ChristmasTickets_Business"
+    },
+    "ECONOMY": {
+      "label": "Economy Class",
+      "min_minutes": 0,
+      "cookie_rate": 1,
+      "rate_label": "1:1",
+      "currency_name": "ChristmasTickets_Economy"
+    }
+  },
+  "pirep_lift_multiplier": "300000",
+  "pirep_lift_multiplier_label": "3x"
 }

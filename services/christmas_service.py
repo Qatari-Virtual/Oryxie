@@ -391,6 +391,73 @@ class ChristmasService:
             return None, f"Co-pilot `{callsign}` does not have an Infinite Flight User ID linked."
         return pilot, None
 
+    def _ticket_class_specs(self) -> Dict[str, Dict[str, Any]]:
+        cfg = self.load_config()
+        raw = cfg.get("ticket_classes") or {}
+        defaults = {
+            "FIRST": {
+                "key": "FIRST",
+                "label": "First Class",
+                "min_minutes": 720,
+                "cookie_rate": 3,
+                "rate_label": "3:1",
+                "currency_name": "ChristmasTickets_First",
+            },
+            "BUSINESS": {
+                "key": "BUSINESS",
+                "label": "Business Class",
+                "min_minutes": 360,
+                "cookie_rate": 2,
+                "rate_label": "2:1",
+                "currency_name": "ChristmasTickets_Business",
+            },
+            "ECONOMY": {
+                "key": "ECONOMY",
+                "label": "Economy Class",
+                "min_minutes": 0,
+                "cookie_rate": 1,
+                "rate_label": "1:1",
+                "currency_name": "ChristmasTickets_Economy",
+            },
+        }
+        out: Dict[str, Dict[str, Any]] = {}
+        for k, d in defaults.items():
+            merged = {**d, **(raw.get(k) or {})}
+            merged["key"] = k
+            merged["min_minutes"] = int(merged.get("min_minutes") or d["min_minutes"])
+            merged["cookie_rate"] = int(merged.get("cookie_rate") or d["cookie_rate"])
+            out[k] = merged
+        return out
+
+    def _currency_rate_map(self) -> Dict[str, int]:
+        specs = self._ticket_class_specs()
+        return {spec["currency_name"]: int(spec["cookie_rate"]) for spec in specs.values()}
+
+    def _all_ticket_currencies(self) -> List[str]:
+        return list(self._currency_rate_map().keys())
+
+    def classify_ticket_by_duration(self, total_minutes: int) -> Dict[str, Any]:
+        """Classify a flight into FIRST (12h+), BUSINESS (6-12h), or ECONOMY (<6h)."""
+        mins = max(0, int(total_minutes or 0))
+        specs = self._ticket_class_specs()
+        if mins >= specs["FIRST"]["min_minutes"]:
+            return specs["FIRST"]
+        if mins >= specs["BUSINESS"]["min_minutes"]:
+            return specs["BUSINESS"]
+        return specs["ECONOMY"]
+
+    def _extract_pirep_total_minutes(self, pirep_row: Dict[str, Any], dual_pilot: bool) -> int:
+        raw_ft = str((pirep_row or {}).get("flighttime") or "").strip()
+        mins = self.parse_hhmm_to_minutes(raw_ft)
+        if mins is None:
+            try:
+                mins = int(float(raw_ft))
+            except (TypeError, ValueError):
+                mins = 0
+        if dual_pilot and mins > 0:
+            mins = mins * 2
+        return max(0, mins)
+
     async def get_pool_summary(self) -> Dict[str, Any]:
         """Return pool counters, board stats, and top Ticket holders."""
         cfg = self.load_config()
@@ -398,10 +465,10 @@ class ChristmasService:
         pool = await self.bot.christmas_model.get_pool_summary(target_pax)
         stats = await self.bot.christmas_model.get_board_stats()
         recent_dispatches = await self.bot.christmas_model.get_recent_dispatches(limit=3)
-        top_holders = await self.bot.event_transaction_model.get_strict_top_holders(
+        top_holders = await self.bot.event_transaction_model.get_strict_multi_currency_top_holders(
+            self._currency_rate_map(),
             limit=5,
             event_name=self._event_name(),
-            currency_name=self._ticket_currency(),
         )
         return {
             **pool,
@@ -1468,24 +1535,51 @@ class ChristmasService:
                         }
         return None
 
-    def get_christmas_multiplier(self) -> Dict[str, str]:
-        """Return fixed CrewCenter multiplier for Christmas flights (3x / 300000)."""
+    def get_christmas_multiplier(self, has_active_lift: bool = False) -> Dict[str, str]:
+        """Return CrewCenter multiplier for Christmas flights (3x Lift / 2x Non-Lift)."""
         cfg = self.load_config()
         raw_override = cfg.get("multiplier_override")
-        raw_configured = cfg.get("pirep_multiplier")
         if raw_override is not None and str(raw_override).strip():
             code = str(raw_override).strip()
             label = MULTIPLIER_LABELS.get(code, code)
             return {"multiplier": code, "multiplier_label": label}
-        if raw_configured is not None and str(raw_configured).strip():
-            code = str(raw_configured).strip()
-            configured_label = str(cfg.get("pirep_multiplier_label") or "").strip()
-            label = configured_label or MULTIPLIER_LABELS.get(code, code)
+        if has_active_lift:
+            code = str(cfg.get("pirep_lift_multiplier") or "300000").strip()
+            label = str(cfg.get("pirep_lift_multiplier_label") or MULTIPLIER_LABELS.get(code, "3x")).strip()
             return {"multiplier": code, "multiplier_label": label}
-        return {
-            "multiplier": DEFAULT_CHRISTMAS_MULTIPLIER,
-            "multiplier_label": DEFAULT_CHRISTMAS_MULTIPLIER_LABEL,
-        }
+        code = str(cfg.get("pirep_multiplier") or "200000").strip()
+        label = str(cfg.get("pirep_multiplier_label") or MULTIPLIER_LABELS.get(code, "2x")).strip()
+        return {"multiplier": code, "multiplier_label": label}
+
+    async def resolve_christmas_pilot_multiplier(
+        self,
+        pilot_data: Dict[str, Any],
+        discord_id: int,
+        pilot_label: str,
+        lifts_snapshot: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Resolve per-pilot multiplier: 3x (300000) with active org lift, else 2x (200000)."""
+        filing = getattr(self.bot, "pirep_filing_service", None)
+        if filing is None or not hasattr(filing, "_resolve_pilot_lift_multiplier"):
+            base = self.get_christmas_multiplier(has_active_lift=False)
+            return {**base, "has_active_lift": False}
+
+        try:
+            if lifts_snapshot is None and hasattr(filing, "_get_org_lifts_cache"):
+                lifts_snapshot = await filing._get_org_lifts_cache()
+            res = await filing._resolve_pilot_lift_multiplier(
+                pilot_data=pilot_data,
+                discord_id=int(discord_id or 0),
+                pilot_label=pilot_label,
+                lifts_snapshot=lifts_snapshot,
+            )
+            has_lift = bool(res.get("has_active_lift"))
+        except Exception as exc:
+            log.warning("Christmas lift lookup failed for %s: %s -> defaulting to 2x", pilot_label, exc)
+            has_lift = False
+
+        base = self.get_christmas_multiplier(has_active_lift=has_lift)
+        return {**base, "has_active_lift": has_lift}
 
     async def submit_cpsc_pirep(
         self,
@@ -1582,9 +1676,22 @@ class ChristmasService:
         else:
             date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-        mult_info = self.get_christmas_multiplier()
-        mult_code = mult_info["multiplier"]
-        mult_label = mult_info["multiplier_label"]
+        lifts_snapshot: Optional[Dict[str, Any]] = None
+        filing = getattr(self.bot, "pirep_filing_service", None)
+        if filing is not None and hasattr(filing, "_get_org_lifts_cache"):
+            try:
+                lifts_snapshot = await filing._get_org_lifts_cache()
+            except Exception as exc:
+                log.warning("Could not fetch org lifts cache for Christmas PIREP: %s", exc)
+
+        p1_mult = await self.resolve_christmas_pilot_multiplier(
+            caller_pilot,
+            caller_discord_id,
+            "Pilot 1",
+            lifts_snapshot=lifts_snapshot,
+        )
+        p1_mult_code = p1_mult["multiplier"]
+        p1_mult_label = p1_mult["multiplier_label"]
 
         p1_resp = await cc_api.submit_pirep(
             pilot_id=caller_id,
@@ -1595,7 +1702,7 @@ class ChristmasService:
             date=date_str,
             aircraft_id=aircraft_id,
             fuel_used=0,
-            multiplier=mult_code,
+            multiplier=p1_mult_code,
         )
         if not p1_resp or p1_resp.get("status") != 0:
             return {
@@ -1630,6 +1737,25 @@ class ChristmasService:
 
         p2_result: Optional[Dict[str, Any]] = None
         if dual_pilot and copilot_id is not None:
+            p2_pilot_data = (
+                copilot_override
+                if copilot_override is not None
+                else {
+                    "id": copilot_id,
+                    "callsign": copilot_callsign,
+                    "ifuserid": fresh_leg.get("copilot_ifuserid"),
+                    "discordid": copilot_discord_id,
+                }
+            )
+            p2_mult = await self.resolve_christmas_pilot_multiplier(
+                p2_pilot_data,
+                copilot_discord_id or 0,
+                "Pilot 2",
+                lifts_snapshot=lifts_snapshot,
+            )
+            p2_mult_code = p2_mult["multiplier"]
+            p2_mult_label = p2_mult["multiplier_label"]
+
             p2_resp = await cc_api.submit_pirep(
                 pilot_id=copilot_id,
                 flight_num=flight_num,
@@ -1639,14 +1765,14 @@ class ChristmasService:
                 date=date_str,
                 aircraft_id=aircraft_id,
                 fuel_used=0,
-                multiplier=mult_code,
+                multiplier=p2_mult_code,
             )
             p2_ok = bool(p2_resp and p2_resp.get("status") == 0)
             p2_result = {
                 "ok": p2_ok,
                 "callsign": copilot_callsign,
                 "duration": p2_duration,
-                "multiplier_label": mult_label,
+                "multiplier_label": p2_mult_label,
                 "error": None if p2_ok else f"CrewCenter returned {p2_resp}",
             }
 
@@ -1662,7 +1788,7 @@ class ChristmasService:
             "pilot1": {
                 "callsign": caller_pilot.get("callsign") or f"Pilot #{caller_id}",
                 "duration": p1_duration,
-                "multiplier_label": mult_label,
+                "multiplier_label": p1_mult_label,
             },
             "pilot2": p2_result,
         }
@@ -1925,6 +2051,7 @@ class ChristmasService:
         cfg: Dict[str, Any],
         event_name: str,
         ticket_currency: str,
+        class_spec: Dict[str, Any],
     ) -> List[Dict[str, Any]]:
         """Render per-pilot Option B v7 Reward Ticket PNGs and prepare DM payloads."""
         dispatch_code = str(leg["dispatch_code"]).strip().upper()
@@ -1986,11 +2113,14 @@ class ChristmasService:
                 )
                 continue
 
-            new_balance = await self.bot.event_transaction_model.get_strict_balance(
+            rate_map = self._currency_rate_map()
+            balances_map = await self.bot.event_transaction_model.get_strict_balances_by_currencies(
                 int(rec_pilot_id),
+                list(rate_map.keys()),
                 event_name=event_name,
-                currency_name=ticket_currency,
             )
+            new_balance = sum(balances_map.values())
+            cookie_value = sum(int(balances_map.get(c, 0)) * int(r) for c, r in rate_map.items())
             png_bytes = await self._render_boarding_pass(
                 dispatch_code=dispatch_code,
                 flight_number=flight_num,
@@ -2005,6 +2135,8 @@ class ChristmasService:
                 allocated_pax=allocated_pax,
                 flight_date=flight_date,
                 tickets_earned=rec_tickets,
+                ticket_class=class_spec["key"],
+                cookie_rate_label=class_spec["rate_label"],
             )
             notifications.append(
                 {
@@ -2022,7 +2154,12 @@ class ChristmasService:
                     "destination_city": dest_city,
                     "allocated_pax": allocated_pax,
                     "tickets_earned": int(rec_tickets),
+                    "ticket_class": class_spec["key"],
+                    "ticket_class_label": class_spec["label"],
+                    "cookie_rate": int(class_spec["cookie_rate"]),
+                    "cookie_rate_label": class_spec["rate_label"],
                     "new_balance": int(new_balance),
+                    "cookie_value": int(cookie_value),
                     "dual_pilot": dual_pilot,
                     "png_bytes": png_bytes,
                 }
@@ -2042,7 +2179,7 @@ class ChristmasService:
         cfg = self.load_config()
         ticket_per_pax = int(cfg.get("ticket_per_pax") or 1)
         event_name = self._event_name()
-        ticket_currency = self._ticket_currency()
+        all_ticket_currencies = self._all_ticket_currencies()
 
         for leg in pending_legs:
             pirep_id = int(leg["pirep_id"])
@@ -2089,16 +2226,21 @@ class ChristmasService:
             pilot_id = leg.get("pilot_id")
             copilot_id = leg.get("copilot_id")
             dual_pilot = bool(pilot_id and copilot_id and int(pilot_id) != int(copilot_id))
+            total_mins = self._extract_pirep_total_minutes(pirep_row, dual_pilot=dual_pilot)
+            class_spec = self.classify_ticket_by_duration(total_mins)
+            ticket_currency = class_spec["currency_name"]
+
             total_tickets = allocated_pax * ticket_per_pax
             p1_tickets, p2_tickets = self.split_tickets(total_tickets, dual_pilot=dual_pilot)
-            reason = f"Christmas Ops {dispatch_code} Leg {leg_num} (PIREP #{pirep_id})"
+            reason = f"Christmas Ops {dispatch_code} Leg {leg_num} [{class_spec['label']}] (PIREP #{pirep_id})"
+            dup_pattern = f"Christmas Ops {dispatch_code} Leg {leg_num}%(PIREP #{pirep_id})%"
 
             if pilot_id and p1_tickets > 0:
-                already_p1 = await self.bot.event_transaction_model.check_strict_duplicate(
+                already_p1 = await self.bot.event_transaction_model.check_strict_duplicate_any(
                     int(pilot_id),
-                    reason,
+                    dup_pattern,
+                    all_ticket_currencies,
                     event_name=event_name,
-                    currency_name=ticket_currency,
                 )
                 if not already_p1:
                     await self.bot.event_transaction_model.add_strict_transaction(
@@ -2110,11 +2252,11 @@ class ChristmasService:
                     )
 
             if dual_pilot and copilot_id and p2_tickets > 0:
-                already_p2 = await self.bot.event_transaction_model.check_strict_duplicate(
+                already_p2 = await self.bot.event_transaction_model.check_strict_duplicate_any(
                     int(copilot_id),
-                    reason,
+                    dup_pattern,
+                    all_ticket_currencies,
                     event_name=event_name,
-                    currency_name=ticket_currency,
                 )
                 if not already_p2:
                     await self.bot.event_transaction_model.add_strict_transaction(
@@ -2136,7 +2278,7 @@ class ChristmasService:
                 award_text = f"**+{p1_tickets:,}** to `{p1_label}`"
 
             summary["log_events"].append(
-                f"🎟️ **Christmas Tickets Credited:** `{dispatch_code}` Leg {leg_num} "
+                f"🎟️ **{class_spec['label']} ({class_spec['rate_label']}) Credited:** `{dispatch_code}` Leg {leg_num} "
                 f"(`{leg['origin_icao']} → {leg['destination_icao']}`, **{allocated_pax:,} PAX**, PIREP #{pirep_id}) — "
                 f"{award_text}"
             )
@@ -2150,31 +2292,49 @@ class ChristmasService:
                 cfg=cfg,
                 event_name=event_name,
                 ticket_currency=ticket_currency,
+                class_spec=class_spec,
             )
             summary["dm_notifications"].extend(dm_entries)
 
     async def get_pilot_ticket_summary(self, pilot_id: int) -> Dict[str, Any]:
-        """Return strictly isolated christmas_2026 Ticket balance, leaderboard, and recent rows."""
+        """Return strictly isolated christmas_2026 3-class Ticket balances, Cookie Value, leaderboard, and recent rows."""
         ev = self._event_name()
-        curr = self._ticket_currency()
-        balance = await self.bot.event_transaction_model.get_strict_balance(
+        specs = self._ticket_class_specs()
+        rate_map = self._currency_rate_map()
+        currencies = list(rate_map.keys())
+
+        balances_map = await self.bot.event_transaction_model.get_strict_balances_by_currencies(
             int(pilot_id),
+            currencies,
             event_name=ev,
-            currency_name=curr,
         )
-        top_holders = await self.bot.event_transaction_model.get_strict_top_holders(
+        first_bal = int(balances_map.get(specs["FIRST"]["currency_name"], 0))
+        biz_bal = int(balances_map.get(specs["BUSINESS"]["currency_name"], 0))
+        eco_bal = int(balances_map.get(specs["ECONOMY"]["currency_name"], 0))
+        total_balance = first_bal + biz_bal + eco_bal
+        cookie_value = (
+            first_bal * int(specs["FIRST"]["cookie_rate"])
+            + biz_bal * int(specs["BUSINESS"]["cookie_rate"])
+            + eco_bal * int(specs["ECONOMY"]["cookie_rate"])
+        )
+
+        top_holders = await self.bot.event_transaction_model.get_strict_multi_currency_top_holders(
+            rate_map,
             limit=10,
             event_name=ev,
-            currency_name=curr,
         )
-        recent = await self.bot.event_transaction_model.get_strict_records(
+        recent = await self.bot.event_transaction_model.get_strict_records_any(
             limit=5,
             pilot_id=int(pilot_id),
+            currency_names=currencies,
             event_name=ev,
-            currency_name=curr,
         )
         return {
-            "balance": balance,
+            "balance": total_balance,
+            "first_balance": first_bal,
+            "business_balance": biz_bal,
+            "economy_balance": eco_bal,
+            "cookie_value": cookie_value,
             "top_holders": top_holders,
             "recent": recent,
         }
@@ -2210,30 +2370,37 @@ class ChristmasService:
         pilot_id: int,
         amount: int,
         reason: str,
+        ticket_class: str = "ECONOMY",
     ) -> bool:
-        """Apply an admin Ticket credit/debit strictly in `christmas_2026`."""
+        """Apply an admin Ticket credit/debit strictly in `christmas_2026` for a cabin class."""
+        specs = self._ticket_class_specs()
+        cls_key = str(ticket_class or "ECONOMY").strip().upper()
+        spec = specs.get(cls_key, specs["ECONOMY"])
         return await self.bot.event_transaction_model.add_strict_transaction(
             int(pilot_id),
             int(amount),
             reason,
             event_name=self._event_name(),
-            currency_name=self._ticket_currency(),
+            currency_name=spec["currency_name"],
         )
 
     async def exchange_tickets_to_cookies(
         self,
         pilot_id: int,
         ticket_amount: int,
+        ticket_class: str = "ECONOMY",
     ) -> Dict[str, Any]:
-        """Phase 2 helper stub: atomically exchange ChristmasTickets into Cookies."""
+        """Phase 2 helper: atomically exchange tiered ChristmasTickets into Cookies."""
         qty = int(ticket_amount)
         if qty <= 0:
             return {"ok": False, "error": "Ticket amount must be positive."}
 
         ev = self._event_name()
-        ticket_curr = self._ticket_currency()
+        specs = self._ticket_class_specs()
+        spec = specs.get(str(ticket_class or "ECONOMY").strip().upper(), specs["ECONOMY"])
+        ticket_curr = spec["currency_name"]
         cookie_curr = self._cookie_currency()
-        rate = int(self.load_config().get("ticket_to_cookie_rate") or 1)
+        rate = int(spec["cookie_rate"])
 
         balance = await self.bot.event_transaction_model.get_strict_balance(
             int(pilot_id),
