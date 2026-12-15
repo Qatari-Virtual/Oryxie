@@ -591,3 +591,19 @@ Because the Live Board & pool now wait until **CrewCenter PIREP approval (`statu
 - **Verification:**
   - `python -m py_compile cogs/special_events.py bot.py` → exit code `0`.
   - Inline check (`EVENT_NAME == 'christmas_2026'`, maroon `0x8A1538`, `pirep_checker` removed) → `COOKIE_DROPPER_2026_OK`.
+
+
+### Session 24 — Clean Live Event Switch (`christmas_2026_live`), Manual Dispatch (`/xmas-admin manual_dispatch`), & Ayush Help Notice (2026-12-15)
+- **Scope completed:**
+  1. **Zero-SQL Clean Event Start (`christmas_2026_live`):**
+     - [`database/christmas_model.py`](../database/christmas_model.py): Switched `DEFAULT_EVENT_NAME` to `"christmas_2026_live"` and removed `WHERE event_name = %s` in `generate_next_dispatch_code()` so `XMAS-XXXX` increments globally without colliding with prior test codes.
+     - [`assets/christmas_2026_config.json`](../assets/christmas_2026_config.json): Set `"event_name": "christmas_2026_live"`.
+     - [`cogs/special_events.py`](../cogs/special_events.py): Set `"EVENT_NAME": "christmas_2026_live"`.
+  2. **Staff Manual Dispatch Override:**
+     - [`services/christmas_service.py`](../services/christmas_service.py): Added `manual_create_dispatch(pilot, registration, operation, destination_icao, copilot=None)` supporting OryxGate + IF Live org-aircraft fallback so staff can dispatch any valid QR passenger frame even if it doesn't appear in `/dispatch`.
+     - [`cogs/christmas_operations.py`](../cogs/christmas_operations.py): Added `/xmas-admin manual_dispatch` (with crew DM briefing delivery, `CANDY_LOGS_CHANNEL_ID` logging, and Live Board refresh).
+  3. **Highlighted Ayush Dispatch Help Notice:**
+     - [`cogs/christmas_operations.py`](../cogs/christmas_operations.py): Added highlighted `> ⚠️ **Dispatch Issue?** ... Contact **Ayush** for a **manual dispatch**.` notice to `_build_board_embed()` and `handle_dispatch_click()`.
+- **Verification:**
+  - `python -m py_compile database/christmas_model.py services/christmas_service.py cogs/christmas_operations.py cogs/special_events.py` → exit code `0`.
+  - Inline check (`christmas_2026_live` config/model/cog + `manual_create_dispatch` / `admin_manual_dispatch`) → `LIVE_RESET_AND_MANUAL_DISPATCH_OK`.

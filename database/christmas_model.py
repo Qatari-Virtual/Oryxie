@@ -10,7 +10,7 @@ from .manager import DatabaseManager
 class ChristmasModel:
     """Manages two-leg Christmas dispatch records in `christmas_dispatches`."""
 
-    DEFAULT_EVENT_NAME = "christmas_2026"
+    DEFAULT_EVENT_NAME = "christmas_2026_live"
     HUB_ICAO = "OTHH"
 
     STATUS_DISPATCHED = "DISPATCHED"
@@ -95,10 +95,8 @@ class ChristmasModel:
             """
             SELECT MAX(CAST(SUBSTRING(dispatch_code, 6) AS UNSIGNED)) AS max_seq
             FROM christmas_dispatches
-            WHERE event_name = %s
-              AND dispatch_code REGEXP '^XMAS-[0-9]+$'
+            WHERE dispatch_code REGEXP '^XMAS-[0-9]+$'
             """,
-            (self.event_name,),
         )
         next_seq = int((row or {}).get("max_seq") or 0) + 1
         return f"XMAS-{next_seq:04d}"
