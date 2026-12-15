@@ -88,6 +88,7 @@ class MyBot(commands.Bot):
         self.if_live_tokens_model: IFLiveTokensModel = None
         self.aircraft_name_map = {}
         self.livery_name_map = {}
+        self.livery_aircraft_name_map = {}
         self.livery_cache = {}
         # Services
         self.ai_service: AIService = None
@@ -211,6 +212,7 @@ class MyBot(commands.Bot):
                 if 'liveries' in aircraft:
                     for livery in aircraft['liveries']:
                         self.livery_name_map[livery['id']] = livery['name']
+                        self.livery_aircraft_name_map[livery['id']] = aircraft['name']
             print(f"Successfully loaded {len(self.aircraft_name_map)} aircraft names.")
         else:
             print("WARNING: Could not load aircraft names from the API. Aircraft will show as 'Unknown'.")

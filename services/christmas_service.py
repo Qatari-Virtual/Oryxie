@@ -686,6 +686,7 @@ class ChristmasService:
                     content_ac_id = str(_get(ac, "content_aircraft_id") or "")
                     livery_map = getattr(self.bot, "livery_name_map", None) or {}
                     ac_name_map = getattr(self.bot, "aircraft_name_map", None) or {}
+                    livery_ac_name_map = getattr(self.bot, "livery_aircraft_name_map", None) or {}
                     db_ac = _get(ac, "db_aircraft") or {}
                     db_icao = str(db_ac.get("icao") or "")
                     livery_name = str(
@@ -698,8 +699,16 @@ class ChristmasService:
                         _get(ac, "model")
                         or db_ac.get("name")
                         or ac_name_map.get(content_ac_id)
+                        or livery_ac_name_map.get(content_ac_id)
                         or ""
                     )
+                    if not db_icao or not livery_name:
+                        ff = self._load_fleet_frames().get(_strip_reg(reg))
+                        if ff:
+                            if not db_icao:
+                                db_icao = str(ff.get("icao") or "")
+                            if not livery_name:
+                                livery_name = str(ff.get("livery") or "")
                     ok, canonical_icao, capacity = self.is_eligible_qr_passenger_frame(
                         registration=reg,
                         icao=db_icao,
@@ -1554,7 +1563,7 @@ class ChristmasService:
                 if isinstance(ac_data.get("aircraft"), dict):
                     ac_data = ac_data["aircraft"]
                 org_ac_id = str(ac_data.get("aircraft_id") or ac_data.get("id") or "")
-                content_ac_id = str(ac_data.get("content_aircraft_id") or "")
+                content_ac_id = str(ac_data.get("content_aircraft_id") or ac_data.get("livery_content_id") or "")
                 resolved_reg = str(ac_data.get("registration") or reg_input).strip().upper()
                 model_name = str(ac_data.get("model") or ac_data.get("aircraft_name") or "")
                 livery_name = str(ac_data.get("livery_name") or "")
@@ -1587,17 +1596,35 @@ class ChristmasService:
         caps = cfg.get("aircraft_capacities") or {}
         livery_map = getattr(self.bot, "livery_name_map", None) or {}
         ac_name_map = getattr(self.bot, "aircraft_name_map", None) or {}
+        livery_ac_name_map = getattr(self.bot, "livery_aircraft_name_map", None) or {}
         if not livery_name and content_ac_id:
             livery_name = str(livery_map.get(content_ac_id) or "")
         if not model_name and content_ac_id:
-            model_name = str(ac_name_map.get(content_ac_id) or "")
+            model_name = str(ac_name_map.get(content_ac_id) or livery_ac_name_map.get(content_ac_id) or "")
 
         candidate_icao = ""
-        db_ac_model = getattr(self.bot, "aircraft_model", None)
-        if db_ac_model is not None and content_ac_id and hasattr(db_ac_model, "get_all_aircraft"):
+        fleet_svc = getattr(self.bot, "fleet_service", None)
+        if fleet_svc is not None and content_ac_id and hasattr(fleet_svc, "match_aircraft_by_if_id"):
             try:
+                matched_row = await fleet_svc.match_aircraft_by_if_id(content_ac_id)
+                if matched_row:
+                    candidate_icao = str(matched_row.get("icao") or "").strip().upper()
+                    if not model_name:
+                        model_name = str(matched_row.get("name") or "")
+                    if not livery_name:
+                        livery_name = str(matched_row.get("liveryname") or "")
+            except Exception:
+                pass
+
+        db_ac_model = getattr(self.bot, "aircraft_model", None)
+        if not candidate_icao and db_ac_model is not None and content_ac_id and hasattr(db_ac_model, "get_all_aircraft"):
+            try:
+                cid_low = content_ac_id.strip().casefold()
                 for row in await db_ac_model.get_all_aircraft() or []:
-                    if str(row.get("if_aircraft_id") or "") == content_ac_id:
+                    if (
+                        str(row.get("ifaircraftid") or "").strip().casefold() == cid_low
+                        or str(row.get("ifliveryid") or "").strip().casefold() == cid_low
+                    ):
                         candidate_icao = str(row.get("icao") or "").strip().upper()
                         if not model_name:
                             model_name = str(row.get("name") or "")
@@ -1609,6 +1636,12 @@ class ChristmasService:
 
         if not candidate_icao or candidate_icao == "XXXX":
             candidate_icao = self._infer_icao_from_model_name(model_name)
+        if not candidate_icao or candidate_icao == "XXXX":
+            ff = self._load_fleet_frames().get(_strip_reg(resolved_reg))
+            if ff:
+                candidate_icao = str(ff.get("icao") or "").strip().upper()
+                if not livery_name:
+                    livery_name = str(ff.get("livery") or "")
         canonical_icao = self._canonical_icao(candidate_icao)
         capacity = int(caps.get(canonical_icao) or 0)
         if not canonical_icao or capacity <= 0:

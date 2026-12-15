@@ -13,8 +13,33 @@ class FlightBoardService:
     def __init__(self, bot):
         self.bot = bot
         self.aircraft_db = self._load_aircraft_data()
+        self.codeshare_emojis = self._load_codeshare_emojis()
         self.airports = airportsdata.load('ICAO')
         self.logos = self._load_logos()
+
+    def _load_codeshare_emojis(self) -> dict:
+        mapping_path = os.path.join('assets', 'codeshare_emoji_mapping.json')
+        try:
+            with open(mapping_path, 'r', encoding='utf-8') as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                return {
+                    str(k).strip().upper(): str(v).strip()
+                    for k, v in raw.items()
+                    if str(k).strip() and str(v).strip()
+                }
+        except (FileNotFoundError, json.JSONDecodeError) as e:
+            logging.error(f"Error loading codeshare emoji mapping: {e}")
+        return {}
+
+    def get_flight_emoji(self, flight_num: str) -> str:
+        normalized = str(flight_num or '').strip().upper()
+        if not normalized or not self.codeshare_emojis:
+            return ''
+        for code in sorted(self.codeshare_emojis, key=len, reverse=True):
+            if normalized.startswith(code):
+                return self.codeshare_emojis[code]
+        return ''
     
     def _load_aircraft_data(self) -> dict:
         aircraft_db_path = os.path.join('assets', 'aircraft_data.json')
@@ -133,7 +158,9 @@ class FlightBoardService:
         
         # Required fields
         if data.get('flight_num'):
-            embed.add_field(name="Flight Number", value=data['flight_num'], inline=True)
+            emoji = self.get_flight_emoji(data['flight_num'])
+            flt_display = f"{emoji} {data['flight_num']}" if emoji else data['flight_num']
+            embed.add_field(name="Flight Number", value=flt_display, inline=True)
         
         # Airport names
         dep_name = self.get_airport_name(dep)

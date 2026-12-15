@@ -49,7 +49,7 @@ def reconstruct_flight_data(message):
     # Parse Fields
     for field in embed.fields:
         if field.name == "Flight Number":
-            data['flight_num'] = field.value
+            data['flight_num'] = re.sub(r'^<a?:[A-Za-z0-9_]+:\d+>\s*', '', field.value).strip()
         elif field.name == "Aircraft":
             # Value format: "Livery Name ICAO" e.g. "Qatar Airways B77W"
             # We assume the last part is the ICAO code

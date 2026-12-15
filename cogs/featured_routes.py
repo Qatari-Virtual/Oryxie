@@ -13,6 +13,7 @@ from database.featured_routes_model import (
     FeaturedRoute,
     FeaturedRoutesDataError,
 )
+from services.flight_board_service import FlightBoardService
 
 FEATURED_ROUTES_CHANNEL_ID = 1580274661525028874
 FEATURED_ROUTES_MANAGER_ROLE_ID = 1150344935095152731
@@ -570,6 +571,69 @@ class FeaturedRoutesCog(commands.Cog):
         self.daily_publisher.cancel()
         self.dispatch_view.stop()
 
+    @commands.Cog.listener()
+    async def on_interaction(self, interaction: discord.Interaction) -> None:
+        if interaction.type != discord.InteractionType.component:
+            return
+        custom_id = (interaction.data or {}).get("custom_id", "")
+        if not custom_id.startswith("frfb:"):
+            return
+        if not await _defer_ephemeral(interaction):
+            return
+        try:
+            _, flight_num, dep, arr, aircraft_icao, duration_str = custom_id.split(":", 5)
+            duration_sec = int(duration_str) if duration_str.isdigit() else 0
+            fb_service = getattr(self.bot, "flight_board_service", None) or FlightBoardService(self.bot)
+            aircraft_name = fb_service.aircraft_db.get("infinite_flight", {}).get(
+                aircraft_icao, aircraft_icao
+            )
+            livery = "Qatar Airways" if flight_num.upper().startswith("QR") else ""
+            routes_model = getattr(self.bot, "routes_model", None)
+            if routes_model is not None:
+                try:
+                    route_data = await routes_model.find_route_by_fltnum(flight_num)
+                    if route_data and route_data.get("livery"):
+                        livery = route_data["livery"]
+                except Exception:
+                    logger.warning(
+                        "Could not look up livery for Flight Board post %s.",
+                        flight_num,
+                        exc_info=True,
+                    )
+
+            flight_data = {
+                "flight_num": flight_num,
+                "departure": dep,
+                "arrival": arr,
+                "duration": duration_sec,
+                "aircraft": aircraft_icao,
+                "aircraft_name": aircraft_name,
+                "livery": livery,
+                "status": "Scheduled",
+                "pilot_name": interaction.user.display_name,
+                "pilot_id": interaction.user.id,
+            }
+            msg = await fb_service.post_flight_board(flight_data)
+            if msg:
+                await interaction.followup.send(
+                    f"✅ Live board is posted: {msg.jump_url}",
+                    ephemeral=True,
+                )
+            else:
+                await interaction.followup.send(
+                    "❌ Failed to post flight to the Flight Board.",
+                    ephemeral=True,
+                )
+        except Exception:
+            logger.exception("Failed to post Featured Route to Flight Board.")
+            try:
+                await interaction.followup.send(
+                    "❌ Error posting to the Flight Board.",
+                    ephemeral=True,
+                )
+            except discord.HTTPException:
+                pass
+
     async def _is_staff(self, interaction: discord.Interaction) -> bool:
         pilots_model = getattr(self.bot, "pilots_model", None)
         if pilots_model is None:
@@ -827,6 +891,23 @@ class FeaturedRoutesCog(commands.Cog):
                 emoji="🛰️",
                 style=discord.ButtonStyle.link,
                 url=flightaware_link,
+            )
+        )
+        duration_sec = (
+            route.flight_time_seconds
+            if route.flight_time_seconds and route.flight_time_seconds > 0
+            else 0
+        )
+        fb_custom_id = (
+            f"frfb:{route.flight_number}:{route.origin_icao}:"
+            f"{route.destination_icao}:{aircraft_icao}:{duration_sec}"
+        )[:100]
+        dm_view.add_item(
+            discord.ui.Button(
+                label="Flight Board",
+                emoji="🛫",
+                style=discord.ButtonStyle.primary,
+                custom_id=fb_custom_id,
             )
         )
 
