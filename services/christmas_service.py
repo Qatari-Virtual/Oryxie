@@ -49,6 +49,12 @@ TERMINAL_SCHEDULE_STATUSES = {
     int(ScheduledFlightStatus.CANCELLED),
     int(ScheduledFlightStatus.ARRIVED),
 }
+POST_TAKEOFF_SCHEDULE_STATUSES = {
+    int(ScheduledFlightStatus.IN_FLIGHT),
+    int(ScheduledFlightStatus.DIVERTED),
+    int(ScheduledFlightStatus.TAXIING_TO_PARKING),
+    int(ScheduledFlightStatus.ARRIVED),
+}
 AIRCRAFT_DISPLAY_NAMES = {
     "A388": "Airbus A380-800",
     "B77W": "Boeing 777-300ER",
@@ -2338,6 +2344,197 @@ class ChristmasService:
             }
         affected = await self._cancel_dispatch_with_if_live(code)
         return {"ok": True, "dispatch_code": code, "cancelled_rows": affected}
+
+    @staticmethod
+    def _has_leg_taken_off(leg: Dict[str, Any], schedule: Any) -> bool:
+        """Return True if a leg has already departed, arrived, or been credited/filed."""
+        if str(leg.get("status") or "").upper() == "ARRIVED":
+            return True
+        if int(leg.get("pax_credited") or 0) == 1 or leg.get("pirep_id") is not None:
+            return True
+        if schedule is not None:
+            if _get(schedule, "actual_departure_utc") or _get(schedule, "actualDepartureUtc"):
+                return True
+            if _schedule_status(schedule) in POST_TAKEOFF_SCHEDULE_STATUSES:
+                return True
+        return False
+
+    async def _fetch_schedules_by_id(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Fetch live schedules keyed by schedule ID via OryxGate with IF Live fallback."""
+        oryxgate = getattr(self.bot, "oryxgate_manager", None)
+        if oryxgate is not None and getattr(oryxgate, "is_configured", False):
+            try:
+                sched_resp = await oryxgate.get_fleet_schedules(include_inactive=True)
+                schedules_by_id = {
+                    str(_get(s, "id")): s
+                    for s in ((sched_resp.get("data") or {}).get("schedules") or [])
+                    if _get(s, "id")
+                }
+                return schedules_by_id, None
+            except Exception as exc:
+                log.warning("Could not fetch OryxGate schedules: %s", exc)
+                return None, f"Could not verify live flight status on OryxGate right now: {exc}"
+
+        manager = getattr(self.bot, "if_live_manager", None)
+        org_id = self._org_id()
+        if manager is None or not org_id:
+            return None, "Infinite Flight Live is unavailable."
+        try:
+            snapshot = await manager.get_live_fleet(org_id)
+        except Exception as exc:
+            log.warning("Could not fetch IF Live fleet: %s", exc)
+            return None, f"Could not verify live flight status on Infinite Flight Live right now: {exc}"
+
+        schedules_by_id = {
+            str(_get(s, "id")): s
+            for s in (getattr(snapshot, "all_schedules", None) or [])
+            if _get(s, "id")
+        }
+        return schedules_by_id, None
+
+    async def remove_pilot_dispatch(
+        self,
+        pilot: Dict[str, Any],
+        dispatch_code: str,
+    ) -> Dict[str, Any]:
+        """Allow a pilot to remove their own dispatch/claim if it has not taken off yet."""
+        manager = getattr(self.bot, "if_live_manager", None)
+        if manager is None:
+            return {"ok": False, "error": "Infinite Flight Live is unavailable."}
+
+        code = str(dispatch_code or "").strip().upper()
+        pilot_id = int(pilot["id"])
+        pilot_if_id = str(pilot.get("ifuserid") or "").strip()
+
+        async with self._dispatch_lock:
+            legs = await self.bot.christmas_model.get_dispatch_legs(code)
+            if not legs:
+                return {"ok": False, "error": f"No dispatch found with code `{code}`."}
+
+            my_active_legs = [
+                leg
+                for leg in legs
+                if leg.get("status") == "DISPATCHED"
+                and (
+                    leg.get("pilot_id") == pilot_id
+                    or leg.get("copilot_id") == pilot_id
+                )
+            ]
+            if not my_active_legs:
+                return {
+                    "ok": False,
+                    "error": f"You do not have an active dispatch for `{code}`.",
+                }
+
+            schedules_by_id, sched_err = await self._fetch_schedules_by_id()
+            if sched_err or schedules_by_id is None:
+                return {
+                    "ok": False,
+                    "error": sched_err or "Could not verify live flight status right now. Please try again.",
+                }
+
+            captain_legs = [leg for leg in my_active_legs if leg.get("pilot_id") == pilot_id]
+            if not captain_legs:
+                for leg in my_active_legs:
+                    sched = schedules_by_id.get(str(leg["schedule_id"]))
+                    if self._has_leg_taken_off(leg, sched):
+                        return {
+                            "ok": False,
+                            "error": f"You cannot remove yourself from `{code}` because Leg {leg['leg_number']} has already taken off.",
+                        }
+                async with await manager.get_client(self.TOKEN_OWNER_ID) as client:
+                    for leg in my_active_legs:
+                        if pilot_if_id:
+                            try:
+                                await client.remove_crew(str(leg["schedule_id"]), pilot_if_id)
+                            except IFLiveNotFoundError:
+                                pass
+                            except Exception as exc:
+                                log.warning(
+                                    "Could not remove co-pilot %s from IF Live schedule %s: %s",
+                                    pilot_if_id,
+                                    leg["schedule_id"],
+                                    exc,
+                                )
+                        await self.bot.christmas_model.update_leg_copilot(str(leg["schedule_id"]), None)
+                return {
+                    "ok": True,
+                    "action": "copilot_removed",
+                    "dispatch_code": code,
+                    "registration": my_active_legs[0]["registration"],
+                    "origin_icao": my_active_legs[0]["origin_icao"],
+                    "destination_icao": my_active_legs[0]["destination_icao"],
+                }
+
+            leg1 = next((leg for leg in legs if int(leg["leg_number"]) == 1), None)
+            leg2 = next((leg for leg in legs if int(leg["leg_number"]) == 2), None)
+
+            if leg1 and leg1.get("status") == "DISPATCHED" and leg1.get("pilot_id") == pilot_id:
+                sched1 = schedules_by_id.get(str(leg1["schedule_id"]))
+                if self._has_leg_taken_off(leg1, sched1):
+                    return {
+                        "ok": False,
+                        "error": f"Dispatch `{code}` cannot be removed because Leg 1 has already taken off.",
+                    }
+                if leg2 and leg2.get("status") == "DISPATCHED":
+                    sched2 = schedules_by_id.get(str(leg2["schedule_id"]))
+                    if self._has_leg_taken_off(leg2, sched2):
+                        return {
+                            "ok": False,
+                            "error": f"Dispatch `{code}` cannot be removed because Leg 2 has already taken off.",
+                        }
+                affected = await self._cancel_dispatch_with_if_live(code)
+                return {
+                    "ok": True,
+                    "action": "dispatch_cancelled",
+                    "dispatch_code": code,
+                    "registration": leg1["registration"],
+                    "origin_icao": leg1["origin_icao"],
+                    "destination_icao": leg1["destination_icao"],
+                    "cancelled_rows": affected,
+                }
+
+            if leg2 and leg2.get("status") == "DISPATCHED" and leg2.get("pilot_id") == pilot_id:
+                sched2 = schedules_by_id.get(str(leg2["schedule_id"]))
+                if self._has_leg_taken_off(leg2, sched2):
+                    return {
+                        "ok": False,
+                        "error": f"Return leg `{code} L2` cannot be removed because it has already taken off.",
+                    }
+                async with await manager.get_client(self.TOKEN_OWNER_ID) as client:
+                    for uid in (pilot_if_id, str(leg2.get("copilot_ifuserid") or "").strip()):
+                        if not uid:
+                            continue
+                        try:
+                            await client.remove_crew(str(leg2["schedule_id"]), uid)
+                        except IFLiveNotFoundError:
+                            pass
+                        except Exception as exc:
+                            log.warning(
+                                "Could not remove crew %s from IF Live schedule %s: %s",
+                                uid,
+                                leg2["schedule_id"],
+                                exc,
+                            )
+                reopened = await self.bot.christmas_model.reopen_leg(str(leg2["schedule_id"]))
+                if not reopened:
+                    return {
+                        "ok": False,
+                        "error": f"Could not reopen return leg `{code} L2`.",
+                    }
+                return {
+                    "ok": True,
+                    "action": "return_leg_reopened",
+                    "dispatch_code": code,
+                    "registration": leg2["registration"],
+                    "origin_icao": leg2["origin_icao"],
+                    "destination_icao": leg2["destination_icao"],
+                }
+
+            return {
+                "ok": False,
+                "error": f"Dispatch `{code}` has already departed or is no longer removable.",
+            }
 
     def _resolve_city_name(self, icao: str, cities_map: Dict[str, Any]) -> str:
         code = str(icao or "").strip().upper()
