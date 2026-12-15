@@ -2187,57 +2187,72 @@ class ChristmasOperationsCog(commands.Cog):
         copilot: Optional[discord.Member] = None,
     ):
         await interaction.response.defer(ephemeral=True)
-        await self._ensure_table_once()
+        try:
+            await self._ensure_table_once()
 
-        pilot_row, p_err = await self.bot.christmas_service.resolve_pilot_by_discord_id(pilot.id)
-        if p_err or not pilot_row:
-            await interaction.followup.send(f"❌ Captain error: {p_err}", ephemeral=True)
-            return
-
-        copilot_row: Optional[Dict[str, Any]] = None
-        if copilot is not None:
-            copilot_row, cp_err = await self.bot.christmas_service.resolve_pilot_by_discord_id(copilot.id)
-            if cp_err or not copilot_row:
-                await interaction.followup.send(f"❌ Co-pilot error: {cp_err}", ephemeral=True)
+            pilot_row, p_err = await self.bot.christmas_service.resolve_pilot_by_discord_id(pilot.id)
+            if p_err or not pilot_row:
+                await interaction.followup.send(f"❌ Captain error: {p_err}", ephemeral=True)
                 return
 
-        res = await self.bot.christmas_service.manual_create_dispatch(
-            pilot=pilot_row,
-            registration=registration,
-            operation=operation,
-            destination_icao=destination,
-            copilot=copilot_row,
-        )
-        if not res.get("ok"):
-            await interaction.followup.send(f"❌ {res.get('error')}", ephemeral=True)
-            return
+            copilot_row: Optional[Dict[str, Any]] = None
+            if copilot is not None:
+                copilot_row, cp_err = await self.bot.christmas_service.resolve_pilot_by_discord_id(copilot.id)
+                if cp_err or not copilot_row:
+                    await interaction.followup.send(f"❌ Co-pilot error: {cp_err}", ephemeral=True)
+                    return
 
-        pilot_dm_text = _build_christmas_dispatch_dm(
-            res=res,
-            pilot_name=str(pilot_row.get("name") or pilot_row.get("callsign") or pilot.display_name),
-            copilot_name=str(copilot_row.get("name") or copilot_row.get("callsign") or "") if copilot_row else None,
-        )
-        pilot_dm_ok = await _send_dm_chunks(pilot, pilot_dm_text)
-        copilot_dm_ok = True
-        if copilot is not None:
-            copilot_dm_ok = await _send_dm_chunks(copilot, pilot_dm_text)
+            res = await self.bot.christmas_service.manual_create_dispatch(
+                pilot=pilot_row,
+                registration=registration,
+                operation=operation,
+                destination_icao=destination,
+                copilot=copilot_row,
+            )
+            if not res.get("ok"):
+                await interaction.followup.send(f"❌ {res.get('error')}", ephemeral=True)
+                return
 
-        crew_txt = f"`{pilot_row['callsign']}`"
-        if copilot_row:
-            crew_txt += f" & `{copilot_row['callsign']}`"
-        await self.post_log_message(
-            f"🛠️ **Manual Dispatch Created:** `{res['dispatch_code']}` by {interaction.user.mention} "
-            f"for {crew_txt} (`{res['registration']}` {res['hub_icao']} ↔ {res['destination_icao']}, "
-            f"**{res['allocated_pax']:,} PAX**, `{res['operation']}`)"
-        )
-        await self.refresh_live_board()
+            pilot_dm_text = _build_christmas_dispatch_dm(res, pilot_row, copilot_row)
+            pilot_dm_ok = False
+            try:
+                await _send_dm_chunks(pilot, pilot_dm_text, suppress_embeds=True)
+                pilot_dm_ok = True
+            except (discord.Forbidden, discord.HTTPException):
+                log.warning("Could not send manual dispatch DM to pilot %s", pilot.id)
 
-        dm_note = "✅ Flight briefing DMed to crew." if (pilot_dm_ok and copilot_dm_ok) else "⚠️ Dispatch created, but one or more crew DMs could not be delivered (DMs closed)."
-        await interaction.followup.send(
-            f"✅ Manual dispatch **`{res['dispatch_code']}`** created for {pilot.mention} (`{res['registration']}` "
-            f"`{res['hub_icao']} ↔ {res['destination_icao']}`, **{res['allocated_pax']:,} PAX**).\n{dm_note}",
-            ephemeral=True,
-        )
+            copilot_dm_ok = True
+            if copilot is not None:
+                copilot_dm_ok = False
+                try:
+                    await _send_dm_chunks(copilot, pilot_dm_text, suppress_embeds=True)
+                    copilot_dm_ok = True
+                except (discord.Forbidden, discord.HTTPException):
+                    log.warning("Could not send manual dispatch DM to co-pilot %s", copilot.id)
+
+            crew_txt = f"`{pilot_row['callsign']}`"
+            if copilot_row:
+                crew_txt += f" & `{copilot_row['callsign']}`"
+            await self.post_log_message(
+                f"🛠️ **Manual Dispatch Created:** `{res['dispatch_code']}` by {interaction.user.mention} "
+                f"for {crew_txt} (`{res['registration']}` {res['hub_icao']} ↔ {res['destination_icao']}, "
+                f"**{res['allocated_pax']:,} PAX**, `{res['operation']}`)"
+            )
+            await self.refresh_live_board()
+
+            dm_note = (
+                "✅ Flight briefing DMed to crew."
+                if (pilot_dm_ok and copilot_dm_ok)
+                else "⚠️ Dispatch created, but one or more crew DMs could not be delivered (DMs closed)."
+            )
+            await interaction.followup.send(
+                f"✅ Manual dispatch **`{res['dispatch_code']}`** created for {pilot.mention} (`{res['registration']}` "
+                f"`{res['hub_icao']} ↔ {res['destination_icao']}`, **{res['allocated_pax']:,} PAX**).\n{dm_note}",
+                ephemeral=True,
+            )
+        except Exception as exc:
+            log.exception("Failed handling /xmas-admin manual_dispatch")
+            await interaction.followup.send(f"❌ Manual dispatch failed: {exc}", ephemeral=True)
 
 
 async def setup(bot: commands.Bot):
