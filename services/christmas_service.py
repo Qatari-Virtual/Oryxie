@@ -1421,13 +1421,44 @@ class ChristmasService:
                     }
 
                 try:
+                    pilot_display = str(pilot.get("name") or pilot.get("callsign") or "Pilot").strip()
+                    copilot_display = (
+                        str(copilot.get("name") or copilot.get("callsign") or "").strip()
+                        if copilot
+                        else ""
+                    )
+                    leg1_lines = [
+                        "QRV CHRISTMAS OPERATIONS 2026 BRIEFING",
+                        f"{dispatch_code} LEG 1",
+                        f"Pilot name :- {pilot_display}",
+                    ]
+                    if copilot_display:
+                        leg1_lines.append(f"Co pilot name :- {copilot_display}")
+                    leg1_lines.append(
+                        "Wishing you clear skies, warm tailwinds, and a magical holiday journey with Qatar Virtual"
+                    )
+                    leg1_briefing = "\n".join(leg1_lines)
+
+                    leg2_lines = [
+                        "QRV CHRISTMAS OPERATIONS 2026 BRIEFING",
+                        f"{dispatch_code} LEG 2",
+                        f"Pilot name :- {pilot_display}",
+                    ]
+                    if copilot_display:
+                        leg2_lines.append(f"Co pilot name :- {copilot_display}")
+                    leg2_lines.append(f"Pax :- {allocated_pax}")
+                    leg2_lines.append(
+                        "Bringing the festive spirit home to Doha! Happy holidays & smooth landings!"
+                    )
+                    leg2_briefing = "\n".join(leg2_lines)
+
                     leg1_req = IFScheduleRequest(
                         callsign=leg1_callsign,
                         flight_type=PersistentFlightType.COMMERCIAL,
                         origin_icao=hub,
                         destination_icao=dest_icao,
                         is_timeless=True,
-                        briefing="🎄✨ QRV Christmas Special Event Flight! Wishing you clear skies, warm tailwinds, and a magical holiday journey with Qatar Virtual. 🎅🎁",
+                        briefing=leg1_briefing,
                     )
                     leg1_sched = await client.create_schedule(if_org_aircraft_id, leg1_req)
                     created_ids.append(str(leg1_sched.id))
@@ -1438,7 +1469,7 @@ class ChristmasService:
                         origin_icao=dest_icao,
                         destination_icao=hub,
                         is_timeless=True,
-                        briefing="🎄✨ QRV Christmas Special Event Flight — Bringing the festive spirit home to Doha! Happy holidays & smooth landings! 🎅❄️",
+                        briefing=leg2_briefing,
                     )
                     leg2_sched = await client.create_schedule(if_org_aircraft_id, leg2_req)
                     created_ids.append(str(leg2_sched.id))
