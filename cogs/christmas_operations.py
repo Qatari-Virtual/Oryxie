@@ -815,6 +815,97 @@ class OpenReturnSelectView(discord.ui.View):
         await self.cog.refresh_live_board()
 
 
+class RemoveDispatchSelectView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "ChristmasOperationsCog",
+        pilot: Dict[str, Any],
+        owner_discord_id: int,
+        dispatches: List[Dict[str, Any]],
+    ):
+        super().__init__(timeout=VIEW_TIMEOUT_SECONDS)
+        self.cog = cog
+        self.pilot = pilot
+        self.owner_discord_id = owner_discord_id
+        options = []
+        for d in dispatches[:25]:
+            code = str(d["dispatch_code"])
+            reg = str(d["registration"])
+            route = str(d["route_label"])
+            role_note = str(d["role_note"])
+            options.append(
+                discord.SelectOption(
+                    label=f"{code} · {reg} ({route})"[:100],
+                    value=code,
+                    description=role_note[:100],
+                )
+            )
+        select = discord.ui.Select(
+            placeholder="Select a dispatch to remove...",
+            options=options,
+            min_values=1,
+            max_values=1,
+        )
+        select.callback = self._on_select
+        self.add_item(select)
+
+    async def _on_select(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_discord_id:
+            await interaction.response.send_message("Only the requesting pilot can use this menu.", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        dispatch_code = interaction.data["values"][0]
+        res = await self.cog.bot.christmas_service.remove_pilot_dispatch(self.pilot, dispatch_code)
+        if not res.get("ok"):
+            await interaction.edit_original_response(content=f"❌ {res.get('error')}", embed=None, view=None)
+            return
+
+        action = res.get("action")
+        code = res["dispatch_code"]
+        reg = res.get("registration", "")
+        orig = res.get("origin_icao", "")
+        dest = res.get("destination_icao", "")
+        pilot_callsign = self.pilot.get("callsign") or self.pilot.get("name") or "Pilot"
+
+        if action == "dispatch_cancelled":
+            title = f"🗑️ Dispatch Removed · {code}"
+            desc = (
+                f"**Airframe:** `{reg}`\n"
+                f"**Route:** `{orig} ↔ {dest}`\n\n"
+                "Your Infinite Flight Live schedules and crew assignments have been deleted, "
+                "and reserved PAX have been released back to the pool."
+            )
+            log_msg = (
+                f"🗑️ **Dispatch Removed by Pilot:** `{code}` by `{pilot_callsign}` "
+                f"(`{reg}` {orig} ↔ {dest})"
+            )
+        elif action == "return_leg_reopened":
+            title = f"🔄 Return Leg Removed · {code} L2"
+            desc = (
+                f"**Airframe:** `{reg}`\n"
+                f"**Route:** `{orig} → {dest}` (Leg 2)\n\n"
+                "Your crew assignment has been removed on Infinite Flight Live, and Leg 2 is now **OPEN** "
+                "for another pilot to claim."
+            )
+            log_msg = (
+                f"🔄 **Return Leg Unassigned by Pilot:** `{code}` Leg 2 by `{pilot_callsign}` "
+                f"(`{reg}` {orig} → {dest}) — now **OPEN**"
+            )
+        else:
+            title = f"👥 Co-pilot Assignment Removed · {code}"
+            desc = (
+                f"**Airframe:** `{reg}`\n\n"
+                "You have been removed as co-pilot from this dispatch on Infinite Flight Live."
+            )
+            log_msg = f"👥 **Co-pilot Removed Self:** `{code}` by `{pilot_callsign}` (`{reg}`)"
+
+        embed = discord.Embed(title=title, description=desc, color=0xE67E22)
+        await interaction.edit_original_response(content=None, embed=embed, view=None)
+        await self.cog.post_log_message(log_msg)
+        await self.cog.refresh_live_board()
+
+
 class CpscLegSelectView(discord.ui.View):
     def __init__(
         self,
@@ -1288,6 +1379,15 @@ class ChristmasLiveBoardView(discord.ui.View):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self.cog.handle_my_dispatches_click(interaction)
 
+    @discord.ui.button(
+        label="🗑️ Remove Dispatch",
+        style=discord.ButtonStyle.danger,
+        custom_id="xmas_board:remove_dispatch",
+    )
+    async def remove_dispatch_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.cog.handle_remove_dispatch_click(interaction)
+
 
 class ChristmasOperationsCog(commands.Cog):
     """Live Board, Dispatch Flow, `📝 PIREPs`, `/xmas-admin`, and 2-min sync loop."""
@@ -1474,7 +1574,8 @@ class ChristmasOperationsCog(commands.Cog):
     async def refresh_live_board(self) -> Optional[discord.Message]:
         """Find or create the pinned Live Operations Board and update its embed."""
         cfg = self.bot.christmas_service.load_config()
-        channel_id = int(cfg.get("live_board_channel_id") or 0)
+        env_channel_id = os.getenv("CHRISTMAS_LIVE_BOARD_CHANNEL_ID", "").strip()
+        channel_id = int(env_channel_id) if env_channel_id.isdigit() else int(cfg.get("live_board_channel_id") or 0)
         if not channel_id:
             return None
 
@@ -1751,6 +1852,68 @@ class ChristmasOperationsCog(commands.Cog):
             log.exception("Failed handling Christmas my-dispatches button for Discord user %s", interaction.user.id)
             await interaction.followup.send(
                 f"❌ Could not load active Christmas dispatches right now: {exc}",
+                ephemeral=True,
+            )
+
+    async def handle_remove_dispatch_click(self, interaction: discord.Interaction) -> None:
+        try:
+            pilot, error = await self.bot.christmas_service.resolve_pilot_by_discord_id(interaction.user.id)
+            if error or not pilot:
+                await interaction.followup.send(f"❌ {error}", ephemeral=True)
+                return
+
+            pilot_id = int(pilot["id"])
+            legs = await self.bot.christmas_model.get_active_dispatches_for_pilot(pilot_id)
+            dispatched_legs = [leg for leg in legs if leg.get("status") == "DISPATCHED"]
+            if not dispatched_legs:
+                await interaction.followup.send("You have no active Christmas dispatches to remove.", ephemeral=True)
+                return
+
+            grouped: Dict[str, List[Dict[str, Any]]] = {}
+            for leg in dispatched_legs:
+                grouped.setdefault(str(leg["dispatch_code"]), []).append(leg)
+
+            options: List[Dict[str, Any]] = []
+            for code, group_legs in grouped.items():
+                group_legs.sort(key=lambda x: int(x["leg_number"]))
+                first = group_legs[0]
+                is_captain = any(leg.get("pilot_id") == pilot_id for leg in group_legs)
+                if not is_captain:
+                    route_label = f"{first['origin_icao']} → {first['destination_icao']}"
+                    role_note = "Remove yourself as co-pilot (if not taken off)"
+                elif len(group_legs) >= 2 and int(first["leg_number"]) == 1:
+                    route_label = f"{first['origin_icao']} ↔ {first['destination_icao']}"
+                    pax = sum(int(leg.get("allocated_pax") or 0) for leg in group_legs)
+                    role_note = f"Full dispatch · {pax:,} PAX (if not taken off)"
+                else:
+                    route_label = f"{first['origin_icao']} → {first['destination_icao']} (L{first['leg_number']})"
+                    role_note = f"Return leg · {int(first.get('allocated_pax') or 0):,} PAX (if not taken off)"
+
+                options.append(
+                    {
+                        "dispatch_code": code,
+                        "registration": first["registration"],
+                        "route_label": route_label,
+                        "role_note": role_note,
+                    }
+                )
+
+            view = RemoveDispatchSelectView(self, pilot, interaction.user.id, options)
+            embed = discord.Embed(
+                title="🗑️ Remove Christmas Dispatch",
+                description=(
+                    "Select an active dispatch below to remove it.\n"
+                    "• Only dispatches that **have not taken off yet** can be removed.\n"
+                    "• Full dispatches will be cancelled on Infinite Flight Live and PAX returned to the pool.\n"
+                    "• Claimed Leg 2 return flights will be unassigned and reopened for other pilots."
+                ),
+                color=0xE67E22,
+            )
+            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        except Exception as exc:
+            log.exception("Failed handling Christmas remove-dispatch button for Discord user %s", interaction.user.id)
+            await interaction.followup.send(
+                f"❌ Could not load dispatches to remove right now: {exc}",
                 ephemeral=True,
             )
 
