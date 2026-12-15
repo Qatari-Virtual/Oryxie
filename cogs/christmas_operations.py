@@ -1615,7 +1615,10 @@ class ChristmasOperationsCog(commands.Cog):
                 return
             if not frames:
                 await interaction.followup.send(
-                    "No eligible Qatar Airways passenger frames are currently parked & uncrewed at `OTHH`.",
+                    "⚠️ **All eligible Christmas aircraft are currently booked or not at `OTHH`.**\n\n"
+                    "• If an aircraft is away from `OTHH`, fly it back to Doha with **staff permission**.\n"
+                    "• Check the **Live Website** — if any aircraft is at `OTHH` *(except `A321` or `A333`)* "
+                    "and is not showing here, contact **Ayush** for a **manual dispatch**.",
                     ephemeral=True,
                 )
                 return

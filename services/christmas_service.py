@@ -662,7 +662,7 @@ class ChristmasService:
                 hangar_candidates: List[Dict[str, Any]] = []
                 for ac in fleet_list:
                     reg = str(_get(ac, "registration", "") or "").strip().upper()
-                    if not reg:
+                    if not reg or _strip_reg(reg) in locked_regs:
                         continue
                     if not (_get(ac, "is_on_ground", False) or _get(ac, "is_parked", False)):
                         continue
@@ -747,6 +747,7 @@ class ChristmasService:
                         if f is not None:
                             eligible_frames.append(f)
 
+                eligible_frames = await self._filter_frames_with_christmas_routes(eligible_frames)
                 eligible_frames.sort(key=lambda item: item["registration"])
                 return eligible_frames, None
             except Exception as exc:
@@ -994,6 +995,53 @@ class ChristmasService:
             fleet_list, locked_regs, hub_lat, hub_lon, radius_nm, hub_icao=hub_icao
         ), None
 
+    async def _filter_frames_with_christmas_routes(
+        self,
+        frames: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Exclude aircraft types (e.g. A321) that have zero routes to any Christmas East/West airport."""
+        if not frames:
+            return frames
+        routes_model = getattr(self.bot, "routes_model", None)
+        if routes_model is None or not hasattr(routes_model, "find_routes_from_origin_to_destinations_for_aircraft"):
+            return frames
+
+        cfg = self.load_config()
+        all_dests = sorted(
+            set((cfg.get("east_airports") or {}).keys())
+            | set((cfg.get("west_airports") or {}).keys())
+        )
+        if not all_dests:
+            return frames
+
+        hub = self._hub_icao()
+        by_type_key: Dict[Tuple[str, str, str], bool] = {}
+        out: List[Dict[str, Any]] = []
+        for frame in frames:
+            type_key = (
+                str(frame.get("content_aircraft_id") or ""),
+                str(frame.get("icao") or ""),
+                str(frame.get("model") or ""),
+            )
+            if type_key not in by_type_key:
+                ac_ids = await self._resolve_matching_db_aircraft_ids(
+                    content_aircraft_id=type_key[0],
+                    canonical_icao=type_key[1],
+                    model_name=type_key[2],
+                )
+                if not ac_ids:
+                    by_type_key[type_key] = False
+                else:
+                    matched_routes = await routes_model.find_routes_from_origin_to_destinations_for_aircraft(
+                        origin_icao=hub,
+                        destination_icaos=all_dests,
+                        aircraft_ids=ac_ids,
+                    )
+                    by_type_key[type_key] = bool(matched_routes)
+            if by_type_key[type_key]:
+                out.append(frame)
+        return out
+
     async def check_frame_schedule_availability(
         self,
         org_ac_id: str,
@@ -1072,7 +1120,7 @@ class ChristmasService:
         now_m = time.monotonic()
         for ac in fleet_list:
             reg = str(_get(ac, "registration", "") or "").strip().upper()
-            if not reg:
+            if not reg or _strip_reg(reg) in locked_regs:
                 continue
 
             if int(_get(ac, "status", 0) or 0) != 0:
