@@ -137,6 +137,15 @@ and is loaded in both `bot.py` and `testbot.py`.
     codeshare emojis primarily by matching normalized `aircraft.liveryname`
     directly against emoji names in `codeshare_emoji_mapping.json` (no hardcoded
     alias table), falling back to flight-number prefix and finally `✈️` if unmapped.
+  - Added a persistent `Flight Board` button (`frfb:...`) to the Featured Routes
+    Dispatch DM in `cogs/featured_routes.py`, posting directly via
+    `FlightBoardService.post_flight_board` (and wired `FlightBoardService` /
+    `RouteMapService` in `testbot.py`).
+  - Updated `FlightBoardService` (`services/flight_board_service.py`) to prepend
+    matching airline emojis from `assets/codeshare_emoji_mapping.json` in the
+    `Flight Number` field (omitting if unmapped), and updated
+    `reconstruct_flight_data` in `cogs/flight_board_views.py` to strip leading
+    custom emojis when parsing `Flight Number`.
 - Excluded `CLASSIC` routes in `FeaturedRoutesModel.get_routes_for_date`, updated
   the embed description with `2x` mainline / `1.5x` codeshare multipliers and
   a Discord local-time takeoff cutoff timestamp (`next day 18:00 UTC`), and
@@ -204,6 +213,15 @@ and is loaded in both `bot.py` and `testbot.py`.
     codeshare emojis primarily by matching normalized `aircraft.liveryname`
     directly against emoji names in `codeshare_emoji_mapping.json` (no hardcoded
     alias table), falling back to flight-number prefix and finally `✈️` if unmapped.
+  - Added a persistent `Flight Board` button (`frfb:...`) to the Featured Routes
+    Dispatch DM in `cogs/featured_routes.py`, posting directly via
+    `FlightBoardService.post_flight_board` (and wired `FlightBoardService` /
+    `RouteMapService` in `testbot.py`).
+  - Updated `FlightBoardService` (`services/flight_board_service.py`) to prepend
+    matching airline emojis from `assets/codeshare_emoji_mapping.json` in the
+    `Flight Number` field (omitting if unmapped), and updated
+    `reconstruct_flight_data` in `cogs/flight_board_views.py` to strip leading
+    custom emojis when parsing `Flight Number`.
 - Excluded `CLASSIC` routes in `FeaturedRoutesModel.get_routes_for_date`, updated
   the embed description with `2x` mainline / `1.5x` codeshare multipliers and
   a Discord local-time takeoff cutoff timestamp (`next day 18:00 UTC`), and
