@@ -1412,7 +1412,7 @@ class ChristmasService:
                         origin_icao=hub,
                         destination_icao=dest_icao,
                         is_timeless=True,
-                        briefing=f"QRV Christmas Ops 2026 | {dispatch_code} | Leg 1 ({operation})",
+                        briefing="🎄✨ QRV Christmas Special Event Flight! Wishing you clear skies, warm tailwinds, and a magical holiday journey with Qatar Virtual. 🎅🎁",
                     )
                     leg1_sched = await client.create_schedule(if_org_aircraft_id, leg1_req)
                     created_ids.append(str(leg1_sched.id))
@@ -1423,7 +1423,7 @@ class ChristmasService:
                         origin_icao=dest_icao,
                         destination_icao=hub,
                         is_timeless=True,
-                        briefing=f"QRV Christmas Ops 2026 | {dispatch_code} | Leg 2 ({operation})",
+                        briefing="🎄✨ QRV Christmas Special Event Flight — Bringing the festive spirit home to Doha! Happy holidays & smooth landings! 🎅❄️",
                     )
                     leg2_sched = await client.create_schedule(if_org_aircraft_id, leg2_req)
                     created_ids.append(str(leg2_sched.id))
