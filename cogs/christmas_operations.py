@@ -1448,7 +1448,8 @@ class ChristmasOperationsCog(commands.Cog):
             value=(
                 f"> 🛬 **East → {hub}:** **{east_collected:,}** collected · **{east_reserved:,}** in transit · **{east_available:,}** left\n"
                 f"> 🇶🇦 **{hub} Hub:** **{othh_available:,} PAX** ready for West · **{othh_reserved:,}** reserved *(Total: {othh_pool:,})*\n"
-                f"> 🏠 **West Delivered:** **{west_delivered:,} PAX** home · **{active_dispatches}** active dispatches"
+                f"> 🏠 **West Delivered:** **{west_delivered:,} PAX** home · **{active_dispatches}** active dispatches\n"
+                "> ⚠️ **Dispatch Issue?** Aircraft not showing in **Dispatch Flight**? Contact **Ayush** for a **manual dispatch**."
             ),
             inline=False,
         )
@@ -1621,7 +1622,10 @@ class ChristmasOperationsCog(commands.Cog):
 
             embed = discord.Embed(
                 title="✈️ Step 1: Select Available Aircraft at OTHH",
-                description=f"Found **{len(frames)}** eligible Qatar Airways passenger frame(s) parked at `OTHH`.",
+                description=(
+                    f"Found **{len(frames)}** eligible Qatar Airways passenger frame(s) parked at `OTHH`.\n\n"
+                    "> ⚠️ **Missing an aircraft?** If you face any issue with dispatch (e.g. an aircraft at `OTHH` not showing), contact **Ayush** for a **manual dispatch**."
+                ),
                 color=0x8A1538,
             )
             view = FrameSelectView(self, pilot, interaction.user.id, frames)
@@ -1990,6 +1994,82 @@ class ChristmasOperationsCog(commands.Cog):
         await self.refresh_live_board()
         await interaction.followup.send(
             f"✅ Applied `{amount:+}` ChristmasTickets to `{pilot_row['callsign']}`.",
+            ephemeral=True,
+        )
+
+    @xmas_admin.command(name="manual_dispatch", description="Manually dispatch any aircraft at OTHH for a pilot")
+    @app_commands.describe(
+        pilot="Target Captain (Discord member)",
+        registration="Aircraft registration e.g. A7-BAE",
+        operation="East Collection or West Distribution",
+        destination="Destination ICAO e.g. WSSS or KJFK",
+        copilot="Optional Co-pilot (Discord member)",
+    )
+    @app_commands.choices(
+        operation=[
+            app_commands.Choice(name="East Collection (→ OTHH)", value="EAST"),
+            app_commands.Choice(name="West Distribution (OTHH →)", value="WEST"),
+        ]
+    )
+    async def admin_manual_dispatch(
+        self,
+        interaction: discord.Interaction,
+        pilot: discord.Member,
+        registration: str,
+        operation: str,
+        destination: str,
+        copilot: Optional[discord.Member] = None,
+    ):
+        await interaction.response.defer(ephemeral=True)
+        await self._ensure_table_once()
+
+        pilot_row, p_err = await self.bot.christmas_service.resolve_pilot_by_discord_id(pilot.id)
+        if p_err or not pilot_row:
+            await interaction.followup.send(f"❌ Captain error: {p_err}", ephemeral=True)
+            return
+
+        copilot_row: Optional[Dict[str, Any]] = None
+        if copilot is not None:
+            copilot_row, cp_err = await self.bot.christmas_service.resolve_pilot_by_discord_id(copilot.id)
+            if cp_err or not copilot_row:
+                await interaction.followup.send(f"❌ Co-pilot error: {cp_err}", ephemeral=True)
+                return
+
+        res = await self.bot.christmas_service.manual_create_dispatch(
+            pilot=pilot_row,
+            registration=registration,
+            operation=operation,
+            destination_icao=destination,
+            copilot=copilot_row,
+        )
+        if not res.get("ok"):
+            await interaction.followup.send(f"❌ {res.get('error')}", ephemeral=True)
+            return
+
+        pilot_dm_text = _build_christmas_dispatch_dm(
+            res=res,
+            pilot_name=str(pilot_row.get("name") or pilot_row.get("callsign") or pilot.display_name),
+            copilot_name=str(copilot_row.get("name") or copilot_row.get("callsign") or "") if copilot_row else None,
+        )
+        pilot_dm_ok = await _send_dm_chunks(pilot, pilot_dm_text)
+        copilot_dm_ok = True
+        if copilot is not None:
+            copilot_dm_ok = await _send_dm_chunks(copilot, pilot_dm_text)
+
+        crew_txt = f"`{pilot_row['callsign']}`"
+        if copilot_row:
+            crew_txt += f" & `{copilot_row['callsign']}`"
+        await self.post_log_message(
+            f"🛠️ **Manual Dispatch Created:** `{res['dispatch_code']}` by {interaction.user.mention} "
+            f"for {crew_txt} (`{res['registration']}` {res['hub_icao']} ↔ {res['destination_icao']}, "
+            f"**{res['allocated_pax']:,} PAX**, `{res['operation']}`)"
+        )
+        await self.refresh_live_board()
+
+        dm_note = "✅ Flight briefing DMed to crew." if (pilot_dm_ok and copilot_dm_ok) else "⚠️ Dispatch created, but one or more crew DMs could not be delivered (DMs closed)."
+        await interaction.followup.send(
+            f"✅ Manual dispatch **`{res['dispatch_code']}`** created for {pilot.mention} (`{res['registration']}` "
+            f"`{res['hub_icao']} ↔ {res['destination_icao']}`, **{res['allocated_pax']:,} PAX**).\n{dm_note}",
             ephemeral=True,
         )
 

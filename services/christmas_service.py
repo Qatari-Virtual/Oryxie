@@ -1459,6 +1459,151 @@ class ChristmasService:
             "flightaware_leg2": flightaware_leg2,
         }
 
+    async def manual_create_dispatch(
+        self,
+        pilot: Dict[str, Any],
+        registration: str,
+        operation: str,
+        destination_icao: str,
+        copilot: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Staff override: look up any org frame by registration and create a 2-leg Christmas dispatch."""
+        reg_input = str(registration or "").strip().upper()
+        reg_key = _strip_reg(reg_input)
+        if not reg_key:
+            return {"ok": False, "error": "Please enter a valid aircraft registration (e.g. `A7-BAE`)."}
+
+        op = str(operation or "").strip().upper()
+        if op not in ("EAST", "WEST"):
+            return {"ok": False, "error": f"Unsupported operation `{operation}`. Choose `EAST` or `WEST`."}
+
+        dest = str(destination_icao or "").strip().upper()
+        cfg = self.load_config()
+        airports_map = cfg.get("east_airports" if op == "EAST" else "west_airports") or {}
+        if dest not in airports_map:
+            return {
+                "ok": False,
+                "error": f"`{dest}` is not in the designated **{op}** airport list (`{', '.join(sorted(airports_map.keys()))}`).",
+            }
+
+        org_ac_id = ""
+        content_ac_id = ""
+        resolved_reg = reg_input
+        model_name = ""
+        livery_name = ""
+
+        oryxgate = getattr(self.bot, "oryxgate_manager", None)
+        if oryxgate is not None and getattr(oryxgate, "is_configured", False):
+            try:
+                resp = await oryxgate.get_aircraft(reg_input)
+                ac_data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+                if isinstance(ac_data.get("aircraft"), dict):
+                    ac_data = ac_data["aircraft"]
+                org_ac_id = str(ac_data.get("aircraft_id") or ac_data.get("id") or "")
+                content_ac_id = str(ac_data.get("content_aircraft_id") or "")
+                resolved_reg = str(ac_data.get("registration") or reg_input).strip().upper()
+                model_name = str(ac_data.get("model") or ac_data.get("aircraft_name") or "")
+                livery_name = str(ac_data.get("livery_name") or "")
+            except Exception as exc:
+                log.info("Manual dispatch OryxGate lookup failed for %s (%s); trying IF Live", reg_input, exc)
+
+        if not org_ac_id:
+            manager = getattr(self.bot, "if_live_manager", None)
+            org_id = self._org_id()
+            if manager is None or not org_id:
+                return {"ok": False, "error": "Infinite Flight Live is unavailable to look up this frame."}
+            try:
+                async with await manager.get_client(self.TOKEN_OWNER_ID) as client:
+                    org_aircraft = await client.list_organization_aircraft(org_id) or []
+                for ac in org_aircraft:
+                    cand_reg = str(_get(ac, "registration") or "").strip().upper()
+                    if _strip_reg(cand_reg) == reg_key:
+                        org_ac_id = str(_get(ac, "id") or _get(ac, "aircraft_id") or "")
+                        content_ac_id = str(_get(ac, "aircraft_id") or _get(ac, "aircraftId") or "")
+                        resolved_reg = cand_reg or reg_input
+                        model_name = str(_get(ac, "model") or _get(ac, "aircraftName") or "")
+                        livery_name = str(_get(ac, "liveryName") or _get(ac, "livery_name") or "")
+                        break
+            except Exception as exc:
+                return {"ok": False, "error": f"Could not look up `{reg_input}` on Infinite Flight Live: {exc}"}
+
+        if not org_ac_id:
+            return {"ok": False, "error": f"Aircraft `{reg_input}` was not found in the organization fleet."}
+
+        caps = cfg.get("aircraft_capacities") or {}
+        livery_map = getattr(self.bot, "livery_name_map", None) or {}
+        ac_name_map = getattr(self.bot, "aircraft_name_map", None) or {}
+        if not livery_name and content_ac_id:
+            livery_name = str(livery_map.get(content_ac_id) or "")
+        if not model_name and content_ac_id:
+            model_name = str(ac_name_map.get(content_ac_id) or "")
+
+        candidate_icao = ""
+        db_ac_model = getattr(self.bot, "aircraft_model", None)
+        if db_ac_model is not None and content_ac_id and hasattr(db_ac_model, "get_all_aircraft"):
+            try:
+                for row in await db_ac_model.get_all_aircraft() or []:
+                    if str(row.get("if_aircraft_id") or "") == content_ac_id:
+                        candidate_icao = str(row.get("icao") or "").strip().upper()
+                        if not model_name:
+                            model_name = str(row.get("name") or "")
+                        if not livery_name:
+                            livery_name = str(row.get("liveryname") or "")
+                        break
+            except Exception:
+                pass
+
+        if not candidate_icao or candidate_icao == "XXXX":
+            candidate_icao = self._infer_icao_from_model_name(model_name)
+        canonical_icao = self._canonical_icao(candidate_icao)
+        capacity = int(caps.get(canonical_icao) or 0)
+        if not canonical_icao or capacity <= 0:
+            return {
+                "ok": False,
+                "error": f"`{resolved_reg}` (`{candidate_icao or model_name or 'Unknown'}`) does not have a configured passenger capacity.",
+            }
+
+        frame = {
+            "if_org_aircraft_id": org_ac_id,
+            "content_aircraft_id": content_ac_id,
+            "registration": resolved_reg,
+            "icao": canonical_icao,
+            "model": model_name or canonical_icao,
+            "livery_name": livery_name or "Qatar Airways",
+            "capacity": capacity,
+            "distance_nm": 0.0,
+            "uncrewed_schedules_count": 0,
+        }
+
+        hub = self._hub_icao()
+        outbound_flt = ""
+        return_flt = ""
+        routes_model = getattr(self.bot, "routes_model", None)
+        if routes_model is not None and hasattr(routes_model, "find_flight_numbers_by_icao"):
+            try:
+                out_flts = list(await routes_model.find_flight_numbers_by_icao(hub, dest) or [])
+                ret_flts = list(await routes_model.find_flight_numbers_by_icao(dest, hub) or [])
+                outbound_flt = out_flts[0] if out_flts else ""
+                return_flt = ret_flts[0] if ret_flts else outbound_flt
+            except Exception:
+                pass
+
+        destination = {
+            "icao": dest,
+            "city": airports_map.get(dest, dest),
+            "outbound_fltnum": outbound_flt,
+            "return_fltnum": return_flt,
+            "duration_seconds": 0,
+        }
+
+        return await self.create_dispatch(
+            pilot=pilot,
+            frame=frame,
+            operation=op,
+            destination=destination,
+            copilot=copilot,
+        )
+
     def _build_simbrief_link(
         self,
         origin: str,

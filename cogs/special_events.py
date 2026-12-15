@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 load_dotenv()
 
 EVENT_CONFIG = {
-    "EVENT_NAME": "christmas_2026",
+    "EVENT_NAME": "christmas_2026_live",
     "CURRENCY_NAME": "Cookies",
     "CURRENCY_EMOJI": "🍪",
     "DROP_REWARD_MIN": 50,
