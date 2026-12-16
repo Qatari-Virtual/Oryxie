@@ -247,7 +247,7 @@ class MyBot(commands.Bot):
             "cogs.available_aircraft_cog",
             "cogs.remove_assignment_cog",
             "cogs.stopped_flight_monitor",
-            # [DISABLED-V3-LIMIT] "cogs.route_ready_notifications",
+            "cogs.route_ready_notifications",
             # [DISABLED-V3-LIMIT] "cogs.pilot_reengagement_cog",
             "cogs.takeoff_window_monitor",
             "cogs.potw_lotw_message",

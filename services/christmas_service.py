@@ -1392,7 +1392,27 @@ class ChristmasService:
                     "ok": False,
                     "error": f"Co-pilot `{copilot_callsign}` already has **{max_dispatches}** active Christmas dispatches.",
                 }
-            if await self.bot.christmas_model.get_active_legs_for_registration(reg):
+            stale_legs = await self.bot.christmas_model.get_active_legs_for_registration(reg)
+            if stale_legs:
+                schedules_by_id, _ = await self._fetch_schedules_by_id()
+                if schedules_by_id is not None:
+                    stale_codes: Set[str] = set()
+                    for leg in stale_legs:
+                        if int(leg.get("pax_credited") or 0) != 0 or leg.get("pirep_id") is not None:
+                            continue
+                        sched = schedules_by_id.get(str(leg["schedule_id"]))
+                        if sched is None:
+                            stale_codes.add(str(leg["dispatch_code"]))
+                            continue
+                        st = _schedule_status(sched)
+                        crew = list(_get(sched, "crew", []) or [])
+                        actual_dep = _get(sched, "actual_departure_utc") or _get(sched, "actualDepartureUtc")
+                        if (not crew and not actual_dep) or (st == int(ScheduledFlightStatus.CANCELLED) and not actual_dep):
+                            stale_codes.add(str(leg["dispatch_code"]))
+                    for stale_code in stale_codes:
+                        await self._cancel_dispatch_with_if_live(stale_code)
+                    stale_legs = await self.bot.christmas_model.get_active_legs_for_registration(reg)
+            if stale_legs:
                 return {
                     "ok": False,
                     "error": f"`{reg}` was just claimed by another pilot. Please choose a different aircraft.",
@@ -2265,6 +2285,26 @@ class ChristmasService:
 
             sched = schedules_by_id.get(sched_id)
             if sched is None:
+                if int(leg.get("pax_credited") or 0) == 0 and leg.get("pirep_id") is None:
+                    if int(leg["leg_number"]) == 1:
+                        await self._cancel_dispatch_with_if_live(dispatch_code)
+                        cancelled_codes.add(dispatch_code)
+                        summary["cancelled_dispatches"] += 1
+                        summary["board_needs_refresh"] = True
+                        summary["log_events"].append(
+                            f"🚫 **Dispatch Cancelled (Schedule removed on IF Live):** `{dispatch_code}` "
+                            f"(`{leg['registration']}` {leg['origin_icao']} → {leg['destination_icao']})"
+                        )
+                    elif int(leg["leg_number"]) == 2 and leg.get("status") in ("DISPATCHED", "OPEN"):
+                        affected = await self.bot.christmas_model.mark_dispatch_cancelled(dispatch_code)
+                        if affected:
+                            cancelled_codes.add(dispatch_code)
+                            summary["cancelled_dispatches"] += 1
+                            summary["board_needs_refresh"] = True
+                            summary["log_events"].append(
+                                f"🚫 **Return Leg Cancelled (Schedule removed on IF Live):** `{dispatch_code}` Leg 2 "
+                                f"(`{leg['registration']}` {leg['origin_icao']} → {leg['destination_icao']})"
+                            )
                 continue
 
             status = _schedule_status(sched)
