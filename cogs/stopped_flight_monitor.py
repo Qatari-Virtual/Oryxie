@@ -11,13 +11,14 @@ Replaces the 2-minute background IF Live v3 polling loop with:
 from __future__ import annotations
 
 import logging
+import math
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 log = logging.getLogger("oryxie.stopped_flight_monitor")
 
@@ -28,7 +29,18 @@ RECOVERY_CHANNEL_ID = int(
     or os.getenv("STOPPED_FLIGHT_STAFF_CHANNEL_ID")
     or "0"
 )
+ROUTE_EXHAUSTION_CHANNEL_ID = int(
+    os.getenv("ROUTE_EXHAUSTION_CHANNEL_ID")
+    or os.getenv("STOPPED_FLIGHT_DM_LOG_CHANNEL_ID")
+    or "0"
+)
+ROUTE_EXHAUSTION_ROLE_ID = int(os.getenv("ROUTE_EXHAUSTION_ROLE_ID", "0") or 0)
 IN_FLIGHT_SCHEDULE_STATUS = 6
+DEMAND_HISTORY_DAYS = 7
+MAX_DEMAND_COUNT_BEFORE_CAPPING = 11
+OTHH_LAT = 25.2731
+OTHH_LON = 51.6081
+OTHH_RADIUS_NM = 10.0
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -45,6 +57,85 @@ def _crew_user_id(member: Any) -> str:
         if val not in (None, ""):
             return str(val).strip()
     return ""
+
+
+def _demand_level(flight_count: int) -> str:
+    if flight_count <= 3:
+        return "Low"
+    if flight_count <= 5:
+        return "Medium"
+    if flight_count <= 8:
+        return "High"
+    return "Very High"
+
+
+def _parse_utc_dt(raw: Any) -> Optional[datetime]:
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _haversine_nm(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    radius_nm = 3440.065
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1)
+    a = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(math.radians(lat1))
+        * math.cos(math.radians(lat2))
+        * math.sin(dlon / 2) ** 2
+    )
+    return 2.0 * radius_nm * math.asin(math.sqrt(max(0.0, min(1.0, a))))
+
+
+def _is_aircraft_at_othh(ac_info: Any, schedules: list[Any]) -> bool:
+    if ac_info is not None:
+        for key in ("airport", "current_airport", "airport_icao", "icao"):
+            val = str(_get(ac_info, key) or "").strip().upper()
+            if val == "OTHH":
+                return True
+        lat = _get(ac_info, "latitude")
+        lon = _get(ac_info, "longitude")
+        if lat is not None and lon is not None:
+            try:
+                if _haversine_nm(float(lat), float(lon), OTHH_LAT, OTHH_LON) <= OTHH_RADIUS_NM:
+                    return True
+            except (TypeError, ValueError):
+                pass
+
+    arrived = [
+        s for s in (schedules or [])
+        if str(_get(s, "status") or "") == "11" or _get(s, "status") == 11
+    ]
+    if arrived:
+        def _arr_sort_key(s: Any) -> str:
+            return str(
+                _get(s, "actual_arrival_utc")
+                or _get(s, "actualArrivalUtc")
+                or _get(s, "arrival_utc")
+                or _get(s, "scheduled_arrival_utc")
+                or ""
+            )
+
+        latest = max(arrived, key=_arr_sort_key)
+        dest = str(
+            _get(latest, "destination_icao")
+            or _get(latest, "destinationIcao")
+            or _get(latest, "arrival")
+            or ""
+        ).strip().upper()
+        if dest == "OTHH":
+            return True
+    return False
 
 
 class StoppedFlightClaimView(discord.ui.View):
@@ -66,6 +157,137 @@ class StoppedFlightMonitor(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self._route_table_ensured = False
+        self.route_exhaustion_loop.start()
+
+    def cog_unload(self):
+        self.route_exhaustion_loop.cancel()
+
+    @tasks.loop(minutes=5)
+    async def route_exhaustion_loop(self):
+        if not ROUTE_EXHAUSTION_CHANNEL_ID:
+            return
+
+        oryxgate = getattr(self.bot, "oryxgate_manager", None)
+        model = getattr(self.bot, "stopped_flight_model", None)
+        if oryxgate is None or not getattr(oryxgate, "is_configured", False) or model is None:
+            return
+
+        try:
+            if not self._route_table_ensured and hasattr(model, "ensure_tables"):
+                await model.ensure_tables()
+                self._route_table_ensured = True
+
+            fleet_resp = await oryxgate.get_live_fleet()
+            fleet_aircraft = (fleet_resp.get("data") or {}).get("aircraft") or []
+            sched_resp = await oryxgate.get_fleet_schedules(include_inactive=True)
+            schedules = (sched_resp.get("data") or {}).get("schedules") or []
+
+            fleet_by_id: dict[str, Any] = {}
+            aircraft_rows: list[tuple[str, str]] = []
+            for ac in fleet_aircraft:
+                aid = str(_get(ac, "aircraft_id") or _get(ac, "id") or "").strip()
+                reg = _norm_reg(_get(ac, "registration") or "")
+                if not aid or not reg:
+                    continue
+                fleet_by_id[aid] = ac
+                aircraft_rows.append((aid, reg))
+
+            if not aircraft_rows:
+                return
+
+            active_aircraft_ids: set[str] = set()
+            schedules_by_aircraft: dict[str, list[Any]] = {}
+            for s in schedules:
+                aid = str(_get(s, "aircraft_id") or _get(s, "aircraftId") or "").strip()
+                if not aid:
+                    continue
+                schedules_by_aircraft.setdefault(aid, []).append(s)
+                try:
+                    status_int = int(_get(s, "status"))
+                except (TypeError, ValueError):
+                    status_int = None
+                if status_int not in (9, 11):
+                    active_aircraft_ids.add(aid)
+
+            await model.sync_aircraft_route_availability(aircraft_rows, active_aircraft_ids)
+            pending = await model.list_pending_route_exhaustion_alerts()
+            if not pending:
+                return
+
+            channel = self.bot.get_channel(ROUTE_EXHAUSTION_CHANNEL_ID)
+            if channel is None:
+                try:
+                    channel = await self.bot.fetch_channel(ROUTE_EXHAUSTION_CHANNEL_ID)
+                except Exception:
+                    log.warning("Could not resolve ROUTE_EXHAUSTION_CHANNEL_ID %s", ROUTE_EXHAUSTION_CHANNEL_ID)
+                    return
+
+            cutoff = datetime.now(timezone.utc) - timedelta(days=DEMAND_HISTORY_DAYS)
+            role_prefix = f"<@&{ROUTE_EXHAUSTION_ROLE_ID}> " if ROUTE_EXHAUSTION_ROLE_ID else ""
+
+            for aircraft in pending:
+                aid = str(aircraft["aircraft_id"])
+                reg = _norm_reg(aircraft["registration"])
+                ac_schedules = schedules_by_aircraft.get(aid, [])
+                recent_count = 0
+                has_timestamps = False
+                for s in ac_schedules:
+                    try:
+                        if int(_get(s, "status")) != 11:
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                    dt = _parse_utc_dt(
+                        _get(s, "actual_arrival_utc")
+                        or _get(s, "actualArrivalUtc")
+                        or _get(s, "arrival_utc")
+                        or _get(s, "scheduled_arrival_utc")
+                    )
+                    if dt is not None:
+                        has_timestamps = True
+                        if dt >= cutoff:
+                            recent_count += 1
+
+                if not has_timestamps:
+                    demand_label = "Demand unknown"
+                else:
+                    demand_level = _demand_level(recent_count)
+                    flight_word = "flight" if recent_count == 1 else "flights"
+                    count_label = (
+                        f"{MAX_DEMAND_COUNT_BEFORE_CAPPING}+"
+                        if recent_count >= MAX_DEMAND_COUNT_BEFORE_CAPPING
+                        else str(recent_count)
+                    )
+                    demand_label = f"{demand_level} Demand · {count_label} {flight_word} in {DEMAND_HISTORY_DAYS} days"
+
+                msg = (
+                    f"{role_prefix}**Scheduled routes finished "
+                    f"for {reg} · ({demand_label}).** "
+                    "Please add more routes."
+                )
+                if _is_aircraft_at_othh(fleet_by_id.get(aid), ac_schedules):
+                    msg += (
+                        " Please let it stay unscheduled and prepare it for "
+                        "Xmas Dispatch as it is in OTHH! Merry Christmas 🎄"
+                    )
+
+                try:
+                    await channel.send(
+                        msg,
+                        allowed_mentions=discord.AllowedMentions(
+                            roles=bool(ROUTE_EXHAUSTION_ROLE_ID)
+                        ),
+                    )
+                    await model.mark_route_exhaustion_alert_sent(aid)
+                except (discord.Forbidden, discord.HTTPException):
+                    log.exception("Could not post route exhaustion alert for aircraft %s", aid)
+        except Exception:
+            log.exception("Route exhaustion check failed.")
+
+    @route_exhaustion_loop.before_loop
+    async def before_route_exhaustion_loop(self):
+        await self.bot.wait_until_ready()
 
     @app_commands.command(
         name="announce-stopped-flight",
