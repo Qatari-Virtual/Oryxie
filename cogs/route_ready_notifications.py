@@ -47,9 +47,32 @@ def _get(obj, key, default=None):
     return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
 
 
+_STATUS_NAME_MAP = {
+    "UNKNOWN": 0,
+    "SCHEDULED": 1,
+    "BOARDING": 2,
+    "BOARDED": 3,
+    "TAXIING_TO_RUNWAY": 4,
+    "TAXIINGTORUNWAY": 4,
+    "IN_FLIGHT": 6,
+    "INFLIGHT": 6,
+    "DIVERTED": 7,
+    "DELAYED": 8,
+    "CANCELLED": 9,
+    "TAXIING_TO_PARKING": 10,
+    "TAXIINGTOPARKING": 10,
+    "ARRIVED": 11,
+}
+
+
 def _status(schedule):
+    raw = _get(schedule, "status")
+    if isinstance(raw, str):
+        cleaned = raw.strip().upper().replace(" ", "_")
+        if cleaned in _STATUS_NAME_MAP:
+            return _STATUS_NAME_MAP[cleaned]
     try:
-        return int(_get(schedule, "status"))
+        return int(raw) if raw is not None else None
     except (TypeError, ValueError):
         return None
 

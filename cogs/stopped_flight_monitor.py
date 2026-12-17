@@ -94,6 +94,36 @@ class StoppedFlightClaimView(discord.ui.View):
         self.add_item(btn)
 
 
+_STATUS_NAME_MAP = {
+    "UNKNOWN": 0,
+    "SCHEDULED": 1,
+    "BOARDING": 2,
+    "BOARDED": 3,
+    "TAXIING_TO_RUNWAY": 4,
+    "TAXIINGTORUNWAY": 4,
+    "IN_FLIGHT": 6,
+    "INFLIGHT": 6,
+    "DIVERTED": 7,
+    "DELAYED": 8,
+    "CANCELLED": 9,
+    "TAXIING_TO_PARKING": 10,
+    "TAXIINGTOPARKING": 10,
+    "ARRIVED": 11,
+}
+
+
+def _schedule_status_int(schedule: Any) -> Optional[int]:
+    raw = _get(schedule, "status")
+    if isinstance(raw, str):
+        cleaned = raw.strip().upper().replace(" ", "_")
+        if cleaned in _STATUS_NAME_MAP:
+            return _STATUS_NAME_MAP[cleaned]
+    try:
+        return int(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 class StoppedFlightMonitor(commands.Cog):
     """Manual stopped-flight announcement & crash-safe Claim-on-Click recovery."""
 
@@ -145,10 +175,7 @@ class StoppedFlightMonitor(commands.Cog):
                 if not aid:
                     continue
                 schedules_by_aircraft.setdefault(aid, []).append(s)
-                try:
-                    status_int = int(_get(s, "status"))
-                except (TypeError, ValueError):
-                    status_int = None
+                status_int = _schedule_status_int(s)
                 if status_int not in (9, 11):
                     active_aircraft_ids.add(aid)
 
@@ -175,10 +202,7 @@ class StoppedFlightMonitor(commands.Cog):
                 recent_count = 0
                 has_timestamps = False
                 for s in ac_schedules:
-                    try:
-                        if int(_get(s, "status")) != 11:
-                            continue
-                    except (TypeError, ValueError):
+                    if _schedule_status_int(s) != 11:
                         continue
                     dt = _parse_utc_dt(
                         _get(s, "actual_arrival_utc")
