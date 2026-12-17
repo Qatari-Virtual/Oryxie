@@ -2089,6 +2089,33 @@ class ChristmasOperationsCog(commands.Cog):
         await self._ensure_table_once()
         summary = await self.bot.christmas_service.get_pool_summary()
         embed = self._build_board_embed(summary)
+        active_legs = await self.bot.christmas_model.get_active_legs()
+        if active_legs:
+            lines = []
+            for leg in active_legs[:20]:
+                pilot_label = leg.get("pilot_callsign") or leg.get("pilot_name") or "Unassigned"
+                if leg.get("copilot_callsign") or leg.get("copilot_name"):
+                    pilot_label += f" + {leg.get('copilot_callsign') or leg.get('copilot_name')}"
+                lines.append(
+                    f"• `{leg['dispatch_code']} L{leg['leg_number']}` **{leg['registration']}** "
+                    f"`{leg['origin_icao']}→{leg['destination_icao']}` · {leg['status']} · {pilot_label}"
+                )
+            if len(active_legs) > 20:
+                lines.append(f"*…and {len(active_legs) - 20} more active leg(s).*")
+            field_val = "\n".join(lines)
+            if len(field_val) > 1024:
+                field_val = field_val[:1020] + "…"
+            embed.add_field(
+                name=f"✈️ Active Dispatches ({len(active_legs)} leg(s))",
+                value=field_val,
+                inline=False,
+            )
+        else:
+            embed.add_field(
+                name="✈️ Active Dispatches (0)",
+                value="No active `DISPATCHED` or `OPEN` legs in `christmas_dispatches`.",
+                inline=False,
+            )
         await interaction.followup.send(embed=embed, ephemeral=True)
 
     @xmas_admin.command(name="sync_now", description="Run the Christmas Ops sync & PIREP poller immediately")

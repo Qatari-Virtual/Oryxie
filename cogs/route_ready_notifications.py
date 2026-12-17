@@ -156,29 +156,57 @@ class RouteReadyNotifications(commands.Cog):
             return
 
         manager = getattr(self.bot, "if_live_manager", None)
+        oryxgate = getattr(self.bot, "oryxgate_manager", None)
+        use_oryxgate = bool(oryxgate is not None and getattr(oryxgate, "is_configured", False))
         db = getattr(self.bot, "db_manager", None)
         pilots_model = getattr(self.bot, "pilots_model", None)
-        if manager is None or db is None or pilots_model is None:
-            log.error("Route-ready notifications require Live API and database services.")
+        if (not use_oryxgate and manager is None) or db is None or pilots_model is None:
+            log.error("Route-ready notifications require OryxGate/Live API and database services.")
             return
 
         try:
             await self._ensure_tables(db)
-            async with await manager.get_client(TOKEN_OWNER_ID) as client:
-                schedules = await self._get_organization_schedules(client)
-                aircraft = await client.list_organization_aircraft(ORG_ID)
-                registrations = {
-                    str(_get(item, "id")): str(_get(item, "registration") or "")
-                    for item in aircraft or []
-                    if _get(item, "id") not in (None, "")
-                }
+            if use_oryxgate:
+                sched_resp = await oryxgate.get_fleet_schedules(include_inactive=True)
+                schedules = (sched_resp.get("data") or {}).get("schedules") or []
+                fleet_resp = await oryxgate.get_live_fleet()
+                fleet_aircraft = (fleet_resp.get("data") or {}).get("aircraft") or []
+                registrations = {}
+                positions = {}
+                for item in fleet_aircraft:
+                    aid = str(_get(item, "aircraft_id") or _get(item, "id") or "").strip()
+                    if not aid:
+                        continue
+                    registrations[aid] = str(_get(item, "registration") or "")
+                    status_str = str(_get(item, "status") or "").strip().upper()
+                    is_on_ground = _get(item, "is_on_ground")
+                    if is_on_ground is None:
+                        is_on_ground = status_str in ("ON_GROUND", "PARKED", "HANGARED")
+                    positions[aid] = {"is_on_ground": bool(is_on_ground)}
                 await self._process_schedules(
-                    client,
+                    None,
                     db,
                     pilots_model,
                     schedules,
                     registrations,
+                    positions=positions,
                 )
+            else:
+                async with await manager.get_client(TOKEN_OWNER_ID) as client:
+                    schedules = await self._get_organization_schedules(client)
+                    aircraft = await client.list_organization_aircraft(ORG_ID)
+                    registrations = {
+                        str(_get(item, "id")): str(_get(item, "registration") or "")
+                        for item in aircraft or []
+                        if _get(item, "id") not in (None, "")
+                    }
+                    await self._process_schedules(
+                        client,
+                        db,
+                        pilots_model,
+                        schedules,
+                        registrations,
+                    )
         except Exception:
             log.exception("Route-ready notification polling failed.")
 
@@ -231,6 +259,7 @@ class RouteReadyNotifications(commands.Cog):
         pilots_model,
         schedules,
         registrations,
+        positions=None,
     ):
         state_rows = await db.fetch_all(
             "SELECT schedule_id, last_status FROM if_route_ready_schedule_state"
@@ -288,10 +317,12 @@ class RouteReadyNotifications(commands.Cog):
             observed_statuses,
             retryable_arrival_ids,
         )
-        positions = {}
+        positions = dict(positions) if positions is not None else {}
         for aircraft_id, arrived, next_route, if_user_ids in candidates:
             position = positions.get(aircraft_id)
             if position is None:
+                if client is None:
+                    continue
                 position = await client.get_aircraft_position(aircraft_id)
                 positions[aircraft_id] = position
             if not _get(position, "is_on_ground", False):
