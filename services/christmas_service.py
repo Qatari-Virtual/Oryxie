@@ -1402,7 +1402,6 @@ class ChristmasService:
                             continue
                         sched = schedules_by_id.get(str(leg["schedule_id"]))
                         if sched is None:
-                            stale_codes.add(str(leg["dispatch_code"]))
                             continue
                         st = _schedule_status(sched)
                         crew = list(_get(sched, "crew", []) or [])
@@ -2285,26 +2284,6 @@ class ChristmasService:
 
             sched = schedules_by_id.get(sched_id)
             if sched is None:
-                if int(leg.get("pax_credited") or 0) == 0 and leg.get("pirep_id") is None:
-                    if int(leg["leg_number"]) == 1:
-                        await self._cancel_dispatch_with_if_live(dispatch_code)
-                        cancelled_codes.add(dispatch_code)
-                        summary["cancelled_dispatches"] += 1
-                        summary["board_needs_refresh"] = True
-                        summary["log_events"].append(
-                            f"🚫 **Dispatch Cancelled (Schedule removed on IF Live):** `{dispatch_code}` "
-                            f"(`{leg['registration']}` {leg['origin_icao']} → {leg['destination_icao']})"
-                        )
-                    elif int(leg["leg_number"]) == 2 and leg.get("status") in ("DISPATCHED", "OPEN"):
-                        affected = await self.bot.christmas_model.mark_dispatch_cancelled(dispatch_code)
-                        if affected:
-                            cancelled_codes.add(dispatch_code)
-                            summary["cancelled_dispatches"] += 1
-                            summary["board_needs_refresh"] = True
-                            summary["log_events"].append(
-                                f"🚫 **Return Leg Cancelled (Schedule removed on IF Live):** `{dispatch_code}` Leg 2 "
-                                f"(`{leg['registration']}` {leg['origin_icao']} → {leg['destination_icao']})"
-                            )
                 continue
 
             status = _schedule_status(sched)
