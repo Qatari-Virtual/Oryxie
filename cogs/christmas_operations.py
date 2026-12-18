@@ -52,58 +52,76 @@ CHRISTMAS_FLIGHT_RULES = (
 )
 
 
-CHRISTMAS_GUIDE_TEXT = """### 🎄 **QRV Christmas Operations 2026 — Pilot Guide**
+def _build_christmas_guide_text(cfg: Optional[Dict[str, Any]] = None) -> str:
+    """Build the up-to-date Pilot Guide text from the active Christmas config."""
+    cfg = cfg or {}
+    hub = str(cfg.get("hub_icao") or "OTHH").strip().upper()
+    target_pax = int(cfg.get("target_pax") or 8000)
+    max_dispatches = int(cfg.get("max_active_dispatches_per_pilot") or 3)
+    west_ratio_pct = int(round(float(cfg.get("west_min_pool_ratio") or 0.90) * 100))
+    ticket_rate = int(cfg.get("ticket_per_pax") or 1)
+    ticket_unit = "Ticket" if ticket_rate == 1 else "Tickets"
+    lift_lbl = str(cfg.get("pirep_lift_multiplier_label") or "3x")
+    non_lift_lbl = str(cfg.get("pirep_multiplier_label") or "2x")
+
+    return f"""### 🎄 **QRV Christmas Operations 2026 — Pilot Guide**
 
 Welcome to **Christmas Operations 2026**!
-This Christmas, **5,000 passengers** are travelling home from the East to the West, and we **Qatari Virtual Fleet pilots** are flying them through our hub in **Doha (`OTHH`)**:
-1. **Collect from the East:** Pilots fly out from `OTHH` to **selected Eastern airports** to pick up passengers and bring them to Doha (`OTHH`).
-2. **Wait at OTHH Hub:** Passengers brought in from the East wait in the **`OTHH` Transfer Pool**.
-3. **Deliver to the West:** Pilots then fly those passengers from `OTHH` to **selected Western airports** so they make it home for Christmas!
+This Christmas, **{target_pax:,} passengers** are travelling home from the East to the West, and we **Qatari Virtual Fleet pilots** are flying them through our hub in **Doha (`{hub}`)**:
+1. **Collect from the East:** Pilots fly out from `{hub}` to **selected Eastern airports** to pick up passengers and bring them to Doha (`{hub}`).
+2. **Wait at {hub} Hub:** Passengers brought in from the East wait in the **`{hub}` Transfer Pool**.
+3. **Deliver to the West:** Pilots then fly those passengers from `{hub}` to **selected Western airports** so they make it home for Christmas! *(West dispatches require at least **{west_ratio_pct}%** of your aircraft's capacity available in the `{hub}` pool.)*
 
-> 📍 **Selected Airports Only:** Only specific chosen Eastern and Western airports are included in this event *(not all QRV routes)*. When you click **`🛫 Dispatch Flight`**, the menu will show you the exact airports you can fly to with your chosen aircraft.
+> 📍 **Selected Airports & Active Limit:** Only specific chosen Eastern and Western airports are included in this event *(not all QRV routes)*. When you click **`🛫 Dispatch Flight`**, the menu shows eligible aircraft parked at `{hub}` and the airports you can fly to. Pilots can hold up to **{max_dispatches} active dispatches** at a time.
 
 #### 📊 **How the Live Board Works**
 - The pinned **Live Board** updates automatically every few minutes and whenever a PIREP is approved.
-- It tracks **4 live numbers** toward our **5,000 PAX** goal:
-  - **Overall Progress** — How many passengers have safely reached the West.
-  - **East Collection** — How many passengers have been picked up from the East.
-  - **OTHH Transfer Pool** — How many passengers are currently waiting in Doha ready to fly West.
-  - **Active Fleet** — Live dispatches and PIREPs currently in progress.
+- It tracks our **{target_pax:,} PAX** goal across the **Airlift Pipeline**:
+  - **Overall Airlift Goal** — Total passengers safely delivered to the West out of **{target_pax:,} PAX**.
+  - **East → {hub}** — Passengers collected from the East, currently in transit, and still remaining.
+  - **{hub} Hub** — Passengers ready in Doha for Westbound flights and seats currently reserved.
+  - **West Delivered** — Passengers delivered home and total active dispatches in progress.
 - *(Passengers are officially added to the board **only after your PIREP is approved** by staff.)*
 
 #### ✈️ **Which Legs Earn Tickets?**
 - **East Operations (Collecting Passengers):**
-  - **Leg 1 (`OTHH → East`):** Empty ferry flight to pick up passengers → **No tickets** *(still earns VA flight hours)*.
-  - **Leg 2 (`East → OTHH`):** Brings passengers back to Doha → **Earns ChristmasTickets!**
+  - **Leg 1 (`{hub} → East`):** Empty ferry flight to pick up passengers → **No tickets** *(still earns VA flight hours)*.
+  - **Leg 2 (`East → {hub}`):** Brings passengers back to Doha → **Earns ChristmasTickets!**
 - **West Operations (Delivering Passengers):**
-  - **Leg 1 (`OTHH → West`):** Flies passengers from Doha to their destination → **Earns ChristmasTickets!**
-  - **Leg 2 (`West → OTHH`):** Empty return flight back to Doha → **No tickets** *(still earns VA flight hours)*.
+  - **Leg 1 (`{hub} → West`):** Flies passengers from Doha to their destination → **Earns ChristmasTickets!**
+  - **Leg 2 (`West → {hub}`):** Empty return flight back to Doha → **No tickets** *(still earns VA flight hours)*.
 
-#### 📌 **Pilot Responsibility Rule**
-- When you dispatch a round-trip route, **it is your responsibility to bring the aircraft back to `OTHH`**.
-- If you are unable to complete the return leg, **please inform staff** right away so they can assign it to another pilot.
+#### 📌 **Pilot Responsibility & Return Legs**
+- When you dispatch a round-trip route, **it is your responsibility to bring the aircraft back to `{hub}`**.
+- Need to cancel before takeoff? Use **`🗑️ Remove Dispatch`** to cancel a pre-takeoff dispatch (returning PAX to the pool) or unassign yourself from a claimed Leg 2 return flight.
+- If a Leg 2 return flight becomes **OPEN**, any eligible pilot can pick it up using **`🔄 Claim Open Return Leg`** to bring the aircraft back to `{hub}`.
 
-#### 🎟️ **Christmas Tickets**
-- You earn **1 Ticket per passenger** you carry on passenger legs *(Leg 2 for East, Leg 1 for West)*.
-- Longer flights earn **higher-class tickets**:
-  - 🥇 **First Class** *(12+ hr flights)*
-  - 🥈 **Business Class** *(6 – 12 hr flights)*
-  - 🥉 **Economy Class** *(under 6 hr flights)*
+#### 🎟️ **Tickets & Cookie Shop**
+- You earn **{ticket_rate:,} {ticket_unit} per passenger** you carry on passenger legs *(Leg 2 for East, Leg 1 for West)*.
+- Longer flights earn **higher-class tickets** worth more **Cookies** in the Christmas Shop:
+  - 🥇 **First Class** *(12+ hr flights)* → **1 Ticket = 3 Cookies** (`3:1`)
+  - 🥈 **Business Class** *(6 – 12 hr flights)* → **1 Ticket = 2 Cookies** (`2:1`)
+  - 🥉 **Economy Class** *(under 6 hr flights)* → **1 Ticket = 1 Cookie** (`1:1`)
 - Flying with a **Co-pilot**? Flight time and passenger tickets are split **50/50** between both of you!
 
 #### 🔘 **What Each Button Does**
-- **`🛫 Dispatch Flight`** — Book a 2-leg round trip from `OTHH` (pick your aircraft, East or West, destination, and optional co-pilot). Your flight links will be sent to your **DMs**.
-- **`📝 PIREPs`** — File your completed Christmas flight for approval (**3x** for active Lift pilots, **2x** for Non-Lift pilots).
-- **`🎟️ My Tickets`** — Check your First / Business / Economy ticket balances and the leaderboard.
+- **`🛫 Dispatch Flight`** — Book a 2-leg round trip from `{hub}` (pick your aircraft, East or West, destination, and optional co-pilot). Your flight links will be sent to your **DMs**.
+- **`🔄 Claim Open Return Leg`** — Claim an **OPEN** Leg 2 return flight back to `{hub}` from another pilot's dispatch.
+- **`📝 PIREPs`** — File your completed Christmas flight for approval (**{lift_lbl}** for active Lift pilots, **{non_lift_lbl}** for Non-Lift pilots).
+- **`🎟️ My Tickets`** — Check your First / Business / Economy ticket balances, total Cookie value, and the leaderboard.
 - **`📋 My Dispatches`** — View your active Christmas flights and check if their PIREPs are filed.
 - **`🍪 Exchange Tickets`** — Exchange your Christmas Tickets for Cookies to spend in the Christmas Shop.
+- **`🗑️ Remove Dispatch`** — Cancel your pre-takeoff dispatch or unassign a claimed Leg 2 return leg before takeoff.
 - **`📖 Guide`** — Opens this guide anytime!
 
 **NOTE:**
 - *Remember to keep your Discord **DMs open** so the bot can send your flight briefings and Reward Tickets!*
-- If you face any bugs or issues, DM **Ayush** or **Hamza**!
+- *Aircraft not showing in **Dispatch Flight**? Contact **Ayush** for a manual dispatch. If you face any bugs or issues, DM **Ayush** or **Hamza**!*
 
 🎄 **Merry Christmas!**"""
+
+
+CHRISTMAS_GUIDE_TEXT = _build_christmas_guide_text()
 
 
 def _split_message_chunks(content: str, limit: int = 1950) -> List[str]:
@@ -1492,6 +1510,15 @@ class ChristmasLiveBoardView(discord.ui.View):
         await self.cog.handle_dispatch_click(interaction)
 
     @discord.ui.button(
+        label="🔄 Claim Open Return Leg",
+        style=discord.ButtonStyle.primary,
+        custom_id="xmas_board:claim_open",
+    )
+    async def claim_open_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.cog.handle_claim_open_click(interaction)
+
+    @discord.ui.button(
         label="📖 Guide",
         style=discord.ButtonStyle.secondary,
         custom_id="xmas_board:guide",
@@ -2102,7 +2129,9 @@ class ChristmasOperationsCog(commands.Cog):
 
     async def handle_guide_click(self, interaction: discord.Interaction) -> None:
         try:
-            for chunk in _split_message_chunks(CHRISTMAS_GUIDE_TEXT, limit=1950):
+            cfg = self.bot.christmas_service.load_config()
+            guide_text = _build_christmas_guide_text(cfg)
+            for chunk in _split_message_chunks(guide_text, limit=1950):
                 await interaction.followup.send(chunk, ephemeral=True)
         except Exception as exc:
             log.exception("Failed handling Christmas guide button for Discord user %s", interaction.user.id)
