@@ -1197,10 +1197,7 @@ def render_reward_ticket_png(
 
     draw.text((route_x0 + 26, 200), "ROUTE:", font=f_lbl, fill=GOLD_LABEL)
     f_cls = _font("segoeuib.ttf", 19)
-    rate_txt = str(cookie_rate_label or theme["rate_label"]).strip().upper()
-    if "COOKIE" not in rate_txt:
-        rate_txt = f"{rate_txt} COOKIE RATE"
-    pill_txt = f"{theme['label']}  •  {rate_txt}"
+    pill_txt = theme["label"]
     p_bb = draw.textbbox((0, 0), pill_txt, font=f_cls)
     pw = (p_bb[2] - p_bb[0]) + 34
     px1 = 942

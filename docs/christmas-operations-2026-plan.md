@@ -612,3 +612,19 @@ Because the Live Board & pool now wait until **CrewCenter PIREP approval (`statu
 - **Update (Festive IF Live briefing):** Updated `IFScheduleRequest.briefing` in `create_dispatch()` to festive Christmas Special Event messages for Leg 1 and Leg 2.
 - **Update (Fix `manual_create_dispatch` `livery_content_id` lookup):** Updated `manual_create_dispatch()` to read `livery_content_id` from OryxGate `get_aircraft()` and match via `fleet_service.match_aircraft_by_if_id()` / `ifaircraftid` + `ifliveryid` (fixing `A7-BAJ (Unknown) does not have a configured passenger capacity`).
 - **Update (`assets/fleet_frames.json` fallback):** Added `_load_fleet_frames()` fallback in both `get_dispatchable_frames_at_hub()` and `manual_create_dispatch()` so frames whose new `livery_content_id` is not yet in MySQL `aircraft` (e.g. `A7-BAJ` → `B77W`, `412 PAX`) still resolve cleanly (`A7_BAJ_RESOLVED_OK B77W 412`).
+- **Update (Remove false `sched is None` auto-cancel):** Removed `sched is None` auto-cancellation in [`services/christmas_service.py`](../services/christmas_service.py) (`create_dispatch` and `_sync_if_live_legs`) so cached OryxGate schedule omissions never cancel active dispatches; removed OTHH Xmas notice from [`cogs/stopped_flight_monitor.py`](../cogs/stopped_flight_monitor.py).
+
+
+### Session 25 — Phase 2: Ticket → Cookie Exchanger, Flyer Role Flight Gate, & Hide Cookie Values (2026-12-18)
+- **Scope completed:**
+  1. **Christmas Flyer Role Gate & 2026 Shop Isolation ([`cogs/shop_cog.py`](../cogs/shop_cog.py), [`database/christmas_model.py`](../database/christmas_model.py), [`bot.py`](../bot.py)):**
+     - Added `ChristmasModel.has_pilot_flown_christmas(pilot_id)` checking at least 1 non-cancelled Christmas leg (`pilot_id` or `copilot_id`) with `pax_credited = 1` or `pirep_id IS NOT NULL`.
+     - Updated `ShopCog` (`ConfirmPurchaseView`) to isolate 2026 Christmas shops onto `christmas_service._event_name()` (`Cookies`) and enforce `has_pilot_flown_christmas` before allowing `Christmas Flyer Role` purchases.
+     - Enabled `"cogs.shop_cog"` in [`bot.py`](../bot.py).
+  2. **Ticket → Cookie Exchanger UI ([`cogs/christmas_operations.py`](../cogs/christmas_operations.py)):**
+     - Added `🍪 Exchange Tickets` (`xmas_board:exchange_tickets`) to `ChristmasLiveBoardView`, `TicketExchangeView` (per-class buttons `First 3:1`, `Business 2:1`, `Economy 1:1`), and `TicketExchangeModal` wired to `ChristmasService.exchange_tickets_to_cookies()`.
+  3. **Removed Cookie / Rate Exposures from Christmas Ops ([`cogs/christmas_operations.py`](../cogs/christmas_operations.py), [`services/boarding_pass_service.py`](../services/boarding_pass_service.py)):**
+     - Removed Cookie values and `3:1`/`2:1`/`1:1` Cookie rates from Reward DMs, `🎟️ My Tickets` (embed + leaderboard), `_build_board_embed`, `CHRISTMAS_GUIDE_TEXT`, and the Reward Ticket PNG Route pill.
+- **Verification:**
+  - `python -m py_compile bot.py database/christmas_model.py services/boarding_pass_service.py cogs/shop_cog.py cogs/christmas_operations.py` → exit code `0`.
+  - Inline check (`_build_board_embed` has no Cookie text, `exchange_tickets_button` present) → `PHASE2_SHOP_AND_EXCHANGER_OK`.

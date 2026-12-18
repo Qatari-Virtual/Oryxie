@@ -83,19 +83,20 @@ This Christmas, **5,000 passengers** are travelling home from the East to the We
 - When you dispatch a round-trip route, **it is your responsibility to bring the aircraft back to `OTHH`**.
 - If you are unable to complete the return leg, **please inform staff** right away so they can assign it to another pilot.
 
-#### 🎟️ **Tickets & Cookie Shop**
+#### 🎟️ **Christmas Tickets**
 - You earn **1 Ticket per passenger** you carry on passenger legs *(Leg 2 for East, Leg 1 for West)*.
-- Longer flights earn **higher-class tickets** worth more **Cookies** in the Christmas Shop:
-  - 🥇 **First Class** *(12+ hr flights)* → **1 Ticket = 3 Cookies** (`3:1`)
-  - 🥈 **Business Class** *(6 – 12 hr flights)* → **1 Ticket = 2 Cookies** (`2:1`)
-  - 🥉 **Economy Class** *(under 6 hr flights)* → **1 Ticket = 1 Cookie** (`1:1`)
+- Longer flights earn **higher-class tickets**:
+  - 🥇 **First Class** *(12+ hr flights)*
+  - 🥈 **Business Class** *(6 – 12 hr flights)*
+  - 🥉 **Economy Class** *(under 6 hr flights)*
 - Flying with a **Co-pilot**? Flight time and passenger tickets are split **50/50** between both of you!
 
 #### 🔘 **What Each Button Does**
 - **`🛫 Dispatch Flight`** — Book a 2-leg round trip from `OTHH` (pick your aircraft, East or West, destination, and optional co-pilot). Your flight links will be sent to your **DMs**.
 - **`📝 PIREPs`** — File your completed Christmas flight for approval (**3x** for active Lift pilots, **2x** for Non-Lift pilots).
-- **`🎟️ My Tickets`** — Check your First / Business / Economy ticket balances, total Cookie value, and the leaderboard.
+- **`🎟️ My Tickets`** — Check your First / Business / Economy ticket balances and the leaderboard.
 - **`📋 My Dispatches`** — View your active Christmas flights and check if their PIREPs are filed.
+- **`🍪 Exchange Tickets`** — Exchange your Christmas Tickets for Cookies to spend in the Christmas Shop.
 - **`📖 Guide`** — Opens this guide anytime!
 
 **NOTE:**
@@ -1327,6 +1328,153 @@ class CpscConfirmView(discord.ui.View):
         )
 
 
+class TicketExchangeModal(discord.ui.Modal):
+    def __init__(
+        self,
+        parent_view: "TicketExchangeView",
+        ticket_class: str,
+        class_label: str,
+        max_tickets: int,
+    ):
+        super().__init__(title=f"Exchange {class_label} Tickets")
+        self.parent_view = parent_view
+        self.ticket_class = ticket_class
+        self.class_label = class_label
+        self.max_tickets = max_tickets
+        self.amount_input = discord.ui.TextInput(
+            label=f"Tickets to exchange (max {max_tickets:,})",
+            placeholder=f"Enter 1–{max_tickets} or 'all'",
+            default=str(max_tickets),
+            required=True,
+            max_length=16,
+        )
+        self.add_item(self.amount_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        raw = str(self.amount_input.value or "").strip().lower()
+        if raw == "all":
+            qty = self.max_tickets
+        else:
+            try:
+                qty = int(raw)
+            except ValueError:
+                await interaction.response.send_message("❌ Please enter a valid whole number or `all`.", ephemeral=True)
+                return
+
+        if qty <= 0 or qty > self.max_tickets:
+            await interaction.response.send_message(
+                f"❌ Enter an amount between `1` and `{self.max_tickets:,}`.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        svc = self.parent_view.cog.bot.christmas_service
+        res = await svc.exchange_tickets_to_cookies(
+            int(self.parent_view.pilot["id"]),
+            qty,
+            ticket_class=self.ticket_class,
+        )
+        if not res.get("ok"):
+            await interaction.followup.send(f"❌ {res.get('error') or 'Exchange failed.'}", ephemeral=True)
+            return
+
+        await self.parent_view.cog.post_log_message(
+            f"🍪 **Ticket Exchange:** `{self.parent_view.pilot.get('callsign')}` exchanged "
+            f"**{res['tickets_exchanged']:,} {self.class_label}** → **+{res['cookies_awarded']:,} Cookies**"
+        )
+
+        refreshed = await self.parent_view.refresh_summary()
+        await interaction.edit_original_response(
+            content=(
+                f"✅ Exchanged **{res['tickets_exchanged']:,} {self.class_label} Tickets** → "
+                f"🍪 **+{res['cookies_awarded']:,} Cookies** added!\n"
+                f"**New Cookie Balance:** 🍪 **{refreshed['cookie_balance']:,} Cookies**"
+            ),
+            embed=refreshed["embed"],
+            view=self.parent_view,
+        )
+
+
+class TicketExchangeView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "ChristmasOperationsCog",
+        pilot: Dict[str, Any],
+        owner_discord_id: int,
+        balances: Dict[str, int],
+        cookie_balance: int,
+    ):
+        super().__init__(timeout=VIEW_TIMEOUT_SECONDS)
+        self.cog = cog
+        self.pilot = pilot
+        self.owner_discord_id = owner_discord_id
+        self.balances = balances
+        self.cookie_balance = cookie_balance
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        self.first_btn.disabled = int(self.balances.get("FIRST", 0)) <= 0
+        self.biz_btn.disabled = int(self.balances.get("BUSINESS", 0)) <= 0
+        self.eco_btn.disabled = int(self.balances.get("ECONOMY", 0)) <= 0
+
+    def build_embed(self) -> discord.Embed:
+        f_bal = int(self.balances.get("FIRST", 0))
+        b_bal = int(self.balances.get("BUSINESS", 0))
+        e_bal = int(self.balances.get("ECONOMY", 0))
+        return discord.Embed(
+            title=f"🍪 Ticket → Cookie Exchanger · {self.pilot.get('callsign')}",
+            description=(
+                "Select a ticket class below to exchange your Christmas Tickets into **Cookies** for the Shop:\n\n"
+                f"🥇 **First Class** *(3:1)*: **{f_bal:,}** Tickets\n"
+                f"🥈 **Business Class** *(2:1)*: **{b_bal:,}** Tickets\n"
+                f"🥉 **Economy Class** *(1:1)*: **{e_bal:,}** Tickets\n\n"
+                f"**Your Cookie Balance:** 🍪 **{self.cookie_balance:,} Cookies**"
+            ),
+            color=0x8A1538,
+        )
+
+    async def refresh_summary(self) -> Dict[str, Any]:
+        svc = self.cog.bot.christmas_service
+        pid = int(self.pilot["id"])
+        info = await svc.get_pilot_ticket_summary(pid)
+        cookie_bal = await self.cog.bot.event_transaction_model.get_strict_balance(
+            pid,
+            event_name=svc._event_name(),
+            currency_name=svc._cookie_currency(),
+        )
+        self.balances = {
+            "FIRST": int(info.get("first_balance") or 0),
+            "BUSINESS": int(info.get("business_balance") or 0),
+            "ECONOMY": int(info.get("economy_balance") or 0),
+        }
+        self.cookie_balance = int(cookie_bal or 0)
+        self._sync_buttons()
+        return {"cookie_balance": self.cookie_balance, "embed": self.build_embed()}
+
+    async def _open_modal(self, interaction: discord.Interaction, cls_key: str, label: str) -> None:
+        if interaction.user.id != self.owner_discord_id:
+            await interaction.response.send_message("Only the requesting pilot can use this exchanger.", ephemeral=True)
+            return
+        max_t = int(self.balances.get(cls_key, 0))
+        if max_t <= 0:
+            await interaction.response.send_message(f"You have no {label} Tickets to exchange.", ephemeral=True)
+            return
+        await interaction.response.send_modal(TicketExchangeModal(self, cls_key, label, max_t))
+
+    @discord.ui.button(label="🥇 Exchange First (3:1)", style=discord.ButtonStyle.primary)
+    async def first_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._open_modal(interaction, "FIRST", "First Class")
+
+    @discord.ui.button(label="🥈 Exchange Business (2:1)", style=discord.ButtonStyle.primary)
+    async def biz_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._open_modal(interaction, "BUSINESS", "Business Class")
+
+    @discord.ui.button(label="🥉 Exchange Economy (1:1)", style=discord.ButtonStyle.secondary)
+    async def eco_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._open_modal(interaction, "ECONOMY", "Economy Class")
+
+
 class ChristmasLiveBoardView(discord.ui.View):
     """Persistent Live Operations Board buttons."""
 
@@ -1383,10 +1531,21 @@ class ChristmasLiveBoardView(discord.ui.View):
         label="🗑️ Remove Dispatch",
         style=discord.ButtonStyle.danger,
         custom_id="xmas_board:remove_dispatch",
+        row=1,
     )
     async def remove_dispatch_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self.cog.handle_remove_dispatch_click(interaction)
+
+    @discord.ui.button(
+        label="🍪 Exchange Tickets",
+        style=discord.ButtonStyle.primary,
+        custom_id="xmas_board:exchange_tickets",
+        row=1,
+    )
+    async def exchange_tickets_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.cog.handle_exchange_tickets_click(interaction)
 
 
 class ChristmasOperationsCog(commands.Cog):
@@ -1454,9 +1613,7 @@ class ChristmasOperationsCog(commands.Cog):
                 leg_num = int(note["leg_number"])
                 tickets = int(note["tickets_earned"])
                 balance = int(note["new_balance"])
-                cookie_val = int(note.get("cookie_value") or balance)
                 cls_label = note.get("ticket_class_label") or "Economy Class"
-                rate_label = note.get("cookie_rate_label") or "1:1"
                 split_note = " *(50/50 dual-pilot split)*" if note.get("dual_pilot") else ""
 
                 files: List[discord.File] = []
@@ -1471,10 +1628,9 @@ class ChristmasOperationsCog(commands.Cog):
                     f"**Route:** `{note['origin_icao']}` ({note['origin_city']}) → "
                     f"`{note['destination_icao']}` ({note['destination_city']})\n"
                     f"**Flight:** `{note['flight_number']}` • **PIREP:** `#{note['pirep_id']}`\n"
-                    f"**Cabin Class:** **{cls_label}** (`{rate_label}` Cookie Rate)\n"
+                    f"**Cabin Class:** **{cls_label}**\n"
                     f"**Reward Credited:** **+{tickets:,} {cls_label} Tickets**{split_note}\n"
-                    f"**Total Balance:** **{balance:,} Tickets** (🍪 **{cookie_val:,} Cookies** value)\n\n"
-                    "*Can be exchanged for Cookies once the Christmas Shop deploys!*"
+                    f"**Total Balance:** **{balance:,} Tickets**"
                 )
 
                 await user.send(
@@ -1559,10 +1715,10 @@ class ChristmasOperationsCog(commands.Cog):
         lift_lbl = self.bot.christmas_service.get_christmas_multiplier(has_active_lift=True)["multiplier_label"]
         non_lift_lbl = self.bot.christmas_service.get_christmas_multiplier(has_active_lift=False)["multiplier_label"]
         embed.add_field(
-            name="🎟️ Rewards & Cookie Rates",
+            name="🎟️ Ticket Rewards",
             value=(
                 f"**1 PAX = {ticket_rate:,} {ticket_unit}** ({lift_lbl} Lift / {non_lift_lbl} Non-Lift) • "
-                "🍪 **3:1** First *(12h+)* • **2:1** Business *(6–12h)* • **1:1** Economy *(<6h)*"
+                "🥇 **First** *(12h+)* • 🥈 **Business** *(6–12h)* • 🥉 **Economy** *(<6h)*"
             ),
             inline=False,
         )
@@ -1786,9 +1942,8 @@ class ChristmasOperationsCog(commands.Cog):
             info = await self.bot.christmas_service.get_pilot_ticket_summary(int(pilot["id"]))
             lb_lines = []
             for i, r in enumerate(info["top_holders"], 1):
-                c_val = int(r.get("cookie_value") if r.get("cookie_value") is not None else r.get("total_balance", 0))
                 t_val = int(r.get("total_tickets") if r.get("total_tickets") is not None else r.get("total_balance", 0))
-                lb_lines.append(f"`#{i}` **{r['callsign']}** — 🍪 **{c_val:,}** (`{t_val:,} Tickets`)")
+                lb_lines.append(f"`#{i}` **{r['callsign']}** — **{t_val:,} Tickets**")
             if not lb_lines:
                 lb_lines = ["No Tickets earned yet."]
 
@@ -1800,15 +1955,14 @@ class ChristmasOperationsCog(commands.Cog):
             first_b = int(info.get("first_balance") or 0)
             biz_b = int(info.get("business_balance") or 0)
             eco_b = int(info.get("economy_balance") or 0)
-            cookie_val = int(info.get("cookie_value") or 0)
 
             embed = discord.Embed(
                 title=f"🎟️ ChristmasTickets · {pilot.get('callsign')}",
                 description=(
-                    f"🥇 **First Class** *(12h+ · 3:1)*: **{first_b:,}** Tickets\n"
-                    f"🥈 **Business Class** *(6–12h · 2:1)*: **{biz_b:,}** Tickets\n"
-                    f"🥉 **Economy Class** *(<6h · 1:1)*: **{eco_b:,}** Tickets\n\n"
-                    f"**Total Tickets:** **{info['balance']:,}** • **Cookie Value:** 🍪 **{cookie_val:,} Cookies**"
+                    f"🥇 **First Class** *(12h+)*: **{first_b:,}** Tickets\n"
+                    f"🥈 **Business Class** *(6–12h)*: **{biz_b:,}** Tickets\n"
+                    f"🥉 **Economy Class** *(<6h)*: **{eco_b:,}** Tickets\n\n"
+                    f"**Total Tickets:** **{info['balance']:,}**"
                 ),
                 color=0x8A1538,
             )
@@ -1819,6 +1973,35 @@ class ChristmasOperationsCog(commands.Cog):
             log.exception("Failed handling Christmas my-tickets button for Discord user %s", interaction.user.id)
             await interaction.followup.send(
                 f"❌ Could not load ChristmasTickets right now: {exc}",
+                ephemeral=True,
+            )
+
+    async def handle_exchange_tickets_click(self, interaction: discord.Interaction) -> None:
+        try:
+            svc = self.bot.christmas_service
+            pilot, error = await svc.resolve_pilot_by_discord_id(interaction.user.id)
+            if error or not pilot:
+                await interaction.followup.send(f"❌ {error}", ephemeral=True)
+                return
+
+            pid = int(pilot["id"])
+            info = await svc.get_pilot_ticket_summary(pid)
+            cookie_bal = await self.bot.event_transaction_model.get_strict_balance(
+                pid,
+                event_name=svc._event_name(),
+                currency_name=svc._cookie_currency(),
+            )
+            balances = {
+                "FIRST": int(info.get("first_balance") or 0),
+                "BUSINESS": int(info.get("business_balance") or 0),
+                "ECONOMY": int(info.get("economy_balance") or 0),
+            }
+            view = TicketExchangeView(self, pilot, interaction.user.id, balances, int(cookie_bal or 0))
+            await interaction.followup.send(embed=view.build_embed(), view=view, ephemeral=True)
+        except Exception as exc:
+            log.exception("Failed handling Christmas exchange-tickets button for Discord user %s", interaction.user.id)
+            await interaction.followup.send(
+                f"❌ Could not open Ticket Exchanger right now: {exc}",
                 ephemeral=True,
             )
 
