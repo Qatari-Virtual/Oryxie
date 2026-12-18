@@ -108,15 +108,62 @@ class ConfirmView(discord.ui.View):
             if not item or item['stock'] == 0 or item['shop_name'] != self.shop_name:
                 return await interaction.followup.send("Sorry, this item is not available!", ephemeral=True)
 
-            balance = await self.cog.bot.event_transaction_model.get_balance(pilot_id)
+            is_xmas_2026 = (
+                "2026" in str(self.shop_name or "").lower()
+                or ("christmas" in str(self.shop_name or "").lower() and "2025" not in str(self.shop_name or "").lower())
+            )
+            xmas_svc = getattr(self.cog.bot, "christmas_service", None)
+            xmas_event_name = xmas_svc._event_name() if xmas_svc is not None else "christmas_2026_live"
+
+            if "christmas flyer" in str(item.get("name") or "").lower():
+                xmas_model = getattr(self.cog.bot, "christmas_model", None)
+                if xmas_model is not None and hasattr(xmas_model, "has_pilot_flown_christmas"):
+                    has_flown = await xmas_model.has_pilot_flown_christmas(pilot_id)
+                    if not has_flown:
+                        return await interaction.followup.send(
+                            "❌ You must complete at least **1 Christmas Operations flight (or co-pilot flight)** "
+                            "to purchase the **Christmas Flyer Role**!",
+                            ephemeral=True,
+                        )
+
+            et_model = self.cog.bot.event_transaction_model
+            if is_xmas_2026:
+                balance = await et_model.get_strict_balance(
+                    pilot_id,
+                    event_name=xmas_event_name,
+                    currency_name="Cookies",
+                )
+            else:
+                balance = await et_model.get_balance(pilot_id)
+
             if balance < item['price']:
                 return await interaction.followup.send(f"You don't have enough Cookies! You need {item['price']}, but you only have {balance}.", ephemeral=True)
 
-            if not await self.cog.bot.event_transaction_model.add_transaction(pilot_id, -item['price'], f"Shop Purchase: {item['name']}"):
+            if is_xmas_2026:
+                deducted = await et_model.add_strict_transaction(
+                    pilot_id,
+                    -item['price'],
+                    f"Shop Purchase: {item['name']}",
+                    event_name=xmas_event_name,
+                    currency_name="Cookies",
+                )
+            else:
+                deducted = await et_model.add_transaction(pilot_id, -item['price'], f"Shop Purchase: {item['name']}")
+
+            if not deducted:
                 return await interaction.followup.send("Transaction failed. Please try again.", ephemeral=True)
             
             if item['stock'] != -1 and not await self.cog.shop_model.decrease_item_stock(self.item_id):
-                await self.cog.bot.event_transaction_model.add_transaction(pilot_id, item['price'], f"Shop Refund: {item['name']} (sold out)")
+                if is_xmas_2026:
+                    await et_model.add_strict_transaction(
+                        pilot_id,
+                        item['price'],
+                        f"Shop Refund: {item['name']} (sold out)",
+                        event_name=xmas_event_name,
+                        currency_name="Cookies",
+                    )
+                else:
+                    await et_model.add_transaction(pilot_id, item['price'], f"Shop Refund: {item['name']} (sold out)")
                 return await interaction.followup.send("Item sold out during purchase. Your cookies have been refunded.", ephemeral=True)
 
             await self.cog.log_to_thread(interaction.guild, interaction.user, item)

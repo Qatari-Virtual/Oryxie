@@ -474,6 +474,22 @@ class ChristmasModel:
         ) or {}
         return int(row.get("active_count") or 0)
 
+    async def has_pilot_flown_christmas(self, pilot_id: int) -> bool:
+        """Return True if pilot has at least 1 flown/credited Christmas flight or co-pilot flight."""
+        row = await self.db.fetch_one(
+            """
+            SELECT 1 AS flown
+            FROM christmas_dispatches
+            WHERE event_name = %s
+              AND (pilot_id = %s OR copilot_id = %s)
+              AND status != 'CANCELLED'
+              AND (pax_credited = 1 OR pirep_id IS NOT NULL)
+            LIMIT 1
+            """,
+            (self.event_name, int(pilot_id), int(pilot_id)),
+        )
+        return row is not None
+
     async def get_active_dispatches_for_pilot(self, pilot_id: int) -> List[Dict[str, Any]]:
         """Fetch active DISPATCHED/OPEN legs assigned to a pilot or co-pilot."""
         query = (
