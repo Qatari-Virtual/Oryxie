@@ -794,44 +794,52 @@ class OpenReturnSelectView(discord.ui.View):
             return
 
         await interaction.response.defer(ephemeral=True)
-        sched_id = interaction.data["values"][0]
-        res = await self.cog.bot.christmas_service.claim_open_return_leg(self.pilot, sched_id)
-        if not res.get("ok"):
-            await interaction.edit_original_response(content=f"❌ {res.get('error')}", embed=None, view=None)
-            return
-
-        leg = res["leg"]
-        dm_body = _build_christmas_return_dm(res, self.pilot)
-        dm_sent = False
         try:
-            await _send_dm_chunks(interaction.user, dm_body, suppress_embeds=True)
-            dm_sent = True
-        except (discord.Forbidden, discord.HTTPException):
-            log.warning("Could not send Christmas return leg DM to pilot %s", interaction.user.id)
+            sched_id = interaction.data["values"][0]
+            res = await self.cog.bot.christmas_service.claim_open_return_leg(self.pilot, sched_id)
+            if not res.get("ok"):
+                await interaction.edit_original_response(content=f"❌ {res.get('error')}", embed=None, view=None)
+                return
 
-        dm_note = (
-            "Dispatch briefing, SimBrief, and FlightAware links have been sent to your **DMs**."
-            if dm_sent
-            else "⚠️ Could not send your dispatch briefing via DM (your DMs appear to be closed). Please enable direct messages."
-        )
-        embed = discord.Embed(
-            title=f"🔄 Return Leg Claimed · {leg['dispatch_code']}",
-            description=(
-                f"**Airframe:** `{leg['registration']}`\n"
-                f"**Route:** `{leg['origin_icao']} → {leg['destination_icao']}` (Leg 2)\n"
-                f"**Payload:** **{int(leg.get('allocated_pax') or 0):,} PAX** · **{res['ticket_reward']:,} Tickets** on approval\n\n"
-                f"{dm_note}\n"
-                "Click **`📝 PIREPs`** on the Live Board after landing — your **Reward Ticket & ChristmasTickets** will arrive via DM upon approval!"
-            ),
-            color=0x2ECC71,
-        )
+            leg = res["leg"]
+            dm_body = _build_christmas_return_dm(res, self.pilot)
+            dm_sent = False
+            try:
+                await _send_dm_chunks(interaction.user, dm_body, suppress_embeds=True)
+                dm_sent = True
+            except (discord.Forbidden, discord.HTTPException):
+                log.warning("Could not send Christmas return leg DM to pilot %s", interaction.user.id)
 
-        await interaction.edit_original_response(content=None, embed=embed, view=None)
-        await self.cog.post_log_message(
-            f"🔄 **Open Return Leg Claimed:** `{leg['dispatch_code']}` Leg 2 by `{self.pilot.get('callsign')}` "
-            f"(`{leg['registration']}` {leg['origin_icao']} → {leg['destination_icao']})"
-        )
-        await self.cog.refresh_live_board()
+            dm_note = (
+                "Dispatch briefing, SimBrief, and FlightAware links have been sent to your **DMs**."
+                if dm_sent
+                else "⚠️ Could not send your dispatch briefing via DM (your DMs appear to be closed). Please enable direct messages."
+            )
+            embed = discord.Embed(
+                title=f"🔄 Return Leg Claimed · {leg['dispatch_code']}",
+                description=(
+                    f"**Airframe:** `{leg['registration']}`\n"
+                    f"**Route:** `{leg['origin_icao']} → {leg['destination_icao']}` (Leg 2)\n"
+                    f"**Payload:** **{int(leg.get('allocated_pax') or 0):,} PAX** · **{res['ticket_reward']:,} Tickets** on approval\n\n"
+                    f"{dm_note}\n"
+                    "Click **`📝 PIREPs`** on the Live Board after landing — your **Reward Ticket & ChristmasTickets** will arrive via DM upon approval!"
+                ),
+                color=0x2ECC71,
+            )
+
+            await interaction.edit_original_response(content=None, embed=embed, view=None)
+            await self.cog.post_log_message(
+                f"🔄 **Open Return Leg Claimed:** `{leg['dispatch_code']}` Leg 2 by `{self.pilot.get('callsign')}` "
+                f"(`{leg['registration']}` {leg['origin_icao']} → {leg['destination_icao']})"
+            )
+            await self.cog.refresh_live_board()
+        except Exception as exc:
+            log.exception("Failed claiming open return leg for Discord user %s", interaction.user.id)
+            await interaction.edit_original_response(
+                content=f"❌ Could not claim return leg right now: {exc}",
+                embed=None,
+                view=None,
+            )
 
 
 class RemoveDispatchSelectView(discord.ui.View):

@@ -1789,6 +1789,8 @@ class ChristmasService:
 
         pilot_id = int(pilot["id"])
         pilot_if_id = str(pilot.get("ifuserid") or "").strip()
+        if not pilot_if_id:
+            return {"ok": False, "error": "Your Infinite Flight User ID is not linked."}
         pilot_callsign = str(pilot.get("callsign") or "PILOT")
         max_dispatches = int(self.load_config().get("max_active_dispatches_per_pilot") or 2)
 
@@ -1804,13 +1806,26 @@ class ChristmasService:
                 return {"ok": False, "error": "That open return leg is no longer available."}
 
             oryxgate = getattr(self.bot, "oryxgate_manager", None)
+            reg_target = str(leg["registration"] or "").strip()
+            claimed_via_oryxgate = False
+
             if oryxgate is not None and getattr(oryxgate, "is_configured", False):
-                reg_target = str(leg["registration"] or "").strip()
-                await oryxgate.claim_aircraft(
-                    reg_target,
-                    pilot_if_id,
-                    schedule_id=str(schedule_id),
-                )
+                try:
+                    await oryxgate.claim_aircraft(
+                        reg_target,
+                        pilot_if_id,
+                        schedule_id=str(schedule_id),
+                    )
+                    claimed_via_oryxgate = True
+                except Exception as exc:
+                    log.warning(
+                        "OryxGate claim_aircraft failed for %s (schedule %s), falling back to IF Live: %s",
+                        reg_target,
+                        schedule_id,
+                        exc,
+                    )
+
+            if claimed_via_oryxgate:
                 claimed = await self.bot.christmas_model.claim_open_leg(schedule_id, pilot_id)
                 if not claimed:
                     try:
@@ -1824,19 +1839,23 @@ class ChristmasService:
                         log.warning("Rollback release_aircraft failed for open leg %s", schedule_id)
                     return {"ok": False, "error": "That open return leg was claimed by someone else."}
             else:
-                async with await manager.get_client(self.TOKEN_OWNER_ID) as client:
-                    await client.assign_crew(
-                        str(schedule_id),
-                        pilot_if_id,
-                        int(PersistentFlightCrewMemberRole.CAPTAIN),
-                    )
-                    claimed = await self.bot.christmas_model.claim_open_leg(schedule_id, pilot_id)
-                    if not claimed:
-                        try:
-                            await client.remove_crew(str(schedule_id), pilot_if_id)
-                        except Exception:
-                            log.warning("Rollback remove_crew failed for open leg %s", schedule_id)
-                        return {"ok": False, "error": "That open return leg was claimed by someone else."}
+                try:
+                    async with await manager.get_client(self.TOKEN_OWNER_ID) as client:
+                        await client.assign_crew(
+                            str(schedule_id),
+                            pilot_if_id,
+                            int(PersistentFlightCrewMemberRole.CAPTAIN),
+                        )
+                        claimed = await self.bot.christmas_model.claim_open_leg(schedule_id, pilot_id)
+                        if not claimed:
+                            try:
+                                await client.remove_crew(str(schedule_id), pilot_if_id)
+                            except Exception:
+                                log.warning("Rollback remove_crew failed for open leg %s", schedule_id)
+                            return {"ok": False, "error": "That open return leg was claimed by someone else."}
+                except Exception as exc:
+                    log.exception("Failed assigning crew for open return leg %s", schedule_id)
+                    return {"ok": False, "error": f"Could not assign crew on Infinite Flight Live: {exc}"}
 
         cfg = self.load_config()
         origin = str(leg["origin_icao"]).upper()
