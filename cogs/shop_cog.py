@@ -4,6 +4,12 @@ from discord.ext import commands
 import asyncio
 from database.shop_model import ShopModel
 
+
+def is_christmas_2026_shop(shop_name: str) -> bool:
+    """Return True when the shop belongs to Christmas Operations 2026."""
+    name = str(shop_name or "").lower()
+    return "2026" in name or ("christmas" in name and "2025" not in name)
+
 class ItemSelect(discord.ui.Select):
     def __init__(self, cog, items, shop_name):
         options = [discord.SelectOption(label=item['name'][:100], value=str(item['id']), description=f"Cost: {item['price']} Cookies"[:100]) 
@@ -108,10 +114,7 @@ class ConfirmView(discord.ui.View):
             if not item or item['stock'] == 0 or item['shop_name'] != self.shop_name:
                 return await interaction.followup.send("Sorry, this item is not available!", ephemeral=True)
 
-            is_xmas_2026 = (
-                "2026" in str(self.shop_name or "").lower()
-                or ("christmas" in str(self.shop_name or "").lower() and "2025" not in str(self.shop_name or "").lower())
-            )
+            is_xmas_2026 = is_christmas_2026_shop(self.shop_name)
             xmas_svc = getattr(self.cog.bot, "christmas_service", None)
             xmas_event_name = xmas_svc._event_name() if xmas_svc is not None else "christmas_2026_live"
 
@@ -180,6 +183,8 @@ class ShopView(discord.ui.View):
     def __init__(self, cog, shop_name):
         super().__init__(timeout=None)
         self.cog, self.shop_name = cog, shop_name
+        if not is_christmas_2026_shop(shop_name):
+            self.remove_item(self.exchange_tickets_button)
 
     @discord.ui.button(label="🛒 Buy Item", style=discord.ButtonStyle.success, custom_id="shop_buy")
     async def buy_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -214,6 +219,11 @@ class ShopView(discord.ui.View):
         view = discord.ui.View(timeout=180)
         view.add_item(ManagementSelect(self.cog, self.shop_name))
         await interaction.response.send_message("Choose a management action:", view=view, ephemeral=True)
+
+    @discord.ui.button(label="🍪 Exchange Tickets", style=discord.ButtonStyle.primary, custom_id="shop_exchange_tickets")
+    async def exchange_tickets_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.cog.handle_exchange_tickets_click(interaction, self.shop_name)
 
 class ShopModal(discord.ui.Modal):
     def __init__(self, cog, shop_data=None):
@@ -378,16 +388,89 @@ class ShopCog(commands.Cog, name="Shop"):
             print(f"Failed to refresh shop embed: {e}")
         return False
 
+    async def _get_shop_thread(self, guild: discord.Guild, shop_name: str):
+        if not guild:
+            return None
+        shop = await self.shop_model.get_shop(shop_name)
+        if not shop or not shop.get("thread_id"):
+            return None
+        thread_id = int(shop["thread_id"])
+        thread = guild.get_thread(thread_id)
+        if thread is None:
+            try:
+                thread = await guild.fetch_channel(thread_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return None
+        return thread
+
     async def log_to_thread(self, guild: discord.Guild, user: discord.User, item: dict):
-        shop = await self.shop_model.get_shop(item['shop_name'])
-        if not shop or not shop['thread_id']:
-            return
         try:
-            thread = guild.get_thread(shop['thread_id'])
+            thread = await self._get_shop_thread(guild, item['shop_name'])
             if thread:
                 await thread.send(f"**New Purchase!** {user.mention} just bought **{item['name']}**.")
-        except (discord.NotFound, discord.Forbidden):
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             pass
+
+    async def log_exchange_to_thread(
+        self,
+        guild: discord.Guild,
+        user: discord.User,
+        shop_name: str,
+        pilot: dict,
+        class_label: str,
+        tickets_exchanged: int,
+        cookies_awarded: int,
+    ):
+        """Log ticket-to-cookie exchanges to the shop's purchase log thread."""
+        try:
+            thread = await self._get_shop_thread(guild, shop_name)
+            if thread:
+                await thread.send(
+                    f"🍪 **Ticket Exchange!** {user.mention} (`{pilot.get('callsign')}`) exchanged "
+                    f"**{tickets_exchanged:,} {class_label} Tickets** → **+{cookies_awarded:,} Cookies**."
+                )
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+
+    async def handle_exchange_tickets_click(self, interaction: discord.Interaction, shop_name: str):
+        """Open the Christmas Ticket -> Cookie Exchanger from the Shop."""
+        try:
+            from cogs.christmas_operations import TicketExchangeView
+
+            svc = getattr(self.bot, "christmas_service", None)
+            if svc is None:
+                return await interaction.followup.send("❌ Christmas Operations service is unavailable.", ephemeral=True)
+
+            pilot, error = await svc.resolve_pilot_by_discord_id(interaction.user.id)
+            if error or not pilot:
+                return await interaction.followup.send(f"❌ {error}", ephemeral=True)
+
+            pid = int(pilot["id"])
+            info = await svc.get_pilot_ticket_summary(pid)
+            cookie_bal = await self.bot.event_transaction_model.get_strict_balance(
+                pid,
+                event_name=svc._event_name(),
+                currency_name=svc._cookie_currency(),
+            )
+            balances = {
+                "FIRST": int(info.get("first_balance") or 0),
+                "BUSINESS": int(info.get("business_balance") or 0),
+                "ECONOMY": int(info.get("economy_balance") or 0),
+            }
+            view = TicketExchangeView(
+                self.bot,
+                pilot,
+                interaction.user.id,
+                balances,
+                int(cookie_bal or 0),
+                xmas_cog=self.bot.get_cog("ChristmasOperationsCog"),
+                shop_cog=self,
+                shop_name=shop_name,
+            )
+            await interaction.followup.send(embed=view.build_embed(), view=view, ephemeral=True)
+        except Exception as exc:
+            print(f"Shop exchange tickets error: {exc}")
+            await interaction.followup.send(f"❌ Could not open Ticket Exchanger right now: {exc}", ephemeral=True)
 
     async def shop_autocomplete(self, interaction: discord.Interaction, current: str):
         shops = await self.shop_model.get_all_shops()
