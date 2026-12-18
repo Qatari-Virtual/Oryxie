@@ -96,19 +96,19 @@ This Christmas, **{target_pax:,} passengers** are travelling home from the East 
 - Need to cancel before takeoff? Use **`🗑️ Remove Dispatch`** to cancel a pre-takeoff dispatch (returning PAX to the pool) or unassign yourself from a claimed Leg 2 return flight.
 - If a Leg 2 return flight becomes **OPEN**, any eligible pilot can pick it up using **`🔄 Claim Open Return Leg`** to bring the aircraft back to `{hub}`.
 
-#### 🎟️ **Tickets & Cookie Shop**
+#### 🎟️ **Christmas Tickets**
 - You earn **{ticket_rate:,} {ticket_unit} per passenger** you carry on passenger legs *(Leg 2 for East, Leg 1 for West)*.
-- Longer flights earn **higher-class tickets** worth more **Cookies** in the Christmas Shop:
-  - 🥇 **First Class** *(12+ hr flights)* → **1 Ticket = 3 Cookies** (`3:1`)
-  - 🥈 **Business Class** *(6 – 12 hr flights)* → **1 Ticket = 2 Cookies** (`2:1`)
-  - 🥉 **Economy Class** *(under 6 hr flights)* → **1 Ticket = 1 Cookie** (`1:1`)
+- Longer flights earn **higher-class tickets**:
+  - 🥇 **First Class** *(12+ hr flights)*
+  - 🥈 **Business Class** *(6 – 12 hr flights)*
+  - 🥉 **Economy Class** *(under 6 hr flights)*
 - Flying with a **Co-pilot**? Flight time and passenger tickets are split **50/50** between both of you!
 
 #### 🔘 **What Each Button Does**
 - **`🛫 Dispatch Flight`** — Book a 2-leg round trip from `{hub}` (pick your aircraft, East or West, destination, and optional co-pilot). Your flight links will be sent to your **DMs**.
 - **`🔄 Claim Open Return Leg`** — Claim an **OPEN** Leg 2 return flight back to `{hub}` from another pilot's dispatch.
 - **`📝 PIREPs`** — File your completed Christmas flight for approval (**{lift_lbl}** for active Lift pilots, **{non_lift_lbl}** for Non-Lift pilots).
-- **`🎟️ My Tickets`** — Check your First / Business / Economy ticket balances, total Cookie value, and the leaderboard.
+- **`🎟️ My Tickets`** — Check your First / Business / Economy ticket balances and the leaderboard.
 - **`📋 My Dispatches`** — View your active Christmas flights and check if their PIREPs are filed.
 - **`🍪 Exchange Tickets`** — Exchange your Christmas Tickets for Cookies to spend in the Christmas Shop.
 - **`🗑️ Remove Dispatch`** — Cancel your pre-takeoff dispatch or unassign a claimed Leg 2 return leg before takeoff.
