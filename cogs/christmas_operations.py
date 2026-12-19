@@ -1394,7 +1394,7 @@ class TicketExchangeModal(discord.ui.Modal):
             )
             return
 
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         svc = self.parent_view.bot.christmas_service
         res = await svc.exchange_tickets_to_cookies(
             int(self.parent_view.pilot["id"]),
@@ -1405,33 +1405,39 @@ class TicketExchangeModal(discord.ui.Modal):
             await interaction.followup.send(f"❌ {res.get('error') or 'Exchange failed.'}", ephemeral=True)
             return
 
-        xmas_cog = self.parent_view.xmas_cog or self.parent_view.bot.get_cog("ChristmasOperationsCog")
-        if xmas_cog is not None:
-            await xmas_cog.post_log_message(
-                f"🍪 **Ticket Exchange:** `{self.parent_view.pilot.get('callsign')}` exchanged "
-                f"**{res['tickets_exchanged']:,} {self.class_label}** → **+{res['cookies_awarded']:,} Cookies**"
-            )
+        try:
+            xmas_cog = self.parent_view.xmas_cog or self.parent_view.bot.get_cog("ChristmasOperationsCog")
+            if xmas_cog is not None:
+                await xmas_cog.post_log_message(
+                    f"🍪 **Ticket Exchange:** `{self.parent_view.pilot.get('callsign')}` exchanged "
+                    f"**{res['tickets_exchanged']:,} {self.class_label}** → **+{res['cookies_awarded']:,} Cookies**"
+                )
+        except Exception:
+            log.exception("Failed posting Ticket Exchange to Christmas log channel")
 
-        if self.parent_view.shop_cog is not None and self.parent_view.shop_name:
-            await self.parent_view.shop_cog.log_exchange_to_thread(
-                interaction.guild,
-                interaction.user,
-                self.parent_view.shop_name,
-                self.parent_view.pilot,
-                self.class_label,
-                res["tickets_exchanged"],
-                res["cookies_awarded"],
-            )
+        try:
+            if self.parent_view.shop_cog is not None and self.parent_view.shop_name:
+                await self.parent_view.shop_cog.log_exchange_to_thread(
+                    interaction.guild,
+                    interaction.user,
+                    self.parent_view.shop_name,
+                    self.parent_view.pilot,
+                    self.class_label,
+                    res["tickets_exchanged"],
+                    res["cookies_awarded"],
+                )
+        except Exception:
+            log.exception("Failed posting Ticket Exchange to Shop log thread")
 
         refreshed = await self.parent_view.refresh_summary()
-        await interaction.edit_original_response(
+        await interaction.followup.send(
             content=(
-                f"✅ Exchanged **{res['tickets_exchanged']:,} {self.class_label} Tickets** → "
+                f"✅ **Exchange Successful!** Exchanged **{res['tickets_exchanged']:,} {self.class_label} Tickets** → "
                 f"🍪 **+{res['cookies_awarded']:,} Cookies** added!\n"
                 f"**New Cookie Balance:** 🍪 **{refreshed['cookie_balance']:,} Cookies**"
             ),
             embed=refreshed["embed"],
-            view=self.parent_view,
+            ephemeral=True,
         )
 
 

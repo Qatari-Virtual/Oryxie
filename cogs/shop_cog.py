@@ -197,8 +197,14 @@ class ConfirmView(discord.ui.View):
                     await et_model.add_transaction(pilot_id, item['price'], f"Shop Refund: {item['name']} (sold out)")
                 return await interaction.followup.send("Item sold out during purchase. Your cookies have been refunded.", ephemeral=True)
 
-            await self.cog.log_to_thread(interaction.guild, interaction.user, item)
-            await self.cog.refresh_shop_embed(interaction.guild, item['shop_name'])
+            try:
+                await self.cog.log_to_thread(interaction.guild, interaction.user, item)
+            except Exception as e:
+                print(f"Shop purchase log error: {e}")
+            try:
+                await self.cog.refresh_shop_embed(interaction.guild, item['shop_name'])
+            except Exception as e:
+                print(f"Shop refresh error: {e}")
             await interaction.followup.send(f"✅ Purchase successful! You bought **{item['name']}**.", ephemeral=True)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger)
@@ -445,16 +451,14 @@ class ShopCog(commands.Cog, name="Shop"):
         return False
 
     async def _get_shop_thread(self, guild: discord.Guild, shop_name: str):
-        if not guild:
-            return None
         shop = await self.shop_model.get_shop(shop_name)
         if not shop or not shop.get("thread_id"):
             return None
         thread_id = int(shop["thread_id"])
-        thread = guild.get_thread(thread_id)
+        thread = guild.get_thread(thread_id) if guild else self.bot.get_channel(thread_id)
         if thread is None:
             try:
-                thread = await guild.fetch_channel(thread_id)
+                thread = await (guild.fetch_channel(thread_id) if guild else self.bot.fetch_channel(thread_id))
             except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
                 print(f"Failed to fetch shop log thread {thread_id}: {e}")
                 return None

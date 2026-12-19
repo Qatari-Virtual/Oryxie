@@ -262,6 +262,7 @@ class MyBot(commands.Bot):
             "cogs.event_management",
             "cogs.featured_routes",
             "cogs.oryxgate_test_cog",
+            "cogs.talk_cog",
         )
         loaded_extensions = []
         for extension in extensions:
