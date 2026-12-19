@@ -288,6 +288,19 @@ class StoppedFlightModel:
                 (registration, str(aircraft_id)),
             )
 
+    async def sync_aircraft_route_availability(
+        self,
+        aircraft_rows: list[tuple[str, str]],
+        active_aircraft_ids: set[str],
+    ) -> None:
+        """Sync route availability state for all fleet aircraft in one pass."""
+        for aircraft_id, registration in aircraft_rows:
+            await self.sync_route_availability(
+                aircraft_id,
+                registration,
+                str(aircraft_id) in active_aircraft_ids,
+            )
+
     async def list_pending_route_exhaustion_alerts(self) -> list[dict]:
         return await self.db.fetch_all(
             """

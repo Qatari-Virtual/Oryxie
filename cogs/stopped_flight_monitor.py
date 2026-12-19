@@ -34,6 +34,11 @@ ROUTE_EXHAUSTION_CHANNEL_ID = int(
     or "0"
 )
 ROUTE_EXHAUSTION_ROLE_ID = int(os.getenv("ROUTE_EXHAUSTION_ROLE_ID", "0") or 0)
+STATUS_LOG_CHANNEL_ID = int(
+    os.getenv("AIRCRAFT_STATUS_LOG_CHANNEL_ID")
+    or os.getenv("FLIGHT_TRACKER_CHANNEL_ID")
+    or "0"
+)
 IN_FLIGHT_SCHEDULE_STATUS = 6
 DEMAND_HISTORY_DAYS = 7
 MAX_DEMAND_COUNT_BEFORE_CAPPING = 11
@@ -124,6 +129,73 @@ def _schedule_status_int(schedule: Any) -> Optional[int]:
         return None
 
 
+def _derive_fleet_status_text(ac: Any, schedules: list[Any]) -> str:
+    """Derive a concise status string for fleet status logging from OryxGate data."""
+    state_str = str(_get(ac, "status") or _get(ac, "state") or "").strip().upper()
+    active_sched = _get(ac, "active_schedule")
+    if not isinstance(active_sched, dict):
+        active_sched = next(
+            (s for s in schedules if _schedule_status_int(s) not in (9, 11, None)),
+            None,
+        )
+
+    if state_str == "STOPPED":
+        return "STOPPED IN AIR"
+    if state_str == "IN_FLIGHT" or bool(_get(ac, "is_actively_flying")):
+        return "ENROUTE"
+
+    # Grounded / parked / arrived
+    arrived = [s for s in schedules if _schedule_status_int(s) == 11]
+    if arrived:
+        latest_arr = max(
+            arrived,
+            key=lambda s: (
+                str(_get(s, "actual_arrival_utc") or _get(s, "created_at") or ""),
+                int(_get(s, "sequence", 0) or 0) if str(_get(s, "sequence", "")).isdigit() else 0,
+            ),
+        )
+        dest = str(_get(latest_arr, "destination_icao") or "").strip().upper()
+        if dest:
+            return f"PARKED AT {dest}"
+
+    if isinstance(active_sched, dict):
+        orig = str(_get(active_sched, "origin_icao") or "").strip().upper()
+        if orig:
+            return f"PARKED AT {orig}"
+
+    airport = str(_get(ac, "airport_icao") or _get(ac, "nearest_airport") or "").strip().upper()
+    return f"PARKED AT {airport}" if airport else "PARKED"
+
+
+def _format_fleet_log_line(
+    registration: str,
+    status_text: str,
+    schedule: Any,
+    callsign: Optional[str],
+) -> str:
+    """Format a fleet log line using only the pilot callsign (no Discord mentions)."""
+    status_word, _, location = status_text.partition(" ")
+    if status_word == "ENROUTE":
+        description = "Enroute"
+    elif status_word == "PARKED":
+        airport = location[3:].strip() if location.upper().startswith("AT ") else location.strip()
+        description = f"Parked at {airport}" if airport else "Parked"
+    elif status_text.startswith("STOPPED IN AIR"):
+        description = "Stopped in air"
+    else:
+        description = status_text.title()
+
+    origin = str(_get(schedule, "origin_icao") or "").strip().upper() if schedule else ""
+    destination = str(_get(schedule, "destination_icao") or "").strip().upper() if schedule else ""
+    if origin and destination:
+        description += f", Route: {origin} -> {destination}"
+
+    if callsign:
+        description += f" by {callsign}"
+
+    return f"**{registration}** — {description}"
+
+
 class StoppedFlightMonitor(commands.Cog):
     """Manual stopped-flight announcement & crash-safe Claim-on-Click recovery."""
 
@@ -137,7 +209,7 @@ class StoppedFlightMonitor(commands.Cog):
 
     @tasks.loop(minutes=5)
     async def route_exhaustion_loop(self):
-        if not ROUTE_EXHAUSTION_CHANNEL_ID:
+        if not ROUTE_EXHAUSTION_CHANNEL_ID and not STATUS_LOG_CHANNEL_ID:
             return
 
         oryxgate = getattr(self.bot, "oryxgate_manager", None)
@@ -178,6 +250,12 @@ class StoppedFlightMonitor(commands.Cog):
                 status_int = _schedule_status_int(s)
                 if status_int not in (9, 11):
                     active_aircraft_ids.add(aid)
+
+            if STATUS_LOG_CHANNEL_ID:
+                await self._sync_fleet_status_logs(model, fleet_by_id, schedules_by_aircraft)
+
+            if not ROUTE_EXHAUSTION_CHANNEL_ID:
+                return
 
             await model.sync_aircraft_route_availability(aircraft_rows, active_aircraft_ids)
             pending = await model.list_pending_route_exhaustion_alerts()
@@ -245,6 +323,87 @@ class StoppedFlightMonitor(commands.Cog):
                     log.exception("Could not post route exhaustion alert for aircraft %s", aid)
         except Exception:
             log.exception("Route exhaustion check failed.")
+
+    async def _sync_fleet_status_logs(
+        self,
+        model: Any,
+        fleet_by_id: dict[str, Any],
+        schedules_by_aircraft: dict[str, list[Any]],
+    ) -> None:
+        """Post changed fleet aircraft statuses to STATUS_LOG_CHANNEL_ID (callsign only, no mentions)."""
+        if not await model.has_aircraft_status_table():
+            return
+
+        channel = self.bot.get_channel(STATUS_LOG_CHANNEL_ID)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(STATUS_LOG_CHANNEL_ID)
+            except (discord.Forbidden, discord.HTTPException):
+                log.warning("Could not access fleet status log channel %s", STATUS_LOG_CHANNEL_ID)
+                return
+
+        prev_by_id = await model.get_aircraft_statuses()
+        prev_by_reg = await model.get_aircraft_statuses_by_reg()
+        pilots_model = getattr(self.bot, "pilots_model", None)
+        pilot_cache: dict[str, Optional[str]] = {}
+        changed_lines: list[str] = []
+
+        for aid, ac in fleet_by_id.items():
+            reg = _norm_reg(_get(ac, "registration") or "")
+            if not reg:
+                continue
+            ac_scheds = schedules_by_aircraft.get(aid, [])
+            status_text = _derive_fleet_status_text(ac, ac_scheds)
+            norm_key = reg.replace("-", "")
+            old_status = prev_by_id.get(aid) or prev_by_reg.get(norm_key)
+
+            if old_status == status_text:
+                continue
+
+            await model.set_aircraft_status(aid, reg, status_text)
+            if old_status is None:
+                # Seed initial baseline without spamming the channel on first run
+                continue
+
+            active_sched = _get(ac, "active_schedule")
+            if not isinstance(active_sched, dict):
+                active_sched = next(
+                    (s for s in ac_scheds if _schedule_status_int(s) not in (9, 11, None)),
+                    None,
+                )
+
+            callsign: Optional[str] = None
+            crew = (_get(active_sched, "crew") or []) if active_sched else []
+            if crew and pilots_model is not None:
+                uid = _crew_user_id(crew[0])
+                if uid:
+                    if uid not in pilot_cache:
+                        try:
+                            pilot_row = await pilots_model.get_pilot_by_ifuserid(uid)
+                            pilot_cache[uid] = (
+                                str(pilot_row.get("callsign") or "").strip()
+                                if pilot_row
+                                else None
+                            )
+                        except Exception:
+                            pilot_cache[uid] = None
+                    callsign = pilot_cache.get(uid)
+
+            changed_lines.append(_format_fleet_log_line(reg, status_text, active_sched, callsign))
+
+        if not changed_lines:
+            return
+
+        chunk = ""
+        for line in changed_lines:
+            candidate = f"{chunk}\n{line}" if chunk else line
+            if len(candidate) > 1900:
+                await channel.send(chunk, allowed_mentions=discord.AllowedMentions.none())
+                chunk = line
+            else:
+                chunk = candidate
+        if chunk:
+            await channel.send(chunk, allowed_mentions=discord.AllowedMentions.none())
 
     @route_exhaustion_loop.before_loop
     async def before_route_exhaustion_loop(self):

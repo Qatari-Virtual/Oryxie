@@ -565,6 +565,13 @@ class ChristmasService:
             if _schedule_status(s) not in TERMINAL_SCHEDULE_STATUSES
         ]
         if non_terminal:
+            def _seq_key(s: Any) -> int:
+                try:
+                    return int(_get(s, "sequence", 0) or 0)
+                except (TypeError, ValueError):
+                    return 0
+
+            non_terminal.sort(key=_seq_key)
             first_orig = str(_get(non_terminal[0], "origin_icao") or "").strip().upper()
             if first_orig:
                 return first_orig == hub
@@ -582,30 +589,35 @@ class ChristmasService:
     ) -> bool:
         """Determine whether a hangared frame (no lat/lon) is at hub_icao using 5-min cached checks."""
         hub = str(hub_icao or "OTHH").strip().upper()
-        if isinstance(active_schedule, dict):
-            sched_orig = str(active_schedule.get("origin_icao") or "").strip().upper()
-            if sched_orig:
-                return sched_orig == hub
-
         cache_key = str(org_ac_id or registration).strip()
         now_m = time.monotonic()
         cached_entry = self._hangar_location_cache.get(cache_key)
         if cached_entry is not None and (now_m - cached_entry[0]) < 300.0:
             return cached_entry[1] == hub
 
+        sched_inferred: Optional[bool] = None
+        if isinstance(active_schedule, dict):
+            sched_orig = str(active_schedule.get("origin_icao") or "").strip().upper()
+            if sched_orig == hub:
+                self._hangar_location_cache[cache_key] = (time.monotonic(), hub)
+                return True
+            if sched_orig:
+                sched_inferred = False
+
         try:
             resp = await oryxgate.get_aircraft_schedules(registration or org_ac_id, include_inactive=True)
             schedules = list((resp.get("data") or {}).get("schedules") or [])
             inferred = self._infer_hub_from_schedules(schedules, hub)
-            if inferred is not None:
-                if inferred:
-                    self._hangar_location_cache[cache_key] = (time.monotonic(), hub)
-                else:
-                    self._hangar_location_cache[cache_key] = (time.monotonic(), "OTHER")
-                return inferred
+            if inferred is True:
+                self._hangar_location_cache[cache_key] = (time.monotonic(), hub)
+                return True
+            if inferred is False and sched_inferred is None:
+                sched_inferred = False
         except Exception as exc:
             log.debug("OryxGate schedule inference failed for hangared %s: %s", registration, exc)
 
+        # Verify actual latest completed IF flight when schedules are missing or point elsewhere
+        # (e.g. stale YSSY / return-leg schedules on an aircraft physically parked at OTHH).
         if manager is not None and org_ac_id:
             try:
                 async with await manager.get_client(self.TOKEN_OWNER_ID) as client:
@@ -626,6 +638,10 @@ class ChristmasService:
                 log.warning("IF Live rate-limited checking hangared location for %s", registration)
             except Exception as exc:
                 log.debug("IF Live flights check failed for hangared %s: %s", registration, exc)
+
+        if sched_inferred is False:
+            self._hangar_location_cache[cache_key] = (time.monotonic(), "OTHER")
+            return False
 
         return False
 

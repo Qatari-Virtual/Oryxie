@@ -138,7 +138,7 @@ class PersistentGiftView(discord.ui.View):
                 color=winning_item['color']
             )
             reveal_embed.set_author(name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url)
-            reveal_embed.set_footer(text="Christmas 2025 • QRV Special Gift Box")
+            reveal_embed.set_footer(text="Christmas 2026 • QRV Special Gift Box")
             
 
 
@@ -201,7 +201,7 @@ class GiftBoxCog(commands.Cog):
             )
             embed.add_field(name="Recipient", value=target_user.mention, inline=True)
             embed.add_field(name="Sent by", value=interaction.user.mention, inline=True)
-            embed.set_footer(text="This gift box expires in 72 hours • Christmas 2025")
+            embed.set_footer(text="This gift box expires in 72 hours • Christmas 2026")
             
             # Create persistent view
             view = PersistentGiftView(target_user.id)
