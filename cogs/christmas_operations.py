@@ -2196,13 +2196,13 @@ class ChristmasOperationsCog(commands.Cog):
                 )
                 rows = await self.bot.db_manager.fetch_all(
                     """
-                    SELECT amount, description, created_at
+                    SELECT amount, reason, transaction_date
                     FROM event_transactions
                     WHERE pilot_id = %s
                       AND event_name = %s
                       AND currency_name = %s
-                      AND description LIKE 'Shop Purchase:%%'
-                    ORDER BY created_at DESC, id DESC
+                      AND reason LIKE 'Shop Purchase:%%'
+                    ORDER BY transaction_date DESC, id DESC
                     LIMIT 10
                     """,
                     (pid, svc._event_name(), svc._cookie_currency()),
@@ -2210,9 +2210,9 @@ class ChristmasOperationsCog(commands.Cog):
                 if rows:
                     history_lines = []
                     for r in rows:
-                        item_label = str(r.get("description") or "").replace("Shop Purchase:", "", 1).strip()
+                        item_label = str(r.get("reason") or "").replace("Shop Purchase:", "", 1).strip()
                         cost = abs(int(r.get("amount") or 0))
-                        dt = r.get("created_at")
+                        dt = r.get("transaction_date")
                         dt_str = dt.strftime("%d %b") if hasattr(dt, "strftime") else str(dt or "")[:10]
                         history_lines.append(f"• **{item_label}** — `{cost:,}` 🍪 *({dt_str})*")
                     history_text = "\n".join(history_lines)
