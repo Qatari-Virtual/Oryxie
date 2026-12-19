@@ -1,0 +1,21 @@
+﻿CREATE TABLE IF NOT EXISTS discord_announcements (
+    message_id      VARCHAR(32)  NOT NULL,
+    feed            VARCHAR(32)  NOT NULL DEFAULT 'announcements',
+    channel_id      VARCHAR(32)  NOT NULL,
+    guild_id        VARCHAR(32)  NOT NULL,
+    title           VARCHAR(255) NOT NULL,
+    body            MEDIUMTEXT   NOT NULL,
+    author_name     VARCHAR(128) NOT NULL,
+    author_avatar   VARCHAR(512) NULL,
+    author_role     VARCHAR(64)  NOT NULL DEFAULT 'Staff Announcement',
+    images_json     JSON         NOT NULL,
+    embeds_json     JSON         NOT NULL,
+    reactions_json  JSON         NOT NULL,
+    discord_url     VARCHAR(512) NOT NULL,
+    pinned          TINYINT(1)   NOT NULL DEFAULT 0,
+    published_at    DATETIME(6)  NOT NULL,
+    edited_at       DATETIME(6)  NULL,
+    synced_at       DATETIME(6)  NOT NULL,
+    PRIMARY KEY (message_id),
+    INDEX idx_announcements_feed_sort (feed, pinned DESC, published_at DESC)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
