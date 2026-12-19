@@ -2,7 +2,14 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 import asyncio
+import os
 from database.shop_model import ShopModel
+
+
+SHOP_ITEM_RULES = {
+    24: {"action": "ticket_exchange"},
+    26: {"require_christmas_flight": True},
+}
 
 
 def is_christmas_2026_shop(shop_name: str) -> bool:
@@ -10,10 +17,32 @@ def is_christmas_2026_shop(shop_name: str) -> bool:
     name = str(shop_name or "").lower()
     return "2026" in name or ("christmas" in name and "2025" not in name)
 
+
+def is_ticket_exchanger_item(item: dict) -> bool:
+    """Return True when a shop item opens the Ticket -> Cookie exchanger."""
+    if not item:
+        return False
+    rule = SHOP_ITEM_RULES.get(int(item.get("id") or 0), {})
+    if rule.get("action") == "ticket_exchange":
+        return True
+    name = str(item.get("name") or "").lower()
+    return "exchange tickets" in name and int(item.get("price") or 0) == 0
+
+
 class ItemSelect(discord.ui.Select):
     def __init__(self, cog, items, shop_name):
-        options = [discord.SelectOption(label=item['name'][:100], value=str(item['id']), description=f"Cost: {item['price']} Cookies"[:100]) 
-                  for item in items if item['stock'] != 0] or [discord.SelectOption(label="No items available", value="0")]
+        options = []
+        for item in items:
+            if item['stock'] == 0:
+                continue
+            desc = (
+                "Convert your Christmas Tickets into Cookies"
+                if is_ticket_exchanger_item(item)
+                else f"Cost: {item['price']} Cookies"
+            )
+            options.append(discord.SelectOption(label=item['name'][:100], value=str(item['id']), description=desc[:100]))
+        if not options:
+            options = [discord.SelectOption(label="No items available", value="0")]
         super().__init__(placeholder="Select an item to purchase...", options=options)
         self.cog = cog
         self.shop_name = shop_name
@@ -21,7 +50,13 @@ class ItemSelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         if self.values[0] == "0":
             return await interaction.response.send_message("No items available.", ephemeral=True)
-        await ConfirmView(self.cog, int(self.values[0]), self.shop_name).send_confirmation(interaction)
+        item_id = int(self.values[0])
+        item = await self.cog.shop_model.get_item(item_id)
+        if is_ticket_exchanger_item(item):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            await self.cog.handle_exchange_tickets_click(interaction, self.shop_name)
+            return
+        await ConfirmView(self.cog, item_id, self.shop_name).send_confirmation(interaction)
 
 class ManagementSelect(discord.ui.Select):
     def __init__(self, cog, shop_name):
@@ -118,16 +153,9 @@ class ConfirmView(discord.ui.View):
             xmas_svc = getattr(self.cog.bot, "christmas_service", None)
             xmas_event_name = xmas_svc._event_name() if xmas_svc is not None else "christmas_2026_live"
 
-            if "christmas flyer" in str(item.get("name") or "").lower():
-                xmas_model = getattr(self.cog.bot, "christmas_model", None)
-                if xmas_model is not None and hasattr(xmas_model, "has_pilot_flown_christmas"):
-                    has_flown = await xmas_model.has_pilot_flown_christmas(pilot_id)
-                    if not has_flown:
-                        return await interaction.followup.send(
-                            "❌ You must complete at least **1 Christmas Operations flight (or co-pilot flight)** "
-                            "to purchase the **Christmas Flyer Role**!",
-                            ephemeral=True,
-                        )
+            rule_error = await self.cog.validate_item_purchase(item, pilot_id)
+            if rule_error:
+                return await interaction.followup.send(rule_error, ephemeral=True)
 
             et_model = self.cog.bot.event_transaction_model
             if is_xmas_2026:
@@ -183,8 +211,6 @@ class ShopView(discord.ui.View):
     def __init__(self, cog, shop_name):
         super().__init__(timeout=None)
         self.cog, self.shop_name = cog, shop_name
-        if not is_christmas_2026_shop(shop_name):
-            self.remove_item(self.exchange_tickets_button)
 
     @discord.ui.button(label="🛒 Buy Item", style=discord.ButtonStyle.success, custom_id="shop_buy")
     async def buy_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -219,11 +245,6 @@ class ShopView(discord.ui.View):
         view = discord.ui.View(timeout=180)
         view.add_item(ManagementSelect(self.cog, self.shop_name))
         await interaction.response.send_message("Choose a management action:", view=view, ephemeral=True)
-
-    @discord.ui.button(label="🍪 Exchange Tickets", style=discord.ButtonStyle.primary, custom_id="shop_exchange_tickets")
-    async def exchange_tickets_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        await self.cog.handle_exchange_tickets_click(interaction, self.shop_name)
 
 class ShopModal(discord.ui.Modal):
     def __init__(self, cog, shop_data=None):
@@ -335,14 +356,38 @@ class ShopCog(commands.Cog, name="Shop"):
         except Exception as e:
             print(f"Error restoring shop views: {e}")
 
-    async def build_shop_embed(self, shop_name: str):
+    async def validate_item_purchase(self, item: dict, pilot_id: int) -> str | None:
+        """Check item-specific purchase rules keyed by item ID (with name fallback)."""
+        rule = SHOP_ITEM_RULES.get(int(item.get("id") or 0), {})
+        needs_xmas_flight = bool(rule.get("require_christmas_flight")) or (
+            "christmas flyer" in str(item.get("name") or "").lower()
+        )
+        if needs_xmas_flight:
+            xmas_model = getattr(self.bot, "christmas_model", None)
+            if xmas_model is not None and hasattr(xmas_model, "has_pilot_flown_christmas"):
+                has_flown = await xmas_model.has_pilot_flown_christmas(pilot_id)
+                if not has_flown:
+                    return (
+                        "❌ You must complete at least **1 Christmas Operations flight (or co-pilot flight)** "
+                        "to purchase the **Christmas Flyer Role**!"
+                    )
+        return None
+
+    async def _build_shop_embed_and_file(self, shop_name: str):
         shop = await self.shop_model.get_shop(shop_name)
         if not shop:
-            return None
+            return None, None
         
         embed = discord.Embed(title=shop['title'], description=shop['description'], color=self._parse_color(shop['color']))
-        if shop['image_url']:
-            embed.set_image(url=shop['image_url'])
+        image_file = None
+        image_url = str(shop.get('image_url') or '').strip()
+        if image_url:
+            if image_url.startswith(("http://", "https://")):
+                embed.set_image(url=image_url)
+            elif os.path.isfile(image_url):
+                filename = os.path.basename(image_url)
+                image_file = discord.File(image_url, filename=filename)
+                embed.set_image(url=f"attachment://{filename}")
         
         items = await self.shop_model.get_items(shop_name)
         if not items:
@@ -350,10 +395,18 @@ class ShopCog(commands.Cog, name="Shop"):
         else:
             for item in items:
                 stock_str = "Unlimited" if item['stock'] == -1 else "SOLD OUT" if item['stock'] == 0 else str(item['stock'])
-                embed.add_field(name=item['name'], value=f"> `Price: {item['price']} 🍪 | Stock: {stock_str}`", inline=False)
+                if is_ticket_exchanger_item(item):
+                    val = f"> `Action: Convert Tickets → Cookies | Stock: {stock_str}`"
+                else:
+                    val = f"> `Price: {item['price']} 🍪 | Stock: {stock_str}`"
+                embed.add_field(name=item['name'], value=val, inline=False)
         
         if shop['footer_text']:
             embed.set_footer(text=shop['footer_text'])
+        return embed, image_file
+
+    async def build_shop_embed(self, shop_name: str):
+        embed, _ = await self._build_shop_embed_and_file(shop_name)
         return embed
 
     def _parse_color(self, color_str):
@@ -379,10 +432,13 @@ class ShopCog(commands.Cog, name="Shop"):
             if not channel:
                 return False
             message = await channel.fetch_message(shop['message_id'])
-            new_embed = await self.build_shop_embed(shop_name)
+            new_embed, image_file = await self._build_shop_embed_and_file(shop_name)
             if new_embed:
                 view = ShopView(self, shop_name)
-                await message.edit(embed=new_embed, view=view)
+                if image_file is not None:
+                    await message.edit(embed=new_embed, attachments=[image_file], view=view)
+                else:
+                    await message.edit(embed=new_embed, view=view)
                 return True
         except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
             print(f"Failed to refresh shop embed: {e}")
@@ -399,8 +455,14 @@ class ShopCog(commands.Cog, name="Shop"):
         if thread is None:
             try:
                 thread = await guild.fetch_channel(thread_id)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
+                print(f"Failed to fetch shop log thread {thread_id}: {e}")
                 return None
+        if thread is not None and getattr(thread, "archived", False):
+            try:
+                await thread.edit(archived=False)
+            except (discord.Forbidden, discord.HTTPException) as e:
+                print(f"Failed to unarchive shop log thread {thread_id}: {e}")
         return thread
 
     async def log_to_thread(self, guild: discord.Guild, user: discord.User, item: dict):
@@ -408,8 +470,8 @@ class ShopCog(commands.Cog, name="Shop"):
             thread = await self._get_shop_thread(guild, item['shop_name'])
             if thread:
                 await thread.send(f"**New Purchase!** {user.mention} just bought **{item['name']}**.")
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            pass
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
+            print(f"Failed to log shop purchase to thread: {e}")
 
     async def log_exchange_to_thread(
         self,
@@ -429,8 +491,8 @@ class ShopCog(commands.Cog, name="Shop"):
                     f"🍪 **Ticket Exchange!** {user.mention} (`{pilot.get('callsign')}`) exchanged "
                     f"**{tickets_exchanged:,} {class_label} Tickets** → **+{cookies_awarded:,} Cookies**."
                 )
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            pass
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
+            print(f"Failed to log ticket exchange to thread: {e}")
 
     async def handle_exchange_tickets_click(self, interaction: discord.Interaction, shop_name: str):
         """Open the Christmas Ticket -> Cookie Exchanger from the Shop."""
@@ -507,12 +569,15 @@ class ShopCog(commands.Cog, name="Shop"):
         
         if action == "deploy":
             await interaction.response.defer(ephemeral=True)
-            embed = await self.build_shop_embed(shop_name)
+            embed, image_file = await self._build_shop_embed_and_file(shop_name)
             if not embed:
                 return await interaction.followup.send("❌ Shop not found.", ephemeral=True)
             
             view = ShopView(self, shop_name)
-            shop_message = await interaction.channel.send(embed=embed, view=view)
+            if image_file is not None:
+                shop_message = await interaction.channel.send(embed=embed, file=image_file, view=view)
+            else:
+                shop_message = await interaction.channel.send(embed=embed, view=view)
             log_thread = await shop_message.create_thread(name=f"{shop_name} Purchase Log")
             
             success = await self.shop_model.update_shop_deployment(shop_name, interaction.channel.id, shop_message.id, log_thread.id)

@@ -2356,13 +2356,22 @@ class ChristmasOperationsCog(commands.Cog):
     @xmas_admin.command(name="adjust_tickets", description="Add or remove ChristmasTickets for a pilot")
     @app_commands.describe(
         pilot="Target Discord member",
+        ticket_class="Ticket class to adjust (First, Business, or Economy)",
         amount="Positive to add, negative to deduct",
         reason="Reason for adjustment",
+    )
+    @app_commands.choices(
+        ticket_class=[
+            app_commands.Choice(name="🥇 First Class", value="FIRST"),
+            app_commands.Choice(name="🥈 Business Class", value="BUSINESS"),
+            app_commands.Choice(name="🥉 Economy Class", value="ECONOMY"),
+        ]
     )
     async def admin_adjust_tickets(
         self,
         interaction: discord.Interaction,
         pilot: discord.Member,
+        ticket_class: str,
         amount: int,
         reason: str,
     ):
@@ -2374,20 +2383,27 @@ class ChristmasOperationsCog(commands.Cog):
         if err or not pilot_row:
             await interaction.followup.send(f"❌ {err}", ephemeral=True)
             return
+        cls_key = str(ticket_class or "ECONOMY").strip().upper()
+        cls_label = {
+            "FIRST": "🥇 First Class",
+            "BUSINESS": "🥈 Business Class",
+            "ECONOMY": "🥉 Economy Class",
+        }.get(cls_key, cls_key)
         ok = await self.bot.christmas_service.admin_adjust_tickets(
             int(pilot_row["id"]),
             amount,
             f"Admin ({interaction.user.display_name}): {reason}",
+            ticket_class=cls_key,
         )
         if not ok:
             await interaction.followup.send("❌ Failed saving Ticket adjustment.", ephemeral=True)
             return
         await self.post_log_message(
-            f"🎟️ **Admin Ticket Adjustment:** `{pilot_row['callsign']}` `{amount:+}` Tickets — {reason} (by {interaction.user.mention})"
+            f"🎟️ **Admin Ticket Adjustment:** `{pilot_row['callsign']}` `{amount:+}` **{cls_label} Tickets** — {reason} (by {interaction.user.mention})"
         )
         await self.refresh_live_board()
         await interaction.followup.send(
-            f"✅ Applied `{amount:+}` ChristmasTickets to `{pilot_row['callsign']}`.",
+            f"✅ Applied `{amount:+}` **{cls_label} Tickets** to `{pilot_row['callsign']}`.",
             ephemeral=True,
         )
 
