@@ -1411,7 +1411,7 @@ class TicketExchangeModal(discord.ui.Modal):
             if xmas_cog is not None:
                 await xmas_cog.post_log_message(
                     f"🍪 **Ticket Exchange:** `{self.parent_view.pilot.get('callsign')}` exchanged "
-                    f"**{res['tickets_exchanged']:,} {self.class_label}** → **+{res['cookies_awarded']:,} Cookies**"
+                    f"**{res['tickets_spent']:,} {self.class_label}** → **+{res['cookies_awarded']:,} Cookies**"
                 )
         except Exception:
             log.exception("Failed posting Ticket Exchange to Christmas log channel")
@@ -1424,7 +1424,7 @@ class TicketExchangeModal(discord.ui.Modal):
                     self.parent_view.shop_name,
                     self.parent_view.pilot,
                     self.class_label,
-                    res["tickets_exchanged"],
+                    res["tickets_spent"],
                     res["cookies_awarded"],
                 )
         except Exception:
@@ -1433,7 +1433,7 @@ class TicketExchangeModal(discord.ui.Modal):
         refreshed = await self.parent_view.refresh_summary()
         await interaction.followup.send(
             content=(
-                f"✅ **Exchange Successful!** Exchanged **{res['tickets_exchanged']:,} {self.class_label} Tickets** → "
+                f"✅ **Exchange Successful!** Exchanged **{res['tickets_spent']:,} {self.class_label} Tickets** → "
                 f"🍪 **+{res['cookies_awarded']:,} Cookies** added!\n"
                 f"**New Cookie Balance:** 🍪 **{refreshed['cookie_balance']:,} Cookies**"
             ),
