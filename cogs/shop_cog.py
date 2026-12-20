@@ -21,12 +21,6 @@ def is_christmas_flyer_role_item(item: dict) -> bool:
     return "christmas flyer" in name
 
 
-def is_special_gift_box_item(item: dict) -> bool:
-    """Return True when the item should trigger the animated Gift Box reveal."""
-    name = str(item.get("name") or "").strip().lower()
-    return "gift box" in name
-
-
 def is_christmas_2026_shop(shop_name: str) -> bool:
     """Return True when the shop belongs to Christmas Operations 2026."""
     name = str(shop_name or "").lower()
@@ -237,42 +231,6 @@ class ConfirmView(discord.ui.View):
                         extra_notes.append("⚠️ Could not assign the Christmas Flyer role automatically; please contact staff.")
                 else:
                     extra_notes.append("⚠️ Christmas Flyer role not found in this server; please contact staff.")
-
-            if is_special_gift_box_item(item):
-                try:
-                    from cogs.gift_box import PersistentGiftView
-
-                    gift_embed = discord.Embed(
-                        title="🎁 SPECIAL GIFT BOX DELIVERY",
-                        description="*Click the button below to open your gift!*",
-                        color=0xFF6B6B,
-                    )
-                    gift_embed.add_field(name="Recipient", value=interaction.user.mention, inline=True)
-                    gift_embed.add_field(name="Item", value=f"**{item['name']}**", inline=True)
-                    gift_embed.set_footer(text="This gift box expires in 72 hours • Christmas 2026")
-                    gift_view = PersistentGiftView(interaction.user.id)
-
-                    sent_public = False
-                    if interaction.channel is not None:
-                        try:
-                            await interaction.channel.send(
-                                content=f"🎁 {interaction.user.mention} purchased a **{item['name']}**!",
-                                embed=gift_embed,
-                                view=gift_view,
-                            )
-                            sent_public = True
-                        except (discord.Forbidden, discord.HTTPException) as exc:
-                            print(f"Could not post gift box in channel: {exc}")
-                    if not sent_public:
-                        await interaction.followup.send(
-                            content=f"🎁 {interaction.user.mention}, open your **{item['name']}** below!",
-                            embed=gift_embed,
-                            view=gift_view,
-                            ephemeral=True,
-                        )
-                except Exception as exc:
-                    print(f"Failed sending Special Gift Box view: {exc}")
-                    extra_notes.append("⚠️ Could not open the Gift Box animation automatically; please contact staff.")
 
             suffix = ("\n" + "\n".join(extra_notes)) if extra_notes else ""
             delivery_note = "\n🎄 Hours and all items will be delivered by staff on **25th December (Christmas)**!"
