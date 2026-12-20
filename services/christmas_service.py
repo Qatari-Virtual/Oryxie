@@ -1453,7 +1453,12 @@ class ChristmasService:
                         sched_id = str(leg["schedule_id"])
                         sched = schedules_by_id.get(sched_id)
                         if sched is None:
-                            if len(schedules_by_id) > 0 and int(leg.get("pax_credited") or 0) == 0 and leg.get("pirep_id") is None:
+                            if (
+                                leg.get("status") == "OPEN"
+                                and len(schedules_by_id) > 0
+                                and int(leg.get("pax_credited") or 0) == 0
+                                and leg.get("pirep_id") is None
+                            ):
                                 await self.bot.christmas_model.mark_leg_cancelled(sched_id)
                             continue
                         st = _schedule_status(sched)
@@ -2369,6 +2374,7 @@ class ChristmasService:
                 if _get(s, "id")
             }
         cancelled_codes: Set[str] = set()
+        aircraft_scheds_cache: Dict[str, Dict[str, Any]] = {}
 
         for leg in active_legs:
             sched_id = str(leg["schedule_id"])
@@ -2377,8 +2383,31 @@ class ChristmasService:
                 continue
 
             sched = schedules_by_id.get(sched_id)
+            if sched is None and oryxgate is not None and getattr(oryxgate, "is_configured", False):
+                reg = str(leg.get("registration") or "").strip().upper()
+                if reg and reg not in aircraft_scheds_cache:
+                    try:
+                        ac_resp = await oryxgate.get_aircraft_schedules(reg, include_inactive=True)
+                        aircraft_scheds_cache[reg] = {
+                            str(_get(s, "id")): s
+                            for s in ((ac_resp.get("data") or {}).get("schedules") or [])
+                            if _get(s, "id")
+                        }
+                    except Exception as exc:
+                        log.debug("Could not fetch aircraft schedules for %s: %s", reg, exc)
+                        aircraft_scheds_cache[reg] = {}
+                sched = (aircraft_scheds_cache.get(reg) or {}).get(sched_id)
+
             if sched is None:
-                if len(schedules_by_id) > 0 and int(leg.get("pax_credited") or 0) == 0 and leg.get("pirep_id") is None:
+                # Never auto-cancel a DISPATCHED leg just because its schedule is missing from
+                # IF Live / OryxGate: completed flights can disappear from active/bulk schedules
+                # right after landing, which would otherwise break the pilot's PIREP filing.
+                if (
+                    leg.get("status") == "OPEN"
+                    and len(schedules_by_id) > 0
+                    and int(leg.get("pax_credited") or 0) == 0
+                    and leg.get("pirep_id") is None
+                ):
                     created_at = leg.get("created_at")
                     is_old_enough = True
                     if isinstance(created_at, datetime):
@@ -2388,7 +2417,7 @@ class ChristmasService:
                         summary["cancelled_dispatches"] += 1
                         summary["board_needs_refresh"] = True
                         summary["log_events"].append(
-                            f"🚫 **Orphaned Leg Cleared (Schedule missing on IF Live):** `{dispatch_code}` Leg {leg.get('leg_number')} "
+                            f"🚫 **Orphaned Open Leg Cleared (Schedule missing on IF Live):** `{dispatch_code}` Leg {leg.get('leg_number')} "
                             f"(`{leg['registration']}` {leg['origin_icao']} → {leg['destination_icao']})"
                         )
                 continue
@@ -2529,6 +2558,21 @@ class ChristmasService:
             except Exception as exc:
                 log.warning("Could not open IF Live client while cancelling %s: %s", dispatch_code, exc)
         return await self.bot.christmas_model.mark_dispatch_cancelled(dispatch_code)
+
+    async def admin_restore_leg(self, dispatch_code: str, leg_number: int) -> Dict[str, Any]:
+        """Restore a CANCELLED unfiled leg back to ARRIVED so its pilot can file a PIREP."""
+        code = str(dispatch_code or "").strip().upper()
+        if not code or leg_number not in (1, 2):
+            return {"ok": False, "error": "Provide a valid dispatch code (e.g. XMAS-1059) and leg_number (1 or 2)."}
+        row = await self.bot.christmas_model.restore_cancelled_leg(code, leg_number)
+        if not row:
+            return {"ok": False, "error": f"No leg found for `{code}` Leg {leg_number}."}
+        if row.get("status") != "ARRIVED":
+            return {
+                "ok": False,
+                "error": f"`{code}` Leg {leg_number} is `{row.get('status')}` (already active/filed) and was not changed.",
+            }
+        return {"ok": True, "leg": row}
 
     async def admin_cancel_dispatch(self, dispatch_code: str) -> Dict[str, Any]:
         """Cancel a dispatch cleanly on IF Live and release its reserved PAX."""

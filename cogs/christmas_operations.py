@@ -2360,6 +2360,35 @@ class ChristmasOperationsCog(commands.Cog):
             ephemeral=True,
         )
 
+    @xmas_admin.command(name="restore_leg", description="Restore a wrongly cancelled leg so its PIREP can be filed")
+    @app_commands.describe(
+        dispatch_code="Dispatch code e.g. XMAS-1059",
+        leg_number="Leg number (1 or 2)",
+    )
+    @app_commands.choices(
+        leg_number=[
+            app_commands.Choice(name="Leg 1", value=1),
+            app_commands.Choice(name="Leg 2", value=2),
+        ]
+    )
+    async def admin_restore_leg(self, interaction: discord.Interaction, dispatch_code: str, leg_number: int):
+        await interaction.response.defer(ephemeral=True)
+        res = await self.bot.christmas_service.admin_restore_leg(dispatch_code, leg_number)
+        if not res.get("ok"):
+            await interaction.followup.send(f"❌ {res.get('error')}", ephemeral=True)
+            return
+        leg = res["leg"]
+        await self.post_log_message(
+            f"♻️ **Admin Restored Leg:** `{leg['dispatch_code']}` Leg {leg['leg_number']} "
+            f"(`{leg['registration']}` {leg['origin_icao']} → {leg['destination_icao']}) → `ARRIVED` by {interaction.user.mention}"
+        )
+        await self.refresh_live_board()
+        await interaction.followup.send(
+            f"✅ Restored `{leg['dispatch_code']}` Leg {leg['leg_number']} (`{leg['registration']}`) to `ARRIVED`. "
+            "The pilot can now click **📝 PIREPs** to file it.",
+            ephemeral=True,
+        )
+
     @xmas_admin.command(name="adjust_tickets", description="Add or remove ChristmasTickets for a pilot")
     @app_commands.describe(
         pilot="Target Discord member",
