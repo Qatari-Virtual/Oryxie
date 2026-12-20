@@ -479,7 +479,10 @@ class LiveFleetSnapshot:
             is_on_ground = bool(item.get("is_on_ground", state_str == "ON_GROUND"))
             is_stopped = bool(item.get("is_stopped", state_str == "STOPPED"))
             is_actively_flying = bool(item.get("is_actively_flying", state_str == "IN_FLIGHT"))
-            is_parked = bool(state_str == "ON_GROUND" or (is_on_ground and not is_stopped and not is_actively_flying))
+            is_parked = bool(
+                state_str in ("ON_GROUND", "PARKED", "HANGARED")
+                or (is_on_ground and not is_stopped and not is_actively_flying)
+            )
 
             telemetry = item.get("telemetry") if isinstance(item.get("telemetry"), dict) else {}
             multiplayer = item.get("multiplayer") if isinstance(item.get("multiplayer"), dict) else {}
