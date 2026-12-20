@@ -671,7 +671,7 @@ class ChristmasService:
             try:
                 from api.live_fleet_state import LiveFleetSnapshot
 
-                payload = await oryxgate.get_live_fleet(status="ON_GROUND")
+                payload = await oryxgate.get_live_fleet()
                 snapshot = LiveFleetSnapshot.from_oryxgate_payload(
                     payload,
                     organization_id=org_id,
@@ -679,6 +679,39 @@ class ChristmasService:
                 fleet_list = list(snapshot.get_parked_aircraft())
                 if db_fleet_svc is not None and fleet_list:
                     await db_fleet_svc.enrich_fleet(fleet_list)
+
+                # Auto-clear any stale OPEN Leg 2 return leg whose aircraft is already parked at OTHH
+                parked_at_hub_regs: Set[str] = set()
+                for ac in fleet_list:
+                    ac_reg = _strip_reg(_get(ac, "registration", "") or "")
+                    if not ac_reg:
+                        continue
+                    try:
+                        ac_lat = float(_get(ac, "latitude"))
+                        ac_lon = float(_get(ac, "longitude"))
+                        if abs(ac_lat) >= 0.001 or abs(ac_lon) >= 0.001:
+                            if _haversine_nm(ac_lat, ac_lon, hub_lat, hub_lon) <= radius_nm:
+                                parked_at_hub_regs.add(ac_reg)
+                    except (TypeError, ValueError):
+                        pass
+
+                stale_open_legs = [
+                    leg
+                    for leg in active_legs
+                    if leg.get("status") == "OPEN"
+                    and int(leg.get("leg_number") or 0) == 2
+                    and _strip_reg(leg.get("registration")) in parked_at_hub_regs
+                ]
+                if stale_open_legs:
+                    for stale_leg in stale_open_legs:
+                        if await self.bot.christmas_model.mark_leg_cancelled(str(stale_leg["schedule_id"])):
+                            locked_regs.discard(_strip_reg(stale_leg.get("registration")))
+                            log.info(
+                                "Auto-cancelled stale OPEN return leg %s (%s) — aircraft already parked at %s",
+                                stale_leg.get("dispatch_code"),
+                                stale_leg.get("registration"),
+                                hub_icao,
+                            )
 
                 eligible_frames: List[Dict[str, Any]] = []
                 hangar_candidates: List[Dict[str, Any]] = []
@@ -693,9 +726,12 @@ class ChristmasService:
                     try:
                         lat = float(_get(ac, "latitude"))
                         lon = float(_get(ac, "longitude"))
-                        dist_nm = _haversine_nm(lat, lon, hub_lat, hub_lon)
-                        if dist_nm > radius_nm:
-                            continue
+                        if abs(lat) < 0.001 and abs(lon) < 0.001:
+                            dist_nm = None
+                        else:
+                            dist_nm = _haversine_nm(lat, lon, hub_lat, hub_lon)
+                            if dist_nm > radius_nm:
+                                continue
                     except (TypeError, ValueError):
                         dist_nm = None
 
@@ -1414,16 +1450,25 @@ class ChristmasService:
                 if schedules_by_id is not None:
                     stale_codes: Set[str] = set()
                     for leg in stale_legs:
-                        if int(leg.get("pax_credited") or 0) != 0 or leg.get("pirep_id") is not None:
-                            continue
-                        sched = schedules_by_id.get(str(leg["schedule_id"]))
+                        sched_id = str(leg["schedule_id"])
+                        sched = schedules_by_id.get(sched_id)
                         if sched is None:
+                            if len(schedules_by_id) > 0 and int(leg.get("pax_credited") or 0) == 0 and leg.get("pirep_id") is None:
+                                await self.bot.christmas_model.mark_leg_cancelled(sched_id)
                             continue
                         st = _schedule_status(sched)
+                        if st == int(ScheduledFlightStatus.ARRIVED):
+                            await self.bot.christmas_model.mark_leg_arrived(sched_id)
+                            continue
+                        if int(leg.get("pax_credited") or 0) != 0 or leg.get("pirep_id") is not None:
+                            continue
                         crew = list(_get(sched, "crew", []) or [])
                         actual_dep = _get(sched, "actual_departure_utc") or _get(sched, "actualDepartureUtc")
                         if (not crew and not actual_dep) or (st == int(ScheduledFlightStatus.CANCELLED) and not actual_dep):
-                            stale_codes.add(str(leg["dispatch_code"]))
+                            if leg.get("status") == "OPEN" and int(leg.get("leg_number") or 0) == 2:
+                                await self.bot.christmas_model.mark_leg_cancelled(sched_id)
+                            else:
+                                stale_codes.add(str(leg["dispatch_code"]))
                     for stale_code in stale_codes:
                         await self._cancel_dispatch_with_if_live(stale_code)
                     stale_legs = await self.bot.christmas_model.get_active_legs_for_registration(reg)
@@ -1820,6 +1865,20 @@ class ChristmasService:
             leg = await self.bot.christmas_model.get_leg_by_schedule_id(schedule_id)
             if not leg or leg.get("status") != "OPEN":
                 return {"ok": False, "error": "That open return leg is no longer available."}
+
+            schedules_by_id, sched_err = await self._fetch_schedules_by_id()
+            if schedules_by_id is not None:
+                live_sched = schedules_by_id.get(str(schedule_id))
+                live_status = _schedule_status(live_sched) if live_sched is not None else None
+                if live_sched is None or live_status in (
+                    int(ScheduledFlightStatus.CANCELLED),
+                    int(ScheduledFlightStatus.ARRIVED),
+                ):
+                    await self.bot.christmas_model.mark_leg_cancelled(str(schedule_id))
+                    return {
+                        "ok": False,
+                        "error": "That open return leg is no longer active on Infinite Flight Live and has been cleared.",
+                    }
 
             oryxgate = getattr(self.bot, "oryxgate_manager", None)
             reg_target = str(leg["registration"] or "").strip()
@@ -2319,9 +2378,31 @@ class ChristmasService:
 
             sched = schedules_by_id.get(sched_id)
             if sched is None:
+                if len(schedules_by_id) > 0 and int(leg.get("pax_credited") or 0) == 0 and leg.get("pirep_id") is None:
+                    created_at = leg.get("created_at")
+                    is_old_enough = True
+                    if isinstance(created_at, datetime):
+                        created_utc = created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)
+                        is_old_enough = (datetime.now(timezone.utc) - created_utc).total_seconds() >= 120
+                    if is_old_enough and await self.bot.christmas_model.mark_leg_cancelled(sched_id):
+                        summary["cancelled_dispatches"] += 1
+                        summary["board_needs_refresh"] = True
+                        summary["log_events"].append(
+                            f"🚫 **Orphaned Leg Cleared (Schedule missing on IF Live):** `{dispatch_code}` Leg {leg.get('leg_number')} "
+                            f"(`{leg['registration']}` {leg['origin_icao']} → {leg['destination_icao']})"
+                        )
                 continue
 
             status = _schedule_status(sched)
+            if leg.get("status") == "OPEN" and status == int(ScheduledFlightStatus.CANCELLED):
+                if await self.bot.christmas_model.mark_leg_cancelled(sched_id):
+                    summary["cancelled_dispatches"] += 1
+                    summary["board_needs_refresh"] = True
+                    summary["log_events"].append(
+                        f"🚫 **Stale Open Return Leg Cleared (Cancelled on IF Live):** `{dispatch_code}` Leg 2 "
+                        f"(`{leg['registration']}` {leg['origin_icao']} → {leg['destination_icao']})"
+                    )
+                continue
             if status == int(ScheduledFlightStatus.ARRIVED):
                 pilot_id_override, copilot_id_override = await self._resolve_arrived_crew(leg, sched)
                 if await self.bot.christmas_model.mark_leg_arrived(

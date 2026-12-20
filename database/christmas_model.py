@@ -384,6 +384,26 @@ class ChristmasModel:
             ),
         )
 
+    async def mark_leg_cancelled(self, schedule_id: str) -> bool:
+        """Cancel a single uncredited DISPATCHED/OPEN leg (e.g. stale OPEN return leg)."""
+        affected = await self.db.execute(
+            """
+            UPDATE christmas_dispatches
+            SET status = %s
+            WHERE schedule_id = %s
+              AND event_name = %s
+              AND status IN ('DISPATCHED', 'OPEN')
+              AND pax_credited = 0
+              AND pirep_id IS NULL
+            """,
+            (
+                self.STATUS_CANCELLED,
+                str(schedule_id).strip(),
+                self.event_name,
+            ),
+        )
+        return bool(affected)
+
     async def reopen_leg(self, schedule_id: str) -> bool:
         """Clear crew and mark a leg OPEN so another pilot can claim it."""
         affected = await self.db.execute(

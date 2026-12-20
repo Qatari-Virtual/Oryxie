@@ -11,6 +11,7 @@ Replaces the 2-minute background IF Live v3 polling loop with:
 from __future__ import annotations
 
 import logging
+import math
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -42,6 +43,9 @@ STATUS_LOG_CHANNEL_ID = int(
 IN_FLIGHT_SCHEDULE_STATUS = 6
 DEMAND_HISTORY_DAYS = 7
 MAX_DEMAND_COUNT_BEFORE_CAPPING = 11
+OTHH_LAT = 25.2731
+OTHH_LON = 51.6081
+OTHH_RADIUS_NM = 10.0
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -127,6 +131,67 @@ def _schedule_status_int(schedule: Any) -> Optional[int]:
         return int(raw) if raw is not None else None
     except (TypeError, ValueError):
         return None
+
+
+def _haversine_nm(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    radius_nm = 3440.065
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1)
+    a = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(math.radians(lat1))
+        * math.cos(math.radians(lat2))
+        * math.sin(dlon / 2) ** 2
+    )
+    return 2.0 * radius_nm * math.asin(math.sqrt(max(0.0, min(1.0, a))))
+
+
+def _is_aircraft_at_othh(ac_info: Any, schedules: list[Any]) -> bool:
+    if ac_info is not None:
+        for key in ("airport", "current_airport", "airport_icao", "nearest_airport", "icao"):
+            val = str(_get(ac_info, key) or "").strip().upper()
+            if val == "OTHH":
+                return True
+        telemetry = _get(ac_info, "telemetry")
+        lat = _get(ac_info, "latitude")
+        lon = _get(ac_info, "longitude")
+        if (lat is None or lon is None) and isinstance(telemetry, dict):
+            lat = telemetry.get("latitude")
+            lon = telemetry.get("longitude")
+        if lat is not None and lon is not None:
+            try:
+                lat_f, lon_f = float(lat), float(lon)
+                if (abs(lat_f) >= 0.001 or abs(lon_f) >= 0.001) and (
+                    _haversine_nm(lat_f, lon_f, OTHH_LAT, OTHH_LON) <= OTHH_RADIUS_NM
+                ):
+                    return True
+            except (TypeError, ValueError):
+                pass
+
+    arrived = [
+        s for s in (schedules or [])
+        if _schedule_status_int(s) == 11
+    ]
+    if arrived:
+        def _arr_sort_key(s: Any) -> str:
+            return str(
+                _get(s, "actual_arrival_utc")
+                or _get(s, "actualArrivalUtc")
+                or _get(s, "arrival_utc")
+                or _get(s, "scheduled_arrival_utc")
+                or ""
+            )
+
+        latest = max(arrived, key=_arr_sort_key)
+        dest = str(
+            _get(latest, "destination_icao")
+            or _get(latest, "destinationIcao")
+            or _get(latest, "arrival")
+            or ""
+        ).strip().upper()
+        if dest == "OTHH":
+            return True
+    return False
 
 
 def _derive_fleet_status_text(ac: Any, schedules: list[Any]) -> str:
@@ -310,6 +375,11 @@ class StoppedFlightMonitor(commands.Cog):
                     f"for {reg} · ({demand_label}).** "
                     "Please add more routes."
                 )
+                if _is_aircraft_at_othh(fleet_by_id.get(aid), ac_schedules):
+                    msg += (
+                        " Please let it stay unscheduled and prepare it for "
+                        "Xmas Dispatch as it is in OTHH! Merry Christmas 🎄"
+                    )
 
                 try:
                     await channel.send(
