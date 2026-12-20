@@ -1450,16 +1450,25 @@ class ChristmasService:
                 if schedules_by_id is not None:
                     stale_codes: Set[str] = set()
                     for leg in stale_legs:
-                        if int(leg.get("pax_credited") or 0) != 0 or leg.get("pirep_id") is not None:
-                            continue
-                        sched = schedules_by_id.get(str(leg["schedule_id"]))
+                        sched_id = str(leg["schedule_id"])
+                        sched = schedules_by_id.get(sched_id)
                         if sched is None:
+                            if len(schedules_by_id) > 0 and int(leg.get("pax_credited") or 0) == 0 and leg.get("pirep_id") is None:
+                                await self.bot.christmas_model.mark_leg_cancelled(sched_id)
                             continue
                         st = _schedule_status(sched)
+                        if st == int(ScheduledFlightStatus.ARRIVED):
+                            await self.bot.christmas_model.mark_leg_arrived(sched_id)
+                            continue
+                        if int(leg.get("pax_credited") or 0) != 0 or leg.get("pirep_id") is not None:
+                            continue
                         crew = list(_get(sched, "crew", []) or [])
                         actual_dep = _get(sched, "actual_departure_utc") or _get(sched, "actualDepartureUtc")
                         if (not crew and not actual_dep) or (st == int(ScheduledFlightStatus.CANCELLED) and not actual_dep):
-                            stale_codes.add(str(leg["dispatch_code"]))
+                            if leg.get("status") == "OPEN" and int(leg.get("leg_number") or 0) == 2:
+                                await self.bot.christmas_model.mark_leg_cancelled(sched_id)
+                            else:
+                                stale_codes.add(str(leg["dispatch_code"]))
                     for stale_code in stale_codes:
                         await self._cancel_dispatch_with_if_live(stale_code)
                     stale_legs = await self.bot.christmas_model.get_active_legs_for_registration(reg)
@@ -2369,12 +2378,17 @@ class ChristmasService:
 
             sched = schedules_by_id.get(sched_id)
             if sched is None:
-                if leg.get("status") == "OPEN" and int(leg.get("leg_number") or 0) == 2:
-                    if await self.bot.christmas_model.mark_leg_cancelled(sched_id):
+                if len(schedules_by_id) > 0 and int(leg.get("pax_credited") or 0) == 0 and leg.get("pirep_id") is None:
+                    created_at = leg.get("created_at")
+                    is_old_enough = True
+                    if isinstance(created_at, datetime):
+                        created_utc = created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)
+                        is_old_enough = (datetime.now(timezone.utc) - created_utc).total_seconds() >= 120
+                    if is_old_enough and await self.bot.christmas_model.mark_leg_cancelled(sched_id):
                         summary["cancelled_dispatches"] += 1
                         summary["board_needs_refresh"] = True
                         summary["log_events"].append(
-                            f"🚫 **Stale Open Return Leg Cleared (Schedule removed on IF Live):** `{dispatch_code}` Leg 2 "
+                            f"🚫 **Orphaned Leg Cleared (Schedule missing on IF Live):** `{dispatch_code}` Leg {leg.get('leg_number')} "
                             f"(`{leg['registration']}` {leg['origin_icao']} → {leg['destination_icao']})"
                         )
                 continue
