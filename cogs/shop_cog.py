@@ -321,6 +321,11 @@ class ShopView(discord.ui.View):
     async def history_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self.cog.handle_purchase_history_click(interaction, self.shop_name)
+
+    @discord.ui.button(label="🍪 My Cookie Balance", style=discord.ButtonStyle.secondary, custom_id="shop_cookie_balance")
+    async def cookie_balance_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.cog.handle_cookie_balance_click(interaction, self.shop_name)
     
     @discord.ui.button(label="⚙️ Management", style=discord.ButtonStyle.primary, custom_id="shop_manage")
     async def manage_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -616,6 +621,38 @@ class ShopCog(commands.Cog, name="Shop"):
         except Exception as exc:
             print(f"Shop exchange tickets error: {exc}")
             await interaction.followup.send(f"❌ Could not open Ticket Exchanger right now: {exc}", ephemeral=True)
+
+    async def handle_cookie_balance_click(self, interaction: discord.Interaction, shop_name: str):
+        """Show only the pilot's current Cookie balance."""
+        try:
+            pilot_result = await self.bot.pilots_model.identify_pilot(interaction.user)
+            if not pilot_result.get("success"):
+                return await interaction.followup.send(pilot_result["error_message"], ephemeral=True)
+
+            pilot = pilot_result["pilot_data"]
+            pilot_id = int(pilot["id"])
+
+            et_model = self.bot.event_transaction_model
+            if is_christmas_2026_shop(shop_name):
+                xmas_svc = getattr(self.bot, "christmas_service", None)
+                event_name = xmas_svc._event_name() if xmas_svc is not None else "christmas_2026_live"
+                currency_name = xmas_svc._cookie_currency() if xmas_svc is not None else "Cookies"
+            else:
+                event_name = et_model.event_name
+                currency_name = et_model.currency_name
+
+            cookie_bal = await et_model.get_strict_balance(
+                pilot_id,
+                event_name=event_name,
+                currency_name=currency_name,
+            )
+            await interaction.followup.send(
+                f"🍪 **Your Cookie Balance:** **{int(cookie_bal or 0):,} {currency_name}**",
+                ephemeral=True,
+            )
+        except Exception as exc:
+            print(f"Shop cookie balance error: {exc}")
+            await interaction.followup.send(f"❌ Could not load your Cookie balance right now: {exc}", ephemeral=True)
 
     async def handle_purchase_history_click(self, interaction: discord.Interaction, shop_name: str):
         """Show the pilot's Cookie balance and shop purchase history."""
