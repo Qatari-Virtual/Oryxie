@@ -149,6 +149,7 @@ class ChristmasService:
         self.config_path = config_path
         self._config_cache: Optional[Dict[str, Any]] = None
         self._fleet_frames_cache: Optional[Dict[str, Dict[str, Any]]] = None
+        self._missing_schedule_seen_at: Dict[str, datetime] = {}
         self._dispatch_lock = asyncio.Lock()
         self._hangar_location_cache: Dict[str, Tuple[float, str]] = {}
         self._frame_schedule_cache: Dict[str, Tuple[float, List[Any]]] = {}
@@ -1453,7 +1454,12 @@ class ChristmasService:
                         sched_id = str(leg["schedule_id"])
                         sched = schedules_by_id.get(sched_id)
                         if sched is None:
-                            if len(schedules_by_id) > 0 and int(leg.get("pax_credited") or 0) == 0 and leg.get("pirep_id") is None:
+                            if (
+                                leg.get("status") == "OPEN"
+                                and len(schedules_by_id) > 0
+                                and int(leg.get("pax_credited") or 0) == 0
+                                and leg.get("pirep_id") is None
+                            ):
                                 await self.bot.christmas_model.mark_leg_cancelled(sched_id)
                             continue
                         st = _schedule_status(sched)
@@ -2369,6 +2375,7 @@ class ChristmasService:
                 if _get(s, "id")
             }
         cancelled_codes: Set[str] = set()
+        aircraft_scheds_cache: Dict[str, Dict[str, Any]] = {}
 
         for leg in active_legs:
             sched_id = str(leg["schedule_id"])
@@ -2377,18 +2384,105 @@ class ChristmasService:
                 continue
 
             sched = schedules_by_id.get(sched_id)
+            if sched is None and oryxgate is not None and getattr(oryxgate, "is_configured", False):
+                reg = str(leg.get("registration") or "").strip().upper()
+                if reg and reg not in aircraft_scheds_cache:
+                    try:
+                        ac_resp = await oryxgate.get_aircraft_schedules(reg, include_inactive=True)
+                        aircraft_scheds_cache[reg] = {
+                            str(_get(s, "id")): s
+                            for s in ((ac_resp.get("data") or {}).get("schedules") or [])
+                            if _get(s, "id")
+                        }
+                    except Exception as exc:
+                        log.debug("Could not fetch aircraft schedules for %s: %s", reg, exc)
+                        aircraft_scheds_cache[reg] = {}
+                sched = (aircraft_scheds_cache.get(reg) or {}).get(sched_id)
+
+            if sched is not None:
+                self._missing_schedule_seen_at.pop(sched_id, None)
+
             if sched is None:
-                if len(schedules_by_id) > 0 and int(leg.get("pax_credited") or 0) == 0 and leg.get("pirep_id") is None:
+                now_utc = datetime.now(timezone.utc)
+                if (
+                    leg.get("status") == "OPEN"
+                    and len(schedules_by_id) > 0
+                    and int(leg.get("pax_credited") or 0) == 0
+                    and leg.get("pirep_id") is None
+                ):
                     created_at = leg.get("created_at")
                     is_old_enough = True
                     if isinstance(created_at, datetime):
                         created_utc = created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)
-                        is_old_enough = (datetime.now(timezone.utc) - created_utc).total_seconds() >= 120
+                        is_old_enough = (now_utc - created_utc).total_seconds() >= 120
                     if is_old_enough and await self.bot.christmas_model.mark_leg_cancelled(sched_id):
                         summary["cancelled_dispatches"] += 1
                         summary["board_needs_refresh"] = True
                         summary["log_events"].append(
-                            f"🚫 **Orphaned Leg Cleared (Schedule missing on IF Live):** `{dispatch_code}` Leg {leg.get('leg_number')} "
+                            f"🚫 **Orphaned Open Leg Cleared (Schedule missing on IF Live):** `{dispatch_code}` Leg {leg.get('leg_number')} "
+                            f"(`{leg['registration']}` {leg['origin_icao']} → {leg['destination_icao']})"
+                        )
+                elif (
+                    leg.get("status") == "DISPATCHED"
+                    and len(schedules_by_id) > 0
+                    and int(leg.get("pax_credited") or 0) == 0
+                    and leg.get("pirep_id") is None
+                ):
+                    first_missing = self._missing_schedule_seen_at.setdefault(sched_id, now_utc)
+                    if (now_utc - first_missing).total_seconds() < 900:
+                        continue
+
+                    # 15+ minutes missing: check IF Live flight history first in case they landed!
+                    landed_match = False
+                    history_checked = False
+                    ac_id = str(leg.get("aircraft_id") or "").strip()
+                    if ac_id:
+                        try:
+                            client = await manager.get_client(self.TOKEN_OWNER_ID)
+                            if hasattr(client, "list_aircraft_flights"):
+                                page = await client.list_aircraft_flights(ac_id, page=1, page_size=5)
+                                history_checked = True
+                                orig = str(leg.get("origin_icao") or "").strip().upper()
+                                dest = str(leg.get("destination_icao") or "").strip().upper()
+                                created_at = leg.get("created_at")
+                                created_utc = (
+                                    created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)
+                                ) if isinstance(created_at, datetime) else None
+                                for flt in (getattr(page, "items", None) or []):
+                                    f_orig = str(_get(flt, "origin_icao") or _get(flt, "originIcao") or "").strip().upper()
+                                    f_dest = str(_get(flt, "destination_icao") or _get(flt, "destinationIcao") or "").strip().upper()
+                                    if f_orig == orig and f_dest == dest:
+                                        if created_utc is None:
+                                            landed_match = True
+                                            break
+                                        f_end = _get(flt, "end_time") or _get(flt, "landing_time") or _get(flt, "created_at")
+                                        if isinstance(f_end, str):
+                                            try:
+                                                f_end = datetime.fromisoformat(f_end.replace("Z", "+00:00"))
+                                            except ValueError:
+                                                f_end = None
+                                        if isinstance(f_end, datetime):
+                                            f_end_utc = f_end if f_end.tzinfo else f_end.replace(tzinfo=timezone.utc)
+                                            if f_end_utc >= created_utc - timedelta(minutes=10):
+                                                landed_match = True
+                                                break
+                                        else:
+                                            landed_match = True
+                                            break
+                        except Exception as exc:
+                            log.debug("Could not verify flight history for missing schedule %s: %s", sched_id, exc)
+
+                    if landed_match:
+                        if await self.bot.christmas_model.mark_leg_arrived(sched_id):
+                            summary["arrived_updated"] += 1
+                            summary["board_needs_refresh"] = True
+                        self._missing_schedule_seen_at.pop(sched_id, None)
+                    elif history_checked and await self.bot.christmas_model.mark_leg_cancelled(sched_id):
+                        self._missing_schedule_seen_at.pop(sched_id, None)
+                        summary["cancelled_dispatches"] += 1
+                        summary["board_needs_refresh"] = True
+                        summary["log_events"].append(
+                            f"🚫 **Orphaned Leg Cleared (Missing >15m & no flight on IF Live):** `{dispatch_code}` Leg {leg.get('leg_number')} "
                             f"(`{leg['registration']}` {leg['origin_icao']} → {leg['destination_icao']})"
                         )
                 continue
@@ -2529,6 +2623,21 @@ class ChristmasService:
             except Exception as exc:
                 log.warning("Could not open IF Live client while cancelling %s: %s", dispatch_code, exc)
         return await self.bot.christmas_model.mark_dispatch_cancelled(dispatch_code)
+
+    async def admin_restore_leg(self, dispatch_code: str, leg_number: int) -> Dict[str, Any]:
+        """Restore a CANCELLED unfiled leg back to ARRIVED so its pilot can file a PIREP."""
+        code = str(dispatch_code or "").strip().upper()
+        if not code or leg_number not in (1, 2):
+            return {"ok": False, "error": "Provide a valid dispatch code (e.g. XMAS-1059) and leg_number (1 or 2)."}
+        row = await self.bot.christmas_model.restore_cancelled_leg(code, leg_number)
+        if not row:
+            return {"ok": False, "error": f"No leg found for `{code}` Leg {leg_number}."}
+        if row.get("status") != "ARRIVED":
+            return {
+                "ok": False,
+                "error": f"`{code}` Leg {leg_number} is `{row.get('status')}` (already active/filed) and was not changed.",
+            }
+        return {"ok": True, "leg": row}
 
     async def admin_cancel_dispatch(self, dispatch_code: str) -> Dict[str, Any]:
         """Cancel a dispatch cleanly on IF Live and release its reserved PAX."""

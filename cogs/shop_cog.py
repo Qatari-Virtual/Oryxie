@@ -275,8 +275,9 @@ class ConfirmView(discord.ui.View):
                     extra_notes.append("⚠️ Could not open the Gift Box animation automatically; please contact staff.")
 
             suffix = ("\n" + "\n".join(extra_notes)) if extra_notes else ""
+            delivery_note = "\n🎄 Hours and all items will be delivered by staff on **25th December (Christmas)**!"
             await interaction.followup.send(
-                f"✅ Purchase successful! You bought **{item['name']}**.{suffix}",
+                f"✅ Purchase successful! You bought **{item['name']}**.{suffix}{delivery_note}",
                 ephemeral=True,
             )
 
@@ -315,6 +316,11 @@ class ShopView(discord.ui.View):
         for item in items:
             embed.add_field(name=item['name'], value=f"> {item['description']}", inline=False)
         await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @discord.ui.button(label="🛍️ Purchase History", style=discord.ButtonStyle.secondary, custom_id="shop_history")
+    async def history_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.cog.handle_purchase_history_click(interaction, self.shop_name)
     
     @discord.ui.button(label="⚙️ Management", style=discord.ButtonStyle.primary, custom_id="shop_manage")
     async def manage_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -610,6 +616,143 @@ class ShopCog(commands.Cog, name="Shop"):
         except Exception as exc:
             print(f"Shop exchange tickets error: {exc}")
             await interaction.followup.send(f"❌ Could not open Ticket Exchanger right now: {exc}", ephemeral=True)
+
+    async def handle_purchase_history_click(self, interaction: discord.Interaction, shop_name: str):
+        """Show the pilot's Cookie balance and shop purchase history."""
+        try:
+            pilot_result = await self.bot.pilots_model.identify_pilot(interaction.user)
+            if not pilot_result.get("success"):
+                return await interaction.followup.send(pilot_result["error_message"], ephemeral=True)
+
+            pilot = pilot_result["pilot_data"]
+            pilot_id = int(pilot["id"])
+
+            et_model = self.bot.event_transaction_model
+            if is_christmas_2026_shop(shop_name):
+                xmas_svc = getattr(self.bot, "christmas_service", None)
+                event_name = xmas_svc._event_name() if xmas_svc is not None else "christmas_2026_live"
+                currency_name = xmas_svc._cookie_currency() if xmas_svc is not None else "Cookies"
+            else:
+                event_name = et_model.event_name
+                currency_name = et_model.currency_name
+
+            rows = await et_model.get_strict_purchase_history(
+                pilot_id,
+                limit=None,
+                event_name=event_name,
+                currency_name=currency_name,
+            )
+
+            total_spent = 0
+            if rows:
+                grouped_items: dict[tuple[str, int], dict[str, int]] = {}
+                for r in rows:
+                    item_label = str(r.get("reason") or "").replace("Shop Purchase:", "", 1).strip()
+                    unit_cost = abs(int(r.get("amount") or 0))
+                    total_spent += unit_cost
+                    key = (item_label, unit_cost)
+                    if key not in grouped_items:
+                        grouped_items[key] = {"count": 0, "total": 0}
+                    grouped_items[key]["count"] += 1
+                    grouped_items[key]["total"] += unit_cost
+
+                history_lines = [
+                    f"• **{item_label}** : `{unit_cost:,}` : `{data['count']:,}` : `{data['total']:,}` cookies"
+                    for (item_label, unit_cost), data in grouped_items.items()
+                ]
+                history_text = "\n".join(history_lines)
+            else:
+                history_text = "No shop purchases yet."
+
+            shop = await self.shop_model.get_shop(shop_name)
+            color = self._parse_color(shop["color"]) if shop else discord.Color.red()
+            title = shop["title"] if shop and shop.get("title") else "🎄 QRV Christmas Shop - 2026 🎁🍪"
+
+            embed = discord.Embed(
+                title=f"🛍️ Purchase History — {title}",
+                description=f"**Total Spent:** `🍪 {total_spent:,} {currency_name}`",
+                color=color,
+            )
+            embed.add_field(
+                name="Purchases (Item : Unit Cost : Qty : Total)",
+                value=history_text[:1024],
+                inline=False,
+            )
+
+            if is_christmas_2026_shop(shop_name):
+                exchange_rows = await et_model.get_strict_ticket_exchanges(
+                    pilot_id,
+                    event_name=event_name,
+                    currency_name=currency_name,
+                )
+                class_order = ("FIRST", "BUSINESS", "ECONOMY")
+                class_specs = (
+                    xmas_svc._ticket_class_specs()
+                    if xmas_svc is not None
+                    else {
+                        "FIRST": {"label": "First Class", "cookie_rate": 3, "currency_name": "ChristmasTickets_First"},
+                        "BUSINESS": {"label": "Business Class", "cookie_rate": 2, "currency_name": "ChristmasTickets_Business"},
+                        "ECONOMY": {"label": "Economy Class", "cookie_rate": 1, "currency_name": "ChristmasTickets_Economy"},
+                    }
+                )
+                curr_to_key = {
+                    str(spec.get("currency_name") or "").strip().lower(): key
+                    for key, spec in class_specs.items()
+                }
+                grouped_exchanges: dict[str, dict[str, int]] = {}
+                for r in exchange_rows:
+                    reason = str(r.get("reason") or "")
+                    cookies = abs(int(r.get("amount") or 0))
+                    payload = reason.split("<-", 1)[1].strip() if "<-" in reason else ""
+                    parts = payload.split(None, 1)
+                    if len(parts) != 2:
+                        continue
+                    try:
+                        tickets_qty = int(parts[0].replace(",", ""))
+                    except ValueError:
+                        continue
+                    ticket_curr = parts[1].strip().lower()
+                    cls_key = curr_to_key.get(ticket_curr)
+                    if not cls_key:
+                        if "first" in ticket_curr:
+                            cls_key = "FIRST"
+                        elif "business" in ticket_curr:
+                            cls_key = "BUSINESS"
+                        else:
+                            cls_key = "ECONOMY"
+                    if cls_key not in grouped_exchanges:
+                        grouped_exchanges[cls_key] = {"count": 0, "cookies": 0, "tickets": 0}
+                    grouped_exchanges[cls_key]["count"] += 1
+                    grouped_exchanges[cls_key]["cookies"] += cookies
+                    grouped_exchanges[cls_key]["tickets"] += tickets_qty
+
+                if grouped_exchanges:
+                    ex_lines = []
+                    for cls_key in class_order:
+                        data = grouped_exchanges.get(cls_key)
+                        if not data:
+                            continue
+                        spec = class_specs.get(cls_key, {})
+                        label = spec.get("label") or cls_key.title()
+                        rate = int(spec.get("cookie_rate") or 1)
+                        ex_lines.append(
+                            f"• **{label}** : `{rate}` : `{data['count']:,}` : "
+                            f"`{data['cookies']:,}` cookies : `{data['tickets']:,}` tickets"
+                        )
+                    ex_text = "\n".join(ex_lines) if ex_lines else "No ticket exchanges yet."
+                else:
+                    ex_text = "No ticket exchanges yet."
+
+                embed.add_field(
+                    name="Ticket Exchanges (Class : Rate : Times : Cookies : Tickets)",
+                    value=ex_text[:1024],
+                    inline=False,
+                )
+
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        except Exception as exc:
+            print(f"Shop purchase history error: {exc}")
+            await interaction.followup.send(f"❌ Could not load purchase history right now: {exc}", ephemeral=True)
 
     async def shop_autocomplete(self, interaction: discord.Interaction, current: str):
         shops = await self.shop_model.get_all_shops()

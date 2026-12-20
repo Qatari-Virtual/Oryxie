@@ -46,13 +46,13 @@ class PersistentGiftView(discord.ui.View):
                     "name": "50 Flight Hours + Custom Role",
                     "color": 0xFFD700,
                     "icon": "🏅",
-                    "desc": "🎉 **Congratulations!** You've won 50 bonus flight hours and your very own custom Discord role! You get to choose the role name and image (subject to staff approval). Contact Ayush to claim your custom role!"
+                    "desc": "🎉 **Congratulations!** You've won 50 bonus flight hours and your very own custom Discord role! You get to choose the role name and image (subject to staff approval). Contact Ayush to claim your custom role! Hours and all items will be delivered by staff on **25th December (Christmas)**."
                 },
                 {
                     "name": "100 Flight Hours",
                     "color": 0x0099FF,
                     "icon": "✈️",
-                    "desc": "🚀 **Amazing!** You've been awarded 100 bonus flight hours! These have been added directly to your CC account."
+                    "desc": "🚀 **Amazing!** You've been awarded 100 bonus flight hours! Hours and all items will be delivered by staff on **25th December (Christmas)**."
                 },
                 {
                     "name": "Qatar Charter Holiday Route",

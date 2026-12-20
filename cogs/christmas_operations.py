@@ -111,7 +111,7 @@ This Christmas, **{target_pax:,} passengers** are travelling home from the East 
 - **`🎟️ My Tickets`** — Check your First / Business / Economy ticket balances and the leaderboard.
 - **`📋 My Dispatches`** — View your active Christmas flights and check if their PIREPs are filed.
 - **`🍪 Exchange Tickets`** — Available in the **Christmas Shop** to exchange your Christmas Tickets for Cookies.
-- **`🛍️ Shop Purchase History`** — Open the Christmas 2026 Shop and view your Cookie balance and shop purchase history.
+- **`🛍️ Purchase History`** — Available in the **Christmas Shop** to view your Cookie balance and shop purchase history.
 - **`🗑️ Remove Dispatch`** — Cancel your pre-takeoff dispatch or unassign a claimed Leg 2 return leg before takeoff.
 - **`📖 Guide`** — Opens this guide anytime!
 
@@ -1411,7 +1411,7 @@ class TicketExchangeModal(discord.ui.Modal):
             if xmas_cog is not None:
                 await xmas_cog.post_log_message(
                     f"🍪 **Ticket Exchange:** `{self.parent_view.pilot.get('callsign')}` exchanged "
-                    f"**{res['tickets_exchanged']:,} {self.class_label}** → **+{res['cookies_awarded']:,} Cookies**"
+                    f"**{res['tickets_spent']:,} {self.class_label}** → **+{res['cookies_awarded']:,} Cookies**"
                 )
         except Exception:
             log.exception("Failed posting Ticket Exchange to Christmas log channel")
@@ -1424,7 +1424,7 @@ class TicketExchangeModal(discord.ui.Modal):
                     self.parent_view.shop_name,
                     self.parent_view.pilot,
                     self.class_label,
-                    res["tickets_exchanged"],
+                    res["tickets_spent"],
                     res["cookies_awarded"],
                 )
         except Exception:
@@ -1433,7 +1433,7 @@ class TicketExchangeModal(discord.ui.Modal):
         refreshed = await self.parent_view.refresh_summary()
         await interaction.followup.send(
             content=(
-                f"✅ **Exchange Successful!** Exchanged **{res['tickets_exchanged']:,} {self.class_label} Tickets** → "
+                f"✅ **Exchange Successful!** Exchanged **{res['tickets_spent']:,} {self.class_label} Tickets** → "
                 f"🍪 **+{res['cookies_awarded']:,} Cookies** added!\n"
                 f"**New Cookie Balance:** 🍪 **{refreshed['cookie_balance']:,} Cookies**"
             ),
@@ -1598,16 +1598,6 @@ class ChristmasLiveBoardView(discord.ui.View):
     async def remove_dispatch_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self.cog.handle_remove_dispatch_click(interaction)
-
-    @discord.ui.button(
-        label="🛍️ Shop Purchase History",
-        style=discord.ButtonStyle.secondary,
-        custom_id="xmas_board:shop",
-        row=1,
-    )
-    async def shop_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        await self.cog.handle_shop_click(interaction)
 
 
 class ChristmasOperationsCog(commands.Cog):
@@ -2146,97 +2136,6 @@ class ChristmasOperationsCog(commands.Cog):
                 ephemeral=True,
             )
 
-    async def handle_shop_click(self, interaction: discord.Interaction) -> None:
-        """Open the Christmas 2026 Shop link and show the pilot's purchase history."""
-        try:
-            from cogs.shop_cog import ShopView, is_christmas_2026_shop
-
-            shop_cog = self.bot.get_cog("ShopCog")
-            if shop_cog is None:
-                await interaction.followup.send("❌ Shop system is currently unavailable.", ephemeral=True)
-                return
-
-            all_shops = await shop_cog.shop_model.get_all_shops()
-            target_shop = next(
-                (s for s in (all_shops or []) if str(s.get("shop_name") or "").strip().lower() == "christmas 2026"),
-                None,
-            ) or next(
-                (s for s in (all_shops or []) if is_christmas_2026_shop(s.get("shop_name"))),
-                None,
-            )
-            if not target_shop:
-                await interaction.followup.send("❌ Christmas 2026 Shop is not configured yet.", ephemeral=True)
-                return
-
-            shop_name = str(target_shop["shop_name"])
-            embed, image_file = await shop_cog._build_shop_embed_and_file(shop_name)
-            if embed is None:
-                await interaction.followup.send("❌ Could not load Christmas 2026 Shop.", ephemeral=True)
-                return
-
-            if target_shop.get("channel_id") and target_shop.get("message_id") and interaction.guild_id:
-                shop_url = (
-                    f"https://discord.com/channels/{interaction.guild_id}/"
-                    f"{target_shop['channel_id']}/{target_shop['message_id']}"
-                )
-                embed.add_field(
-                    name="🔗 Deployed Shop",
-                    value=f"[Jump to Christmas Shop]({shop_url})",
-                    inline=False,
-                )
-
-            pilot, _ = await self.bot.christmas_service.resolve_pilot_by_discord_id(interaction.user.id)
-            if pilot is not None:
-                pid = int(pilot["id"])
-                svc = self.bot.christmas_service
-                cookie_bal = await self.bot.event_transaction_model.get_strict_balance(
-                    pid,
-                    event_name=svc._event_name(),
-                    currency_name=svc._cookie_currency(),
-                )
-                rows = await self.bot.db_manager.fetch_all(
-                    """
-                    SELECT amount, reason, transaction_date
-                    FROM event_transactions
-                    WHERE pilot_id = %s
-                      AND event_name = %s
-                      AND currency_name = %s
-                      AND reason LIKE 'Shop Purchase:%%'
-                    ORDER BY transaction_date DESC, id DESC
-                    LIMIT 10
-                    """,
-                    (pid, svc._event_name(), svc._cookie_currency()),
-                )
-                if rows:
-                    history_lines = []
-                    for r in rows:
-                        item_label = str(r.get("reason") or "").replace("Shop Purchase:", "", 1).strip()
-                        cost = abs(int(r.get("amount") or 0))
-                        dt = r.get("transaction_date")
-                        dt_str = dt.strftime("%d %b") if hasattr(dt, "strftime") else str(dt or "")[:10]
-                        history_lines.append(f"• **{item_label}** — `{cost:,}` 🍪 *({dt_str})*")
-                    history_text = "\n".join(history_lines)
-                else:
-                    history_text = "No shop purchases yet."
-
-                embed.add_field(
-                    name=f"🛍️ Your Purchase History (🍪 {int(cookie_bal or 0):,} Cookies)",
-                    value=history_text[:1024],
-                    inline=False,
-                )
-
-            view = ShopView(shop_cog, shop_name)
-            if image_file is not None:
-                await interaction.followup.send(embed=embed, file=image_file, view=view, ephemeral=True)
-            else:
-                await interaction.followup.send(embed=embed, view=view, ephemeral=True)
-        except Exception as exc:
-            log.exception("Failed handling Christmas shop button for Discord user %s", interaction.user.id)
-            await interaction.followup.send(
-                f"❌ Could not open Christmas Shop right now: {exc}",
-                ephemeral=True,
-            )
-
     async def _start_leg_pirep_flow(
         self,
         target_message: discord.Message,
@@ -2458,6 +2357,35 @@ class ChristmasOperationsCog(commands.Cog):
         await self.refresh_live_board()
         await interaction.followup.send(
             f"✅ Cancelled `{res['dispatch_code']}` ({res['cancelled_rows']} row(s) updated).",
+            ephemeral=True,
+        )
+
+    @xmas_admin.command(name="restore_leg", description="Restore a wrongly cancelled leg so its PIREP can be filed")
+    @app_commands.describe(
+        dispatch_code="Dispatch code e.g. XMAS-1059",
+        leg_number="Leg number (1 or 2)",
+    )
+    @app_commands.choices(
+        leg_number=[
+            app_commands.Choice(name="Leg 1", value=1),
+            app_commands.Choice(name="Leg 2", value=2),
+        ]
+    )
+    async def admin_restore_leg(self, interaction: discord.Interaction, dispatch_code: str, leg_number: int):
+        await interaction.response.defer(ephemeral=True)
+        res = await self.bot.christmas_service.admin_restore_leg(dispatch_code, leg_number)
+        if not res.get("ok"):
+            await interaction.followup.send(f"❌ {res.get('error')}", ephemeral=True)
+            return
+        leg = res["leg"]
+        await self.post_log_message(
+            f"♻️ **Admin Restored Leg:** `{leg['dispatch_code']}` Leg {leg['leg_number']} "
+            f"(`{leg['registration']}` {leg['origin_icao']} → {leg['destination_icao']}) → `ARRIVED` by {interaction.user.mention}"
+        )
+        await self.refresh_live_board()
+        await interaction.followup.send(
+            f"✅ Restored `{leg['dispatch_code']}` Leg {leg['leg_number']} (`{leg['registration']}`) to `ARRIVED`. "
+            "The pilot can now click **📝 PIREPs** to file it.",
             ephemeral=True,
         )
 

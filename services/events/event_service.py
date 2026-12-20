@@ -227,23 +227,58 @@ class EventsService:
     async def send_saturday_publication_reminder_if_due(
         self, now: Optional[datetime] = None
     ) -> bool:
+        """Send 24h, 12h, and urgent 1h reminders only if the upcoming week's sheet is still blank."""
         now = _as_utc(now or utc_now())
         week_start = monday_of_week(now.date()) + timedelta(days=7)
-        reminder_at = datetime.combine(
-            week_start - timedelta(days=2),
-            time(16, 0),
-            tzinfo=timezone.utc,
-        )
         announcement_at = datetime.combine(
             week_start - timedelta(days=1),
             time(16, 0),
             tzinfo=timezone.utc,
         )
-        if now < reminder_at or now >= announcement_at:
+        t_24h = announcement_at - timedelta(hours=24)
+        t_12h = announcement_at - timedelta(hours=12)
+        t_1h = announcement_at - timedelta(hours=1)
+
+        if now < t_24h or now >= announcement_at:
             return False
 
+        if now < t_12h:
+            stage = "24h"
+        elif now < t_1h:
+            stage = "12h"
+        else:
+            stage = "1h"
+
         week_id = week_identifier(week_start)
-        if week_id in self._sent_saturday_reminders:
+        stage_key = f"{week_id}:{stage}"
+        if stage_key in self._sent_saturday_reminders:
+            return False
+
+        lease_token = await self.model.try_begin_blank_schedule_reminder(
+            stage_key, week_start, now
+        )
+        if not lease_token:
+            self._sent_saturday_reminders.add(stage_key)
+            return False
+
+        try:
+            events, _ = await self.fetch_week_events(week_start)
+        except Exception as exc:
+            await self.model.mark_blank_schedule_reminder_pending(
+                stage_key, lease_token, str(exc)
+            )
+            logger.exception(
+                "Could not check the Google Sheets schedule for %s (%s reminder); it will be retried.",
+                week_id,
+                stage,
+            )
+            return False
+
+        if events:
+            await self.model.mark_blank_schedule_reminder_not_needed(
+                stage_key, lease_token
+            )
+            self._sent_saturday_reminders.add(stage_key)
             return False
 
         role_ids = tuple(
@@ -257,55 +292,104 @@ class EventsService:
             )
         )
         if not role_ids:
+            await self.model.mark_blank_schedule_reminder_pending(
+                stage_key,
+                lease_token,
+                "Weekly reminders require configured CMO/Marketing Manager role IDs.",
+            )
             logger.error(
-                "Saturday 24-hour reminders require configured CMO/Marketing "
-                "Manager role IDs."
+                "Weekly %s reminders require configured CMO/Marketing Manager role IDs.",
+                stage,
             )
             return False
 
         channel = await self._staff_reminder_channel()
         if channel is None:
+            await self.model.mark_blank_schedule_reminder_pending(
+                stage_key,
+                lease_token,
+                "The configured activity/staff reminder channel is unavailable.",
+            )
             logger.error(
-                "Cannot send the Saturday 24-hour reminder for %s: "
+                "Cannot send the %s reminder for %s: "
                 "the activity/staff reminder channel is unavailable.",
+                stage,
                 week_id,
             )
             return False
 
-        marker = _hidden_text_marker(f"sat-24h:{week_id}")
-        bot_user = getattr(self.bot, "user", None)
-        async for existing_msg in channel.history(limit=50):
-            if (
-                bot_user is not None
-                and getattr(existing_msg.author, "id", None) == bot_user.id
-                and marker in (existing_msg.content or "")
-            ):
-                self._sent_saturday_reminders.add(week_id)
-                return False
+        if not await self.model.try_start_blank_schedule_reminder_delivery(
+            stage_key, lease_token
+        ):
+            return False
 
         announcement_timestamp = int(announcement_at.timestamp())
         mentions = " ".join(f"<@&{role_id}>" for role_id in role_ids)
-        content = (
-            "⏰ **WEEKLY EVENTS 24-HOUR REMINDER** ⏰\n\n"
-            f"{mentions}\n\n"
-            "This is a 24-hour reminder before the weekly events schedule is "
-            "automatically published.\n\n"
-            f"📢 **Automatic announcement:** "
-            f"<t:{announcement_timestamp}:F>\n\n"
-            f"⏳ **Time remaining:** <t:{announcement_timestamp}:R>\n\n"
-            "Please ensure the Google Sheet is up to date."
-            f"{marker}"
-        )
+        if stage == "24h":
+            content = (
+                "⏰ **WEEKLY EVENTS 24-HOUR REMINDER** ⏰\n\n"
+                f"{mentions}\n\n"
+                "This is a 24-hour reminder before the weekly events schedule is "
+                "automatically published.\n\n"
+                f"📢 **Automatic announcement:** "
+                f"<t:{announcement_timestamp}:F>\n\n"
+                f"⏳ **Time remaining:** <t:{announcement_timestamp}:R>\n\n"
+                "Please ensure the Google Sheet is up to date."
+            )
+        elif stage == "12h":
+            content = (
+                "⏰ **WEEKLY EVENTS 12-HOUR REMINDER** ⏰\n\n"
+                f"{mentions}\n\n"
+                "The Google Sheet for the upcoming week's events is still not updated, "
+                "and there are **12 hours** remaining before automatic publication.\n\n"
+                f"📢 **Automatic announcement:** "
+                f"<t:{announcement_timestamp}:F>\n\n"
+                f"⏳ **Time remaining:** <t:{announcement_timestamp}:R>\n\n"
+                "Please update the Google Sheet as soon as possible."
+            )
+        else:
+            content = (
+                "🚨 **URGENT: WEEKLY EVENTS 1-HOUR REMINDER** 🚨\n\n"
+                f"{mentions}\n\n"
+                "**Hurry!** Less than **1 hour** remains before the weekly events schedule "
+                "is automatically published, and the Google Sheet is still empty!\n\n"
+                f"📢 **Automatic announcement:** "
+                f"<t:{announcement_timestamp}:F>\n\n"
+                f"⏳ **Time remaining:** <t:{announcement_timestamp}:R>\n\n"
+                "Please fill in the Google Sheet immediately!"
+            )
+
         allowed_mentions = discord.AllowedMentions(
             roles=[discord.Object(id=role_id) for role_id in role_ids],
             users=False,
             everyone=False,
             replied_user=False,
         )
-        await channel.send(content, allowed_mentions=allowed_mentions)
-        if len(self._sent_saturday_reminders) >= 16:
+        try:
+            message = await channel.send(content, allowed_mentions=allowed_mentions)
+            marked_sent = await self.model.mark_blank_schedule_reminder_sent(
+                stage_key, lease_token, message.id
+            )
+            if not marked_sent:
+                raise RuntimeError(
+                    "The weekly publication reminder was sent but its state "
+                    "could not be recorded."
+                )
+        except Exception as exc:
+            await self.model.mark_blank_schedule_reminder_unknown(
+                stage_key, lease_token, str(exc)
+            )
+            logger.exception(
+                "Delivery of the %s reminder for %s is uncertain; "
+                "it will not be retried automatically.",
+                stage,
+                week_id,
+            )
+            return False
+
+        if len(self._sent_saturday_reminders) >= 48:
             self._sent_saturday_reminders.clear()
-        self._sent_saturday_reminders.add(week_id)
+        self._sent_saturday_reminders.add(stage_key)
         return True
 
     async def publish_automatic(

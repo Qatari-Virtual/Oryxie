@@ -351,6 +351,38 @@ class ChristmasModel:
         )
         return bool(affected)
 
+    async def restore_cancelled_leg(self, dispatch_code: str, leg_number: int) -> Optional[Dict[str, Any]]:
+        """Restore a CANCELLED unfiled leg back to ARRIVED so the pilot can file its PIREP."""
+        code = str(dispatch_code).strip().upper()
+        leg_num = int(leg_number)
+        row = await self.db.fetch_one(
+            f"{self._LEG_SELECT} "
+            "WHERE cd.event_name = %s AND cd.dispatch_code = %s AND cd.leg_number = %s",
+            (self.event_name, code, leg_num),
+        )
+        if not row:
+            return None
+        if row.get("status") != self.STATUS_CANCELLED or row.get("pirep_id") is not None or int(row.get("pax_credited") or 0) != 0:
+            return row
+        await self.db.execute(
+            """
+            UPDATE christmas_dispatches
+            SET status = %s
+            WHERE event_name = %s
+              AND dispatch_code = %s
+              AND leg_number = %s
+              AND status = %s
+              AND pirep_id IS NULL
+              AND pax_credited = 0
+            """,
+            (self.STATUS_ARRIVED, self.event_name, code, leg_num, self.STATUS_CANCELLED),
+        )
+        return await self.db.fetch_one(
+            f"{self._LEG_SELECT} "
+            "WHERE cd.event_name = %s AND cd.dispatch_code = %s AND cd.leg_number = %s",
+            (self.event_name, code, leg_num),
+        )
+
     async def claim_pax_credit(self, schedule_id: str) -> bool:
         """Atomically mark a passenger-carrying leg as credited (returns True once)."""
         affected = await self.db.execute(
