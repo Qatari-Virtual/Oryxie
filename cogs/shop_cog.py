@@ -21,12 +21,6 @@ def is_christmas_flyer_role_item(item: dict) -> bool:
     return "christmas flyer" in name
 
 
-def is_special_gift_box_item(item: dict) -> bool:
-    """Return True when the item should trigger the animated Gift Box reveal."""
-    name = str(item.get("name") or "").strip().lower()
-    return "gift box" in name
-
-
 def is_christmas_2026_shop(shop_name: str) -> bool:
     """Return True when the shop belongs to Christmas Operations 2026."""
     name = str(shop_name or "").lower()
@@ -238,42 +232,6 @@ class ConfirmView(discord.ui.View):
                 else:
                     extra_notes.append("⚠️ Christmas Flyer role not found in this server; please contact staff.")
 
-            if is_special_gift_box_item(item):
-                try:
-                    from cogs.gift_box import PersistentGiftView
-
-                    gift_embed = discord.Embed(
-                        title="🎁 SPECIAL GIFT BOX DELIVERY",
-                        description="*Click the button below to open your gift!*",
-                        color=0xFF6B6B,
-                    )
-                    gift_embed.add_field(name="Recipient", value=interaction.user.mention, inline=True)
-                    gift_embed.add_field(name="Item", value=f"**{item['name']}**", inline=True)
-                    gift_embed.set_footer(text="This gift box expires in 72 hours • Christmas 2026")
-                    gift_view = PersistentGiftView(interaction.user.id)
-
-                    sent_public = False
-                    if interaction.channel is not None:
-                        try:
-                            await interaction.channel.send(
-                                content=f"🎁 {interaction.user.mention} purchased a **{item['name']}**!",
-                                embed=gift_embed,
-                                view=gift_view,
-                            )
-                            sent_public = True
-                        except (discord.Forbidden, discord.HTTPException) as exc:
-                            print(f"Could not post gift box in channel: {exc}")
-                    if not sent_public:
-                        await interaction.followup.send(
-                            content=f"🎁 {interaction.user.mention}, open your **{item['name']}** below!",
-                            embed=gift_embed,
-                            view=gift_view,
-                            ephemeral=True,
-                        )
-                except Exception as exc:
-                    print(f"Failed sending Special Gift Box view: {exc}")
-                    extra_notes.append("⚠️ Could not open the Gift Box animation automatically; please contact staff.")
-
             suffix = ("\n" + "\n".join(extra_notes)) if extra_notes else ""
             delivery_note = "\n🎄 Hours and all items will be delivered by staff on **25th December (Christmas)**!"
             await interaction.followup.send(
@@ -321,6 +279,11 @@ class ShopView(discord.ui.View):
     async def history_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self.cog.handle_purchase_history_click(interaction, self.shop_name)
+
+    @discord.ui.button(label="🍪 My Cookie Balance", style=discord.ButtonStyle.secondary, custom_id="shop_cookie_balance")
+    async def cookie_balance_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.cog.handle_cookie_balance_click(interaction, self.shop_name)
     
     @discord.ui.button(label="⚙️ Management", style=discord.ButtonStyle.primary, custom_id="shop_manage")
     async def manage_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -616,6 +579,38 @@ class ShopCog(commands.Cog, name="Shop"):
         except Exception as exc:
             print(f"Shop exchange tickets error: {exc}")
             await interaction.followup.send(f"❌ Could not open Ticket Exchanger right now: {exc}", ephemeral=True)
+
+    async def handle_cookie_balance_click(self, interaction: discord.Interaction, shop_name: str):
+        """Show only the pilot's current Cookie balance."""
+        try:
+            pilot_result = await self.bot.pilots_model.identify_pilot(interaction.user)
+            if not pilot_result.get("success"):
+                return await interaction.followup.send(pilot_result["error_message"], ephemeral=True)
+
+            pilot = pilot_result["pilot_data"]
+            pilot_id = int(pilot["id"])
+
+            et_model = self.bot.event_transaction_model
+            if is_christmas_2026_shop(shop_name):
+                xmas_svc = getattr(self.bot, "christmas_service", None)
+                event_name = xmas_svc._event_name() if xmas_svc is not None else "christmas_2026_live"
+                currency_name = xmas_svc._cookie_currency() if xmas_svc is not None else "Cookies"
+            else:
+                event_name = et_model.event_name
+                currency_name = et_model.currency_name
+
+            cookie_bal = await et_model.get_strict_balance(
+                pilot_id,
+                event_name=event_name,
+                currency_name=currency_name,
+            )
+            await interaction.followup.send(
+                f"🍪 **Your Cookie Balance:** **{int(cookie_bal or 0):,} {currency_name}**",
+                ephemeral=True,
+            )
+        except Exception as exc:
+            print(f"Shop cookie balance error: {exc}")
+            await interaction.followup.send(f"❌ Could not load your Cookie balance right now: {exc}", ephemeral=True)
 
     async def handle_purchase_history_click(self, interaction: discord.Interaction, shop_name: str):
         """Show the pilot's Cookie balance and shop purchase history."""

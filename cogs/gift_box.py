@@ -8,10 +8,37 @@ from typing import Dict, Set
 
 logger = logging.getLogger('oryxie')
 
+GIFT_ITEMS = [
+    {
+        "id": "50h_role",
+        "name": "50 Flight Hours + Custom Role",
+        "color": 0xFFD700,
+        "icon": "🏅",
+        "desc": "🎉 **Congratulations!** You've won 50 bonus flight hours and your very own custom Discord role! You get to choose the role name and image (subject to staff approval). Contact Ayush to claim your custom role! Hours and all items will be delivered by staff on **25th December (Christmas)**."
+    },
+    {
+        "id": "100h",
+        "name": "100 Flight Hours",
+        "color": 0x0099FF,
+        "icon": "✈️",
+        "desc": "🚀 **Amazing!** You've been awarded 100 bonus flight hours! Hours and all items will be delivered by staff on **25th December (Christmas)**."
+    },
+    {
+        "id": "charter_route",
+        "name": "Qatar Charter Holiday Route",
+        "color": 0x8D0004,
+        "icon": "🗺️",
+        "desc": "🌍 **Incredible!** You've unlocked one Qatar Charter Holiday Route with 3× multiplier! You can fly to or from DOHA (OTHH) to ANY airport worldwide using any Qatar Airways fleet aircraft - even if it's not a real Qatar Airways route! You can use this route ONE TIME with the 3× multiplier."
+    }
+]
+
+
 class PersistentGiftView(discord.ui.View):
-    def __init__(self, target_user_id: int):
+    def __init__(self, target_user_id: int, mode: str = None, gift: str = None):
         super().__init__(timeout=259200)  # 72 hours
         self.target_user_id = target_user_id
+        self.mode = mode  # "include" | "exclude" | None
+        self.gift = gift  # gift id from GIFT_ITEMS | None
         self.opened = False
         
     @discord.ui.button(label='Open Gift Box', style=discord.ButtonStyle.primary, emoji='🎁')
@@ -41,26 +68,7 @@ class PersistentGiftView(discord.ui.View):
             logger.info("DEBUG: Starting gift animation")
             
             # Define rewards
-            items = [
-                {
-                    "name": "50 Flight Hours + Custom Role",
-                    "color": 0xFFD700,
-                    "icon": "🏅",
-                    "desc": "🎉 **Congratulations!** You've won 50 bonus flight hours and your very own custom Discord role! You get to choose the role name and image (subject to staff approval). Contact Ayush to claim your custom role! Hours and all items will be delivered by staff on **25th December (Christmas)**."
-                },
-                {
-                    "name": "100 Flight Hours",
-                    "color": 0x0099FF,
-                    "icon": "✈️",
-                    "desc": "🚀 **Amazing!** You've been awarded 100 bonus flight hours! Hours and all items will be delivered by staff on **25th December (Christmas)**."
-                },
-                {
-                    "name": "Qatar Charter Holiday Route",
-                    "color": 0x8D0004,
-                    "icon": "🗺️",
-                    "desc": "🌍 **Incredible!** You've unlocked one Qatar Charter Holiday Route with 3× multiplier! You can fly to or from DOHA (OTHH) to ANY airport worldwide using any Qatar Airways fleet aircraft - even if it's not a real Qatar Airways route! You can use this route ONE TIME with the 3× multiplier."
-                }
-            ]
+            items = GIFT_ITEMS
 
             # Animation Phase 1 - Progress 10%
             logger.info("DEBUG: Creating phase 1 embed")
@@ -106,31 +114,44 @@ class PersistentGiftView(discord.ui.View):
             # Reveal Phase - Smart selection to avoid duplicates
             logger.info("DEBUG: Starting reveal phase")
             
-            # Get user's previous win if any
+            # Get user's previous wins set to avoid duplicates
             user_id = interaction.user.id
             cog = interaction.client.get_cog('GiftBoxCog')
-            previous_win = getattr(cog, 'user_previous_wins', {}).get(user_id) if cog else None
-            
-            # Filter out previous win to ensure variety
-            available_items = items.copy()
-            if previous_win:
-                available_items = [item for item in items if item['name'] != previous_win]
-                logger.info(f"DEBUG: Filtered out previous win '{previous_win}', {len(available_items)} items available")
-            
-            # If somehow all items were filtered out, use all items
-            if not available_items:
-                available_items = items
-                logger.info("DEBUG: No items available after filtering, using all items")
-            
+            previous_wins = getattr(cog, 'user_previous_wins', {}).get(user_id, set()) if cog else set()
+            if isinstance(previous_wins, str):
+                previous_wins = {previous_wins}
+
+            if self.mode == "include" and self.gift:
+                available_items = [item for item in items if item["id"] == self.gift]
+                if not available_items:
+                    available_items = items.copy()
+                logger.info(f"DEBUG: Include-only gift filter applied for '{self.gift}'")
+            else:
+                pool = items.copy()
+                if self.mode == "exclude" and self.gift:
+                    pool = [item for item in pool if item["id"] != self.gift]
+                    logger.info(f"DEBUG: Exclude-only gift filter applied for '{self.gift}', {len(pool)} items in pool")
+
+                available_items = [item for item in pool if item["name"] not in previous_wins]
+                if not available_items:
+                    available_items = pool if pool else items.copy()
+                    logger.info("DEBUG: All eligible gifts previously won, resetting pool")
+
             winning_item = random.choice(available_items)
-            
-            # Store this win for next time
+
+            # Store this win so repeated gifts avoid duplicates
             if cog:
                 if not hasattr(cog, 'user_previous_wins'):
                     cog.user_previous_wins = {}
-                cog.user_previous_wins[user_id] = winning_item['name']
-            
-            logger.info(f"DEBUG: Selected item: {winning_item['name']} (previous: {previous_win})")
+                updated_wins = cog.user_previous_wins.get(user_id, set())
+                if isinstance(updated_wins, str):
+                    updated_wins = {updated_wins}
+                else:
+                    updated_wins = set(updated_wins)
+                updated_wins.add(winning_item['name'])
+                cog.user_previous_wins[user_id] = updated_wins
+
+            logger.info(f"DEBUG: Selected item: {winning_item['name']} (previous: {previous_wins})")
             
             reveal_embed = discord.Embed(
                 title=f"{winning_item['icon']} CONGRATULATIONS!",
@@ -158,11 +179,40 @@ class GiftBoxCog(commands.Cog):
         self.user_previous_wins = {}  # Track previous wins per user
 
     @app_commands.command(name="send_gift", description="Send a gift box to a pilot by their 3-digit callsign")
-    @app_commands.describe(callsign="3-digit pilot callsign (e.g., 001, 123)")
-    async def send_gift(self, interaction: discord.Interaction, callsign: str):
+    @app_commands.describe(
+        callsign="3-digit pilot callsign (e.g., 001, 123)",
+        mode="Whether to include only or exclude only the selected gift",
+        gift="Which gift to include or exclude",
+    )
+    @app_commands.choices(
+        mode=[
+            app_commands.Choice(name="Exclude Only", value="exclude"),
+            app_commands.Choice(name="Include Only", value="include"),
+        ],
+        gift=[
+            app_commands.Choice(name="50 Flight Hours + Custom Role", value="50h_role"),
+            app_commands.Choice(name="100 Flight Hours", value="100h"),
+            app_commands.Choice(name="Qatar Charter Holiday Route", value="charter_route"),
+        ],
+    )
+    async def send_gift(
+        self,
+        interaction: discord.Interaction,
+        callsign: str,
+        mode: app_commands.Choice[str] = None,
+        gift: app_commands.Choice[str] = None,
+    ):
         # Check if user has administrator permission
         if not interaction.user.guild_permissions.administrator:
             await interaction.response.send_message("❌ You don't have permission to send gift boxes!", ephemeral=True)
+            return
+
+        # Require both mode and gift if either is provided
+        if bool(mode) != bool(gift):
+            await interaction.response.send_message(
+                "❌ Please select **both** `mode` (Exclude Only / Include Only) and `gift`, or leave both empty for a random gift.",
+                ephemeral=True,
+            )
             return
             
         # Validate callsign format
@@ -204,11 +254,16 @@ class GiftBoxCog(commands.Cog):
             embed.set_footer(text="This gift box expires in 72 hours • Christmas 2026")
             
             # Create persistent view
-            view = PersistentGiftView(target_user.id)
+            selected_mode = mode.value if mode else None
+            selected_gift = gift.value if gift else None
+            view = PersistentGiftView(target_user.id, mode=selected_mode, gift=selected_gift)
             
             await interaction.response.send_message(content=message_content, embed=embed, view=view)
             
-            logger.info(f"Gift box sent to {target_user.display_name} (ID: {target_user.id}) by {interaction.user.display_name}")
+            logger.info(
+                f"Gift box sent to {target_user.display_name} (ID: {target_user.id}) by {interaction.user.display_name} "
+                f"(mode={selected_mode}, gift={selected_gift})"
+            )
             
         except Exception as e:
             logger.error(f"Error in send_gift command: {e}")
