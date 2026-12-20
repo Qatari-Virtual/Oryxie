@@ -366,3 +366,29 @@ class EventTransactionModel:
             """
             args = (ev, *clean, int(limit))
         return await self.db.fetch_all(query, args) or []
+
+    async def get_strict_purchase_history(
+        self,
+        pilot_id: int,
+        limit: int = 10,
+        event_name: Optional[str] = None,
+        currency_name: Optional[str] = None,
+        reason_prefix: str = "Shop Purchase:",
+    ) -> List[Dict[str, Any]]:
+        """Fetch recent shop purchase transactions for a pilot, filtered by event and currency."""
+        ev = event_name or self.event_name
+        curr = currency_name or self.currency_name
+        query = """
+            SELECT amount, reason, transaction_date
+            FROM event_transactions
+            WHERE pilot_id = %s
+              AND event_name = %s
+              AND currency_name = %s
+              AND reason LIKE %s
+            ORDER BY transaction_date DESC, id DESC
+            LIMIT %s
+        """
+        return await self.db.fetch_all(
+            query,
+            (int(pilot_id), ev, curr, f"{reason_prefix}%", int(limit)),
+        ) or []

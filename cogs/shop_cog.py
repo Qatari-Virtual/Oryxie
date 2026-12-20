@@ -315,6 +315,11 @@ class ShopView(discord.ui.View):
         for item in items:
             embed.add_field(name=item['name'], value=f"> {item['description']}", inline=False)
         await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @discord.ui.button(label="🛍️ Purchase History", style=discord.ButtonStyle.secondary, custom_id="shop_history")
+    async def history_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.cog.handle_purchase_history_click(interaction, self.shop_name)
     
     @discord.ui.button(label="⚙️ Management", style=discord.ButtonStyle.primary, custom_id="shop_manage")
     async def manage_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -610,6 +615,69 @@ class ShopCog(commands.Cog, name="Shop"):
         except Exception as exc:
             print(f"Shop exchange tickets error: {exc}")
             await interaction.followup.send(f"❌ Could not open Ticket Exchanger right now: {exc}", ephemeral=True)
+
+    async def handle_purchase_history_click(self, interaction: discord.Interaction, shop_name: str):
+        """Show the pilot's Cookie balance and shop purchase history."""
+        try:
+            pilot_result = await self.bot.pilots_model.identify_pilot(interaction.user)
+            if not pilot_result.get("success"):
+                return await interaction.followup.send(pilot_result["error_message"], ephemeral=True)
+
+            pilot = pilot_result["pilot_data"]
+            pilot_id = int(pilot["id"])
+            callsign = pilot.get("callsign") or interaction.user.display_name
+
+            et_model = self.bot.event_transaction_model
+            if is_christmas_2026_shop(shop_name):
+                xmas_svc = getattr(self.bot, "christmas_service", None)
+                event_name = xmas_svc._event_name() if xmas_svc is not None else "christmas_2026_live"
+                currency_name = xmas_svc._cookie_currency() if xmas_svc is not None else "Cookies"
+            else:
+                event_name = et_model.event_name
+                currency_name = et_model.currency_name
+
+            cookie_bal = await et_model.get_strict_balance(
+                pilot_id,
+                event_name=event_name,
+                currency_name=currency_name,
+            )
+            rows = await et_model.get_strict_purchase_history(
+                pilot_id,
+                limit=15,
+                event_name=event_name,
+                currency_name=currency_name,
+            )
+
+            if rows:
+                history_lines = []
+                for r in rows:
+                    item_label = str(r.get("reason") or "").replace("Shop Purchase:", "", 1).strip()
+                    cost = abs(int(r.get("amount") or 0))
+                    dt = r.get("transaction_date")
+                    dt_str = dt.strftime("%d %b %Y") if hasattr(dt, "strftime") else str(dt or "")[:10]
+                    history_lines.append(f"• **{item_label}** — `{cost:,}` 🍪 *({dt_str})*")
+                history_text = "\n".join(history_lines)
+            else:
+                history_text = "No shop purchases yet."
+
+            shop = await self.shop_model.get_shop(shop_name)
+            color = self._parse_color(shop["color"]) if shop else discord.Color.red()
+            title = shop["title"] if shop and shop.get("title") else "🎄 QRV Christmas Shop - 2026 🎁🍪"
+
+            embed = discord.Embed(
+                title=f"🛍️ Purchase History — {title}",
+                description=f"**Pilot:** `{callsign}`\n**Balance:** `🍪 {int(cookie_bal or 0):,} {currency_name}`",
+                color=color,
+            )
+            embed.add_field(
+                name="Recent Purchases",
+                value=history_text[:1024],
+                inline=False,
+            )
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        except Exception as exc:
+            print(f"Shop purchase history error: {exc}")
+            await interaction.followup.send(f"❌ Could not load purchase history right now: {exc}", ephemeral=True)
 
     async def shop_autocomplete(self, interaction: discord.Interaction, current: str):
         shops = await self.shop_model.get_all_shops()
