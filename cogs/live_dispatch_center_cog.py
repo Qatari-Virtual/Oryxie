@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -21,10 +22,31 @@ DISPATCH_CENTER_BANNER_FILENAME = "QRV fleet.png"
 DISPATCH_CENTER_ATTACHMENT_NAME = "qrv_fleet.png"
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 
-# Target channel for Christmas-style public PIREP handoff (same as Christmas Ops).
-FLEET_PIREP_CHANNEL_ID = int(
-    os.getenv("FLEET_PIREP_CHANNEL_ID", "1578097344463896636") or 1578097344463896636
-)
+DISPATCH_CENTER_CONFIG_PATH = ASSETS_DIR / "live_dispatch_center_config.json"
+DEFAULT_FLEET_PIREP_CHANNEL_ID = 1555245850312187924
+
+
+def _load_fleet_pirep_channel_id() -> int:
+    """Load the Live Fleet Dispatch Center PIREP/log channel ID from config."""
+    try:
+        with DISPATCH_CENTER_CONFIG_PATH.open("r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        val = int(cfg.get("fleet_pirep_channel_id") or 0)
+        if val > 0:
+            return val
+    except FileNotFoundError:
+        log.warning("Dispatch Center config not found at %s; using default.", DISPATCH_CENTER_CONFIG_PATH)
+    except Exception as exc:
+        log.warning("Failed reading %s: %s; using default.", DISPATCH_CENTER_CONFIG_PATH, exc)
+
+    env_val = os.getenv("FLEET_PIREP_CHANNEL_ID", "").strip()
+    if env_val.isdigit() and int(env_val) > 0:
+        return int(env_val)
+    return DEFAULT_FLEET_PIREP_CHANNEL_ID
+
+
+# Target channel for Live Fleet Dispatch Center public PIREP handoff/logs.
+FLEET_PIREP_CHANNEL_ID = _load_fleet_pirep_channel_id()
 
 # Role guard matching cogs/fleet_pirep_cog.py
 FLEET_ROLE_ID = 1484645309983490119
@@ -509,14 +531,15 @@ class LiveDispatchCenterCog(commands.Cog):
             )
             return
 
-        pirep_channel = self.bot.get_channel(FLEET_PIREP_CHANNEL_ID)
+        pirep_channel_id = _load_fleet_pirep_channel_id()
+        pirep_channel = self.bot.get_channel(pirep_channel_id)
         if pirep_channel is None:
             try:
-                pirep_channel = await self.bot.fetch_channel(FLEET_PIREP_CHANNEL_ID)
+                pirep_channel = await self.bot.fetch_channel(pirep_channel_id)
             except Exception as exc:
                 log.warning(
                     "Could not resolve Fleet PIREP channel %s: %s",
-                    FLEET_PIREP_CHANNEL_ID,
+                    pirep_channel_id,
                     exc,
                 )
                 await interaction.followup.send(
@@ -530,7 +553,7 @@ class LiveDispatchCenterCog(commands.Cog):
                 f"{interaction.user.mention} 🔄 Loading fleet aircraft for PIREP filing..."
             )
             await interaction.followup.send(
-                f"✅ Started your PIREP flow in <#{FLEET_PIREP_CHANNEL_ID}> → [Jump to message]({starter_msg.jump_url})",
+                f"✅ Started your PIREP flow in <#{pirep_channel_id}> → [Jump to message]({starter_msg.jump_url})",
                 ephemeral=True,
             )
 
