@@ -1159,6 +1159,89 @@ class FleetPirepCog(commands.Cog):
 
         return choices
 
+    async def start_fleet_pirep_on_message(
+        self,
+        target_message: discord.Message,
+        owner_discord_id: int,
+        frame: str,
+        pilot_1: Optional[discord.Member] = None,
+        pilot_2: Optional[discord.Member] = None,
+    ) -> None:
+        """Load recent IF Live flights for a frame and edit target_message with the selection/fallback UI."""
+        owner_mention = f"<@{owner_discord_id}>"
+        await target_message.edit(
+            content=f"{owner_mention} 🔄 Fetching recent flights for `{frame}` from Infinite Flight...",
+            embed=None,
+            view=None,
+        )
+        frames_map = await self._get_live_fleet_frames_fast(timeout_seconds=8.0)
+
+        matched_key = next(
+            (k for k in frames_map if k.upper() == frame.strip().upper()),
+            None,
+        )
+        if not matched_key:
+            await target_message.edit(
+                content=f"{owner_mention} ❌ Invalid frame selected.",
+                embed=None,
+                view=None,
+            )
+            return
+
+        frame_data = dict(frames_map[matched_key])
+        org_ac_id = await self._resolve_org_aircraft_id(matched_key, frame_data)
+
+        fallback_reason = "IF Live aircraft UUID is currently unavailable for this frame."
+        if org_ac_id:
+            pirep_service = self._get_pirep_service()
+            flight_res = await pirep_service.fetch_aircraft_completed_flights(
+                org_ac_id,
+                limit=4,
+                page_size=10,
+            )
+            if flight_res.get("success") and flight_res.get("flights"):
+                sel_view = FleetFlightSelectionView(
+                    self,
+                    matched_key,
+                    frame_data,
+                    flight_res["flights"],
+                    owner_discord_id,
+                    preset_pilot1=pilot_1,
+                    preset_pilot2=pilot_2,
+                )
+                await target_message.edit(
+                    content=f"{owner_mention}, please select a flight:",
+                    embed=sel_view.build_embed(),
+                    view=sel_view,
+                )
+                return
+            if flight_res.get("error"):
+                fallback_reason = f"Could not load IF Live flight log (`{flight_res['error']}`)."
+            else:
+                fallback_reason = "No completed (`status = 1`) flights were found in recent IF Live history for this frame."
+
+        fallback_embed = discord.Embed(
+            title=f"📝 Manual Fleet PIREP · {matched_key}",
+            description=(
+                f"{fallback_reason}\n\n"
+                "Click **📝 Open Manual Entry** below to enter route, flight time, and date manually."
+            ),
+            color=0xFFA500,
+        )
+        fallback_view = FleetManualFallbackView(
+            self,
+            matched_key,
+            frame_data,
+            owner_discord_id,
+            preset_pilot1=pilot_1,
+            preset_pilot2=pilot_2,
+        )
+        await target_message.edit(
+            content=owner_mention,
+            embed=fallback_embed,
+            view=fallback_view,
+        )
+
     @app_commands.command(name="live_fleet_pirep", description="File a fleet PIREP from recent IF Live flights or manual entry")
     @app_commands.checks.has_any_role(*ALLOWED_ROLE_IDS)
     @app_commands.autocomplete(frame=frame_autocomplete)

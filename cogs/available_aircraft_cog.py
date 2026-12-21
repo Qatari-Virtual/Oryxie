@@ -286,7 +286,7 @@ def _queue_group(assigned_before):
 class AvailabilityView(discord.ui.View):
     """Public, paginated aircraft availability list."""
 
-    def __init__(self, cog, rows, failed_count=0, page=0, stopped_rows=None):
+    def __init__(self, cog, rows, failed_count=0, page=0, stopped_rows=None, include_book_button=False):
         super().__init__(timeout=None)
 
         self.cog = cog
@@ -294,6 +294,7 @@ class AvailabilityView(discord.ui.View):
         self.stopped_rows = list(stopped_rows or [])
         self.failed_count = failed_count
         self.page = page
+        self.include_book_button = include_book_button
         self.pages = self._build_pages()
 
         self._update_buttons()
@@ -351,6 +352,16 @@ class AvailabilityView(discord.ui.View):
         )
         refresh.callback = self.refresh_list
         self.add_item(refresh)
+
+        if self.include_book_button:
+            book = discord.ui.Button(
+                label="Book Flight",
+                style=discord.ButtonStyle.success,
+                emoji="🛫",
+                custom_id="available-aircraft:book-flight",
+            )
+            book.callback = self.book_flight
+            self.add_item(book)
 
     def make_embed(self):
         total_pages = max(1, len(self.pages))
@@ -474,6 +485,7 @@ class AvailabilityView(discord.ui.View):
                 failed_count=failed_count,
                 page=page,
                 stopped_rows=stopped_rows,
+                include_book_button=self.include_book_button,
             )
             updated_view.page = min(
                 max(0, page),
@@ -504,6 +516,16 @@ class AvailabilityView(discord.ui.View):
             self._message_page(interaction),
             force_refresh=True,
         )
+
+    async def book_flight(self, interaction):
+        request_cog = self.cog.bot.get_cog("RequestFlightCog")
+        if request_cog is None or not hasattr(request_cog, "start_request_flight_flow"):
+            await interaction.response.send_message(
+                "Flight booking is currently unavailable. Please try `/request-flight` shortly.",
+                ephemeral=True,
+            )
+            return
+        await request_cog.start_request_flight_flow(interaction)
 
 
 class AvailableAircraftCog(commands.Cog):
@@ -975,6 +997,33 @@ class AvailableAircraftCog(commands.Cog):
         row = self._availability_row(aircraft, aircraft_schedules)
         return (aircraft, row), []
 
+    async def open_ephemeral_availability(self, interaction: discord.Interaction):
+        """Show available aircraft ephemerally with a Book Flight button (used by Dispatch Center)."""
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True, thinking=True)
+
+        try:
+            rows, failed_count, stopped_rows = await self.collect_availability()
+            view = AvailabilityView(
+                self,
+                rows,
+                failed_count,
+                stopped_rows=stopped_rows,
+                include_book_button=True,
+            )
+            await interaction.followup.send(
+                embed=view.make_embed(),
+                view=view,
+                ephemeral=True,
+            )
+        except Exception:
+            log.exception("Failed to load ephemeral available aircraft")
+            await interaction.followup.send(
+                "I couldn't load aircraft availability right now. "
+                "Please try again shortly.",
+                ephemeral=True,
+            )
+
     @app_commands.command(
         name="available-aircraft",
         description="Show aircraft with an unassigned scheduled route.",
@@ -1097,6 +1146,7 @@ class AvailableAircraftCog(commands.Cog):
                 rows,
                 failed_count,
                 stopped_rows=stopped_rows,
+                include_book_button=self.include_book_button,
             )
 
 
