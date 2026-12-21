@@ -1127,7 +1127,15 @@ class RemoveAssignmentCog(commands.Cog):
         interaction: discord.Interaction,
         registration: str,
     ):
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.start_remove_assignment_flow(interaction, registration)
+
+    async def start_remove_assignment_flow(
+        self,
+        interaction: discord.Interaction,
+        registration: str,
+    ):
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True, thinking=True)
 
         if not ORG_ID:
             await interaction.followup.send(

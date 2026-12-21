@@ -2432,62 +2432,52 @@ class RequestFlightCog(commands.Cog):
 
         return booked, cache_complete
 
-    @app_commands.command(
-        name="current-assignments",
-        description="View your currently assigned aircraft and routes",
-    )
-    async def current_assignments(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-
+    async def get_pilot_assigned_aircraft(self, discord_user_id: int):
+        """Return (pilot, assignments, registration_by_aircraft, error_msg) for a pilot."""
         if not ORG_ID:
-            await interaction.followup.send(
-                "The bot is missing `IF_ORGANIZATION_ID`.",
-                ephemeral=True,
-            )
-            return
+            return None, {}, {}, "The bot is missing `IF_ORGANIZATION_ID`."
 
         pilots_model = getattr(self.bot, "pilots_model", None)
         manager = getattr(self.bot, "if_live_manager", None)
         if pilots_model is None or manager is None:
-            await interaction.followup.send(
-                "Pilot database or Infinite Flight services are unavailable. Contact staff.",
-                ephemeral=True,
-            )
-            return
+            return None, {}, {}, "Pilot database or Infinite Flight services are unavailable. Contact staff."
+
+        pilot = await pilots_model.get_pilot_by_discord_id(str(discord_user_id))
+        if not pilot:
+            return None, {}, {}, "No active pilot profile is linked to your Discord account."
+
+        if_user_id = str(pilot.get("ifuserid") or "").strip()
+        if not if_user_id:
+            return pilot, {}, {}, "Your pilot profile has no Infinite Flight user ID. Contact staff to update it."
+
+        async with await manager.get_client(TOKEN_OWNER_ID) as client:
+            schedules = await self.get_organization_schedules(client)
+            fleet = await self._get_fleet(client)
+
+        registration_by_aircraft = {
+            str(_get(aircraft, "id")): _registration(aircraft)
+            for aircraft in fleet
+            if _get(aircraft, "id") not in (None, "")
+        }
+        assignments = _current_assignments_for_pilot(
+            schedules,
+            if_user_id,
+            registration_by_aircraft,
+        )
+        return pilot, assignments, registration_by_aircraft, None
+
+    async def show_current_assignments(self, interaction: discord.Interaction):
+        """Display the invoking pilot's current aircraft assignments ephemerally."""
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True, thinking=True)
 
         try:
-            pilot = await pilots_model.get_pilot_by_discord_id(
-                str(interaction.user.id)
+            pilot, assignments, registration_by_aircraft, error = (
+                await self.get_pilot_assigned_aircraft(interaction.user.id)
             )
-            if not pilot:
-                await interaction.followup.send(
-                    "No active pilot profile is linked to your Discord account.",
-                    ephemeral=True,
-                )
+            if error:
+                await interaction.followup.send(error, ephemeral=True)
                 return
-
-            if_user_id = str(pilot.get("ifuserid") or "").strip()
-            if not if_user_id:
-                await interaction.followup.send(
-                    "Your pilot profile has no Infinite Flight user ID. Contact staff to update it.",
-                    ephemeral=True,
-                )
-                return
-
-            async with await manager.get_client(TOKEN_OWNER_ID) as client:
-                schedules = await self.get_organization_schedules(client)
-                fleet = await self._get_fleet(client)
-
-            registration_by_aircraft = {
-                str(_get(aircraft, "id")): _registration(aircraft)
-                for aircraft in fleet
-                if _get(aircraft, "id") not in (None, "")
-            }
-            assignments = _current_assignments_for_pilot(
-                schedules,
-                if_user_id,
-                registration_by_aircraft,
-            )
 
             if not assignments:
                 await interaction.followup.send(
@@ -2552,8 +2542,7 @@ class RequestFlightCog(commands.Cog):
                 )
 
             await interaction.followup.send(embed=embed, ephemeral=True)
-        except Exception as exc:
-
+        except Exception:
             log.exception(
                 "Could not load current assignments for Discord user %s",
                 interaction.user.id,
@@ -2564,15 +2553,26 @@ class RequestFlightCog(commands.Cog):
             )
 
     @app_commands.command(
+        name="current-assignments",
+        description="View your currently assigned aircraft and routes",
+    )
+    async def current_assignments(self, interaction: discord.Interaction):
+        await self.show_current_assignments(interaction)
+
+    @app_commands.command(
         name="request-flight",
         description="Choose an aircraft and a scheduled route chain to request",
     )
     async def request_flight(self, interaction: discord.Interaction):
+        await self.start_request_flight_flow(interaction)
+
+    async def start_request_flight_flow(self, interaction: discord.Interaction):
         _debug_log("/request-flight invoked by discord_user=%s (%s)", interaction.user.id, interaction.user)
-        await interaction.response.defer(
-            ephemeral=True,
-            thinking=True,
-        )
+        if not interaction.response.is_done():
+            await interaction.response.defer(
+                ephemeral=True,
+                thinking=True,
+            )
 
         if not ORG_ID:
             await interaction.followup.send(
