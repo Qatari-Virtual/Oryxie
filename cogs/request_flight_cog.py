@@ -1,8 +1,10 @@
 """Command to request an Infinite Flight flight assignment from the VA fleet and schedule."""
 
 import asyncio
+import json
 import logging
 import os
+from pathlib import Path
 import re
 import time
 import traceback
@@ -82,6 +84,25 @@ SCHEDULE_CACHE_SECONDS = 60
 MAX_BOOKED_AIRCRAFT = 3
 SCHEDULES_PER_SCAN = 3
 VIEW_TIMEOUT_SECONDS = 180
+DISPATCH_CENTER_CONFIG_PATH = (
+    Path(__file__).resolve().parent.parent / "assets" / "live_dispatch_center_config.json"
+)
+DEFAULT_ASSIGNMENT_LOG_CHANNEL_ID = 1555245850312187924
+
+
+def _load_assignment_log_channel_id() -> int:
+    """Load the flight assignment log channel ID from config."""
+    try:
+        with DISPATCH_CENTER_CONFIG_PATH.open("r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        val = int(cfg.get("assignment_log_channel_id") or 0)
+        if val > 0:
+            return val
+    except FileNotFoundError:
+        log.warning("Dispatch Center config not found at %s; using default.", DISPATCH_CENTER_CONFIG_PATH)
+    except Exception as exc:
+        log.warning("Failed reading %s: %s; using default.", DISPATCH_CENTER_CONFIG_PATH, exc)
+    return DEFAULT_ASSIGNMENT_LOG_CHANNEL_ID
 AIRCRAFT_AIRLINES = {
     "JA-742J": "JAL",
     "PT-LBN": "LATAM",
@@ -2004,9 +2025,17 @@ class ClaimRouteView(discord.ui.View):
                     "Please enable direct messages to receive dispatch briefings."
                 )
 
-            if interaction.channel is not None:
+            log_channel_id = _load_assignment_log_channel_id()
+            log_channel = interaction.client.get_channel(log_channel_id)
+            if log_channel is None:
                 try:
-                    await interaction.channel.send(
+                    log_channel = await interaction.client.fetch_channel(log_channel_id)
+                except discord.HTTPException:
+                    log_channel = None
+            target_channel = log_channel or interaction.channel
+            if target_channel is not None:
+                try:
+                    await target_channel.send(
                         result,
                         allowed_mentions=discord.AllowedMentions(
                             users=True,
