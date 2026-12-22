@@ -713,6 +713,30 @@ class EventsService:
                     publication["week_id"],
                 )
                 return None
+
+            role_mentions = " ".join(
+                f"<@&{role_id}>"
+                for role_id in dict.fromkeys(
+                    rid
+                    for rid in (
+                        self.config.coordinator_role_id,
+                        self.config.leader_role_id,
+                    )
+                    if rid
+                )
+            )
+            if role_mentions:
+                try:
+                    await thread.send(
+                        f"{role_mentions} Weekly events thread is open for claims and coordination.",
+                        allowed_mentions=self._announcement_mentions(),
+                    )
+                except (discord.Forbidden, discord.HTTPException):
+                    logger.warning(
+                        "Could not ping Event Coordinator/Leader in thread %s for %s.",
+                        thread.id,
+                        publication["week_id"],
+                    )
         await self.model.set_thread(publication["week_id"], thread.id)
         await self._append_thread_reference(publication, thread, message)
         return thread

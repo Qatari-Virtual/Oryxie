@@ -23,7 +23,7 @@ DISPATCH_CENTER_ATTACHMENT_NAME = "qrv_fleet.png"
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 
 DISPATCH_CENTER_CONFIG_PATH = ASSETS_DIR / "live_dispatch_center_config.json"
-DEFAULT_FLEET_PIREP_CHANNEL_ID = 1555245850312187924
+DEFAULT_FLEET_PIREP_CHANNEL_ID = 1578097344463896636
 
 
 def _load_fleet_pirep_channel_id() -> int:

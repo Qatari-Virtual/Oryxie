@@ -144,11 +144,15 @@ def build_missing_time_request_parts(
     config: EventsConfig, claim: Dict
 ) -> tuple[str, discord.AllowedMentions]:
     event_date = event_record_date(claim)
-    mentions, allowed_mentions = build_claim_notification_mentions(
-        config, claim
+    user_id = int(claim["claimed_by"])
+    allowed_mentions = discord.AllowedMentions(
+        users=[discord.Object(id=user_id)],
+        roles=False,
+        everyone=False,
+        replied_user=False,
     )
     content = (
-        f"{mentions} Departure time needed for **{claim['event_name']}** "
+        f"Lead: <@{user_id}> Departure time needed for **{claim['event_name']}** "
         f"on **{event_date.strftime('%d %B %Y')}**. The Event Time cell is "
         "blank or has no valid Zulu time in Google Sheets. Please confirm the "
         f"departure time using `/set_event_time` with claim ID `{claim['id']}`."
