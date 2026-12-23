@@ -2210,7 +2210,9 @@ class ChristmasOperationsCog(commands.Cog):
                 await interaction.followup.send(f"❌ {err}", ephemeral=True)
                 return
 
-            unfiled = await self.bot.christmas_model.get_unfiled_legs_for_pilot(int(caller_pilot["id"]))
+            caller_id = int(caller_pilot["id"])
+            await service.sync_stopped_claim_for_pilot(caller_id, interaction.user.id)
+            unfiled = await self.bot.christmas_model.get_unfiled_legs_for_pilot(caller_id)
             if not unfiled:
                 await interaction.followup.send(
                     "You have no unfiled Christmas dispatch legs awaiting a PIREP.",
@@ -2218,19 +2220,7 @@ class ChristmasOperationsCog(commands.Cog):
                 )
                 return
 
-            caller_id = int(caller_pilot["id"])
-            captain_legs = [
-                l for l in unfiled if l.get("pilot_id") is None or int(l["pilot_id"]) == caller_id
-            ]
-            if not captain_legs:
-                sample = unfiled[0]
-                captain_label = sample.get("pilot_callsign") or f"Pilot #{sample.get('pilot_id')}"
-                await interaction.followup.send(
-                    f"ℹ️ You are listed as Co-pilot on `{sample['dispatch_code']}` Leg {sample['leg_number']}. "
-                    f"Only the Captain (`{captain_label}`) files the PIREP for both crew members.",
-                    ephemeral=True,
-                )
-                return
+            captain_legs = unfiled
 
             cfg = service.load_config()
             pirep_channel_id = int(cfg.get("pirep_channel_id") or 1578097344463896636)

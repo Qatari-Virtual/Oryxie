@@ -2111,6 +2111,41 @@ class ChristmasService:
         base = self.get_christmas_multiplier(has_active_lift=has_lift)
         return {**base, "has_active_lift": has_lift}
 
+    async def sync_stopped_claim_for_pilot(self, pilot_id: int, discord_id: int) -> int:
+        """Auto-attach a pilot who claimed a stopped Christmas flight to that unfiled leg."""
+        db = getattr(self.bot, "db_manager", None)
+        if db is None:
+            return 0
+        try:
+            rows = await db.fetch_all(
+                """
+                SELECT cd.schedule_id, cd.pilot_id, cd.copilot_id
+                FROM if_stopped_flight_incidents sfi
+                JOIN christmas_dispatches cd ON cd.schedule_id = sfi.schedule_id
+                WHERE sfi.claim_user_id = %s
+                  AND cd.event_name = %s
+                  AND cd.status != 'CANCELLED'
+                  AND cd.pirep_id IS NULL
+                """,
+                (str(discord_id), self._event_name()),
+            )
+        except Exception as exc:
+            log.debug("Stopped-flight claim lookup skipped: %s", exc)
+            return 0
+
+        attached = 0
+        for row in rows or []:
+            sched_id = str(row["schedule_id"])
+            leg_pid = row.get("pilot_id")
+            leg_copid = row.get("copilot_id")
+            if leg_pid is None:
+                await self.bot.christmas_model.set_leg_pilot_if_missing(sched_id, int(pilot_id))
+                attached += 1
+            elif int(leg_pid) != int(pilot_id) and leg_copid is None:
+                await self.bot.christmas_model.update_leg_copilot(sched_id, int(pilot_id))
+                attached += 1
+        return attached
+
     async def submit_cpsc_pirep(
         self,
         caller_pilot: Dict[str, Any],
@@ -2140,14 +2175,15 @@ class ChristmasService:
 
         caller_id = int(caller_pilot["id"])
         leg_pilot_id = fresh_leg.get("pilot_id")
-        if leg_pilot_id is not None and int(leg_pilot_id) != caller_id:
+        leg_copilot_id = fresh_leg.get("copilot_id")
+        is_captain = leg_pilot_id is not None and int(leg_pilot_id) == caller_id
+        is_copilot = leg_copilot_id is not None and int(leg_copilot_id) == caller_id
+
+        if leg_pilot_id is not None and not is_captain and not is_copilot:
             captain = fresh_leg.get("pilot_callsign") or f"Pilot #{leg_pilot_id}"
             return {
                 "ok": False,
-                "error": (
-                    f"Only the Captain (`{captain}`) on `{fresh_leg['dispatch_code']}` "
-                    "submits the PIREP for this leg (which files for both crew members)."
-                ),
+                "error": f"You are not assigned as Captain or Co-pilot on `{fresh_leg['dispatch_code']}` (Captain: `{captain}`).",
             }
         if leg_pilot_id is None:
             await self.bot.christmas_model.set_leg_pilot_if_missing(schedule_id, caller_id)
@@ -2169,8 +2205,16 @@ class ChristmasService:
                 else None
             )
             copilot_callsign = str(copilot_override.get("callsign") or f"Pilot #{copilot_id}")
-        elif fresh_leg.get("copilot_id") is not None and int(fresh_leg["copilot_id"]) != caller_id:
-            copilot_id = int(fresh_leg["copilot_id"])
+        elif is_copilot and leg_pilot_id is not None and int(leg_pilot_id) != caller_id:
+            copilot_id = int(leg_pilot_id)
+            copilot_discord_id = (
+                int(fresh_leg["pilot_discordid"])
+                if str(fresh_leg.get("pilot_discordid") or "").isdigit()
+                else None
+            )
+            copilot_callsign = str(fresh_leg.get("pilot_callsign") or f"Pilot #{copilot_id}")
+        elif leg_copilot_id is not None and int(leg_copilot_id) != caller_id:
+            copilot_id = int(leg_copilot_id)
             copilot_discord_id = (
                 int(fresh_leg["copilot_discordid"])
                 if str(fresh_leg.get("copilot_discordid") or "").isdigit()
