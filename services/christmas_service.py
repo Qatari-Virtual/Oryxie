@@ -331,6 +331,8 @@ class ChristmasService:
             return "A333"
         if "777-200LR" in text or "B77L" in text:
             return "B77L"
+        if "787-9" in text or "B789" in text:
+            return "B789"
         if "787-8" in text or "B788" in text or "B787" in text:
             return "B788"
         if "321NEO" in text or "A21N" in text:
