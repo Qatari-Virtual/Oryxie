@@ -1,10 +1,11 @@
 # Live Operations Database Cleanup — Team Proposal & Plain-English Guide
 
-> **Status:** Proposal for Team & CEO Review *(nothing in the database has been changed)*  
-> **Audience:** Everyone on the team — **zero coding or database background needed**  
+> **Status:** CEO Decision Proposal *(nothing in the database has been changed)*  
+> **Direction:** **Centralize in `OryxGate`** — `OryxGate` is the **sole writer & enforcer** for operational tables; `Oryxie` handles **Discord DMs only**; `OryxOps` handles **Web UI only**.  
+> **Audience:** CEO & team — **zero coding or database background needed**  
 > **Date:** 2026-12-25  
-> **Scope:** Only the **9 bot monitoring tables (`if_*`)** used by **Oryxie**.  
-> **Not Touched:** Pilot hours, PIREPs, ranks, economy, web apps, and `live_*` tables stay 100% untouched.
+> **Scope:** Only the **9 bot/guard monitoring tables (`if_*`)**.  
+> **Not Touched:** Pilot hours, PIREPs, ranks, economy, `cargo_v2_*` (separate sandbox DB), and all 19 `live_*` tables stay 100% untouched.
 
 ---
 
@@ -19,13 +20,14 @@ Think of **OryxGate** and **Oryxie** like an airport:
 
 **The proposal:** Shrink those **9 messy `if_*` tables down to 3 clean, easy-to-read tables** — **zero lost features, zero lost pilot data, zero risk to the website.**
 
-| Metric | Today | Proposed |
+| Metric | Today | Proposed (`OryxGate`-Owned) |
 | :--- | :---: | :---: |
-| Bot Live tables (`if_*`) | **9 tables** | **3 tables** |
-| Separate DM-log tables | **4 tables** | **1 table** |
+| Bot Live tables (`if_*`) | **9 tables** | **3 tables** (`2` owned by `OryxGate`, `1` by `Oryxie`) |
+| Separate DM-log tables | **4 tables** | **1 table (`if_dm_events`, `Oryxie` only)** |
 | Giant polling table (`if_route_ready_schedule_state`) | **2,295 rows** | **0 rows (removed)** |
 | Misleading column names (`one_hour_sent` for a 6h alert!) | **4 wrong names** | **1 clear `current_stage` number** |
-| Impact on `live_*` / website / pilot hours | — | **Zero (not touched)** |
+| Background timer/unassign workers | **2 competing (`Oryxie` + `OryxOps`)** | **1 single worker (`OryxGate` only)** |
+| Impact on `live_*` / `cargo_v2_*` / pilot hours | — | **Zero (not touched)** |
 
 ---
 
@@ -33,29 +35,27 @@ Think of **OryxGate** and **Oryxie** like an airport:
 
 ```mermaid
 flowchart LR
-    IF["Infinite Flight API\n(Planes, Schedules, Flights)"]
-    Gate["OryxGate (Radar Tower)\nKnows live physical truth:\n• Flying / Parked / Stopped / Hangared\n• Schedules & Crew\n• Takeoff / Landing / Stopped Events"]
-    Bot["Oryxie Bot (Ops Desk)\nHandles Discord:\n• 6h / 12h Takeoff Timers\n• Stopped Flight Waves & Claims\n• Automated DMs & Alert Posts"]
-    DB[("MySQL — 3 Clean if_* Tables\n1. if_schedule_monitor_state\n2. if_dm_events\n3. if_aircraft_alerts")]
+    IF["Infinite Flight PublicApi v3\n(Planes, Schedules, Flights)"]
+    Gate["OryxGate (Sole Brain & DB Writer)\n• Live fusion & /fleet/events\n• ONE timer & unassign worker\n• REST API: /monitors, /alerts, /claim, /release"]
+    Bot["Oryxie Bot (Discord DMs Only)\n• Sends DMs & edits buttons\n• Owns ONLY if_dm_events"]
+    Ops["OryxOps Web Portal (UI Only)\n• Zero if_* SQL\n• Calls OryxGate API"]
+    GateDB[("OryxGate Tables\n1. if_schedule_monitor_state\n2. if_aircraft_alerts\n+ live_if_oauth_tokens")]
+    BotDB[("Oryxie Table\n3. if_dm_events")]
 
     IF --> Gate
-    Gate -->|"Live data & events"| Bot
-    Bot <-->|"Timers, DMs & Discord IDs only"| DB
+    Gate <--> GateDB
+    Gate <-->|"REST API"| Bot
+    Gate <-->|"REST API"| Ops
+    Bot <--> BotDB
 ```
 
-### Golden Rule: Who Remembers What?
+### Golden Rule: Who Owns What?
 
-| Question | Answered By |
-| :--- | :--- |
-| "Is `A7-APC` flying, parked, stopped, or in the hangar right now?" | **OryxGate** *(live, never duplicated in bot DB)* |
-| "What route is next on `A7-APC`, and who is assigned?" | **OryxGate** *(live, sorted by sequence)* |
-| "Did `QTR101` just take off or land?" | **OryxGate** *(`/api/v1/fleet/events`)* |
-| "Did this pilot already take off before we unassign them?" | **OryxGate** *(`/pilots/{id}/flights` & `/aircraft/{id}/flights`)* |
-| "When did Oryxie start the 6-hour / 12-hour clock for this booking?" | **Oryxie DB** (`if_schedule_monitor_state`) |
-| "Which stopped-flight warning wave (6h / 7h / 8h / 9h) was already sent?" | **Oryxie DB** (`if_schedule_monitor_state`) |
-| "Which Discord message ID is the staff alert / claim button?" | **Oryxie DB** (`if_schedule_monitor_state`) |
-| "Did we already DM Pilot X so we don't spam them twice?" | **Oryxie DB** (`if_dm_events`) |
-| "Did we already alert staff that `A7-XYZ` has no active routes?" | **Oryxie DB** (`if_aircraft_alerts`) |
+| Service | Owns These Tables | Responsibility |
+| :--- | :--- | :--- |
+| **`OryxGate`** *(Central Brain)* | • `live_if_oauth_tokens`<br>• `if_schedule_monitor_state`<br>• `if_aircraft_alerts` | Runs IF fusion, `/fleet/events`, and the **ONE** timer/unassign enforcement loop. Exposes REST endpoints so neither bot nor website writes SQL to monitor tables (`GET /monitors`, `GET /alerts`, `POST /monitors/{id}/ack`, `POST /monitors/{id}/release`). |
+| **`Oryxie`** *(Discord Only)* | • **`if_dm_events` only** | Polls OryxGate → sends Discord DMs / edits alert buttons / tracks delivery & retries in `if_dm_events` → calls Gate `/ack`, `/claim`, or `/release`. Zero guard math, zero unassign loops. |
+| **`OryxOps`** *(Web Only)* | • `live_*` & `cargo_v2_*` *(zero `if_*` SQL)* | Reads monitors/fleet from OryxGate → renders dashboards & admin guard console → calls Gate `POST /claim` (which starts the takeoff timer inside Gate) and `POST /release`. |
 
 ---
 
@@ -99,7 +99,7 @@ Your database also has 19 tables starting with `live_*`. People sometimes mix th
 
 Here are the **3 clean tables** that do everything all 9 tables do today — only clearer, smaller, and easier to understand.
 
-*(Alternative if the team prefers keeping takeoff timers and stopped incidents separate: keep them as 2 tables + `if_dm_events` + `if_aircraft_alerts` = **4 tables** — see Section 9.)*
+*(All operational tables are written by **`OryxGate` only**; `Oryxie` writes **`if_dm_events` only**; `OryxOps` writes **zero `if_*` tables**.)*
 
 ### Table 1: `if_schedule_monitor_state`
 **Replaces:** `if_ground_takeoff_monitor_state` + `if_stopped_flight_incidents`  
@@ -310,55 +310,100 @@ Before Oryxie can fully stop computing airport lookups locally:
 
 ---
 
-## 8. Safe Rollout Plan (Zero Data Loss, Zero Downtime)
+## 8. Impact on `OryxOps` (5 Files) & Cross-Repo Decisions
+
+We audited **`OryxOps`** (`dev` branch + `TASK-6.x` / `TASK-7.x` branches, backend code, and all `.md` docs) so the CEO has the full picture across all 3 repos (**OryxGate + Oryxie + OryxOps**).
+
+### Good News First
+- `OryxOps` does **not** touch 7 of the 9 `if_*` tables (`if_stopped_flight_dm_events`, `if_aircraft_reengagement_logs`, `if_route_ready_dm_events`, `if_live_flight_dm_trackers`, `if_route_ready_schedule_state`, `if_aircraft_status_logs`, `if_aircraft_route_availability`).
+- `OryxOps`' `cargo_v2_*` (10 tables) live in a **separate sandbox DB** (`CA_DATABASE_URL`), completely unaffected.
+- `OryxOps` heavily uses the 19 `live_*` tables — confirming none of those should be touched.
+
+### What Changes in `OryxOps`
+Instead of keeping direct SQLAlchemy access to `if_stopped_flight_incidents` and `if_ground_takeoff_monitor_state` (and running its own `guards.py` cron loop), `OryxOps` simply **reads and triggers actions through `OryxGate`**. The only 5 files affected:
+
+| `OryxOps` File | Branch / Status | Change Needed |
+| :--- | :--- | :--- |
+| `backend/app/models/guard_alert.py` | On `dev` | Remove `StoppedFlightIncident` + `GroundTakeoffMonitorState` DB models (replace with API response schema from `OryxGate`) |
+| `backend/app/services/guards.py` | On `dev` (PR #99) | Remove duplicate enforcement loop; read active monitors from `OryxGate` `/monitors` |
+| `backend/app/services/dispatch.py` | On `dev` (PR #105) | Remove `_store_takeoff_deadline()`; `OryxGate` `POST /claim` starts the takeoff timer automatically |
+| `backend/app/services/assignment.py` | On `dev` | Remove `close_takeoff_monitors()`; `OryxGate` `POST /release` closes it automatically |
+| `backend/app/api/guards.py` | Unmerged `origin/83-task-68` | Proxy remind/force-release actions through `OryxGate` |
+| `backend/tests/test_guards.py`, `test_takeoff_guard.py`, `test_guards_api.py` | On `dev` / `TASK-6.8` | Update mocks to call `OryxGate` instead of direct `if_*` SQL |
+
+> [!WARNING]
+> **Do NOT rename/drop `one_hour_sent`..`four_hour_sent` in MySQL until `OryxOps` stops querying `if_stopped_flight_incidents`!**  
+> SQLAlchemy `select(StoppedFlightIncident)` selects every declared column in `guard_alert.py` — renaming them early would trigger MySQL `Unknown column` (`1054`) crashes in `OryxOps`.
+
+### Infinite Flight 24-Hour **Flight Lock** (v26.6) — Important Note
+- **What it is:** In IF **26.6**, if a pilot flies **20+ minutes** on a **non-scheduled** flight, leaves it on **AP+**, and toggles *Lock flight*, IF locks it for **24 hours** (default, up to 2 crew members allowed back).
+- **Can admins override it?** **Yes — manually** on the IF Live website (Owners/Admins can remove locks, take over, or change/disable the org-wide lock duration in Organization Settings).
+- **Can `OryxGate` auto-unlock it via PublicApi v3?** **No, not right now.** PublicApi v3 (`live-api-v3.txt`) has **no dedicated Flight Lock unlock/override endpoint** — only `PUT` / `DELETE /live/schedules/{scheduleId}/crew/{userId}`.
+- **Impact on our VA:** Scheduled flights continue working normally via PublicApi v3 (which `OryxGate` already uses).
+
+### Why Centralizing in `OryxGate` Fixes All 3 Conflicts Automatically
+
+| Conflict Today | `Oryxie` | `OryxOps` | Fixed by `OryxGate`-Owned Design |
+| :--- | :--- | :--- | :--- |
+| **1. Stopped-flight timer rule** | **6h / 7h / 8h / 9h** | **15m alert / 30m unassign** | **1 rule** inside `OryxGate` only |
+| **2. `lifecycle` & `stopped_at_tod` filter** | Uses `monitoring` / etc. | Skips `stopped_at_tod == False` | **1 state machine** inside `OryxGate` |
+| **3. Two competing background workers** | `StoppedFlightMonitor` + `TakeoffWindowMonitor` | `guards.py` loop | **1 worker** inside `OryxGate` only |
+
+*(Note: `OryxGate` currently runs 1 worker on a small VPS shared with `app/identity/` SSO. The extra DB timer loop is only a few queries per minute, so load is minimal; restarts briefly pause both.)*
+
+---
+
+## 9. Safe Rollout Plan (Zero Data Loss, Zero Downtime)
 
 > [!IMPORTANT]
 > **Permission Rule (`AGENTS.md`):** Oryxie and AI coding agents **never** run `CREATE`, `ALTER`, or `DELETE` SQL statements. Every database schema change below must be approved and executed manually by the **CEO**.
 
-1. **Step 1 — Merge & Verify OryxGate `e1274bf`:** Confirm `/fleet/live`, `/fleet/events`, and `/fleet/aircraft/{id}/flights` work in production (plus wire `airport_coords` if desired).
-2. **Step 2 — Team Sign-Off:** Pick **Option A (3 tables)** or **Option B (4 tables)** below.
-3. **Step 3 — CEO Creates New Empty Tables:** No old tables are dropped yet! Everything keeps running normally.
-4. **Step 4 — Copy Existing Active Rows (CEO or migration script):** Backfill any active timers/incidents and recent DM history into `if_dm_events` so no pilot gets re-DMed or loses their cooldown.
-5. **Step 5 — Switch Oryxie Models & Test on `testbot`:** Update `stopped_flight_model.py`, `reengagement_model.py`, `takeoff_window_monitor.py`, and `route_ready_notifications.py` to use the clean tables + OryxGate `/fleet/events`.
-6. **Step 6 — Archive, Don't Immediately Delete:** Once stable for 1–2 weeks, CEO renames the old tables (e.g. `*_old_2026`) as a safety net before ever dropping them.
+1. **Step 1 — Merge & Verify OryxGate `e1274bf`:** Confirm `/fleet/live`, `/fleet/events`, and `/fleet/aircraft/{id}/flights` work in production (plus wire `airport_coords` for `nearest_airport_icao`).
+2. **Step 2 — CEO Sign-Off:** Confirm the unified stopped-flight timer rule (`6h/7h/8h/9h` vs `15m/30m`) and the 3-table schema (Section 10).
+3. **Step 3 — CEO Creates New Empty Tables:** `if_schedule_monitor_state`, `if_aircraft_alerts`, and `if_dm_events` (old tables stay untouched for now).
+4. **Step 4 — Copy Existing Active Rows (CEO or migration script):** Backfill active timers/incidents and recent DM history so no pilot gets re-DMed or loses their cooldown.
+5. **Step 5 — Build Monitor Engine in `OryxGate`:** Add the single timer/unassign worker + REST endpoints (`/monitors`, `/alerts`, `/monitors/{id}/ack`, `/monitors/{id}/release`), following `OryxGate`'s SDD flow (docs → tests → code).
+6. **Step 6 — Switch `Oryxie` & `OryxOps`:**
+   - `Oryxie`: keep only `if_dm_events`, remove local guard math & unassign loops, read/ack through `OryxGate`.
+   - `OryxOps`: remove all `if_*` SQL and `guards.py` loop (5 files above), read/fire actions through `OryxGate`.
+7. **Step 7 — Archive, Don't Immediately Delete:** Once stable for 1–2 weeks, CEO renames old tables (e.g. `*_old_2026`) before ever dropping them.
 
 ---
 
-## 9. Open Decisions for the Team & CEO
+## 10. Decisions Needed from the CEO
 
-Please pick one option before any code/DB changes begin:
+Only **4 quick approvals** are needed to start:
 
-- [ ] **Option A — Maximum Simplicity (9 → 3 tables):**
-  - `if_schedule_monitor_state` (takeoff + stopped together)
-  - `if_dm_events` (all Live DMs together)
-  - `if_aircraft_alerts` (status text + route alert together)
-  - Drop `if_route_ready_schedule_state`
-- [ ] **Option B — Extra Explicit (9 → 4 tables):**
-  - Keep `if_ground_takeoff_monitor_state` and `if_stopped_flight_incidents` **separate** (just rename `one_hour_sent`..`four_hour_sent` → `current_stage` / `stage_6h_sent`..`stage_9h_sent`)
-  - Merge all DM tables into `if_dm_events`
-  - Merge aircraft alert tables into `if_aircraft_alerts`
-  - Drop `if_route_ready_schedule_state`
-- [ ] **Should `if_live_flight_dm_trackers` (681 rows) be folded into `if_dm_events` too?** *(Yes by default; only keep separate if we frequently query open tracker messages independently.)*
-- [ ] **Should OryxGate wire `airport_coords` into `fleet.py` so `nearest_airport_icao` is populated centrally?** *(Recommended yes — saves Oryxie from looping over the airports CSV every 2 minutes.)*
+- [ ] **Approve `OryxGate`-Owned Architecture (9 → 3 tables):**
+  - `OryxGate` owns & updates **`if_schedule_monitor_state`** and **`if_aircraft_alerts`** + runs the **only** timer/unassign worker.
+  - `Oryxie` owns & updates **`if_dm_events`** only (Discord DMs, delivery status, retries, alert `message_id`s).
+  - `OryxOps` touches **zero `if_*` tables** (calls `OryxGate` REST API only).
+  - Retire **`if_route_ready_schedule_state`** (2,295 rows) once `/fleet/events` is live.
+- [ ] **Pick One Stopped-Flight Timer Rule:** Standardize on **6h / 7h / 8h / 9h** (`Oryxie`) or **15m / 30m** (`OryxOps`) inside `OryxGate`.
+- [ ] **Approve `if_live_flight_dm_trackers` (681 rows) folding into `if_dm_events`:** *(Recommended yes.)*
+- [ ] **Confirm `airport_coords` wiring in `OryxGate` `fleet.py`:** *(Recommended yes so `nearest_airport_icao` is computed centrally once.)*
+
+*(IF 26.6 Flight Lock setting note: review org-wide default lock duration in Infinite Flight Live Organization Settings, since PublicApi v3 has no auto-unlock endpoint yet.)*
 
 ---
 
-## 10. Quick FAQ (For Non-Technical Teammates)
+## 11. Quick FAQ (For Non-Technical Teammates)
 
 **Q: Will pilots lose any flight hours, PIREPs, ranks, or coins?**  
-No. Those live in completely separate tables (`pilots`, `pireps`, `ranks`, `live_currency`, etc.). This cleanup **only** touches the bot's internal reminder/timer notes (`if_*`).
+No. Those live in completely separate tables (`pilots`, `pireps`, `ranks`, `live_currency`, etc.). This cleanup **only** touches internal reminder/timer notes (`if_*`).
 
 **Q: Will the website (`OryxOps` / `CrewCenter` / Live Radar) break?**  
-No. None of the 19 `live_*` tables or `live_if_oauth_tokens` are touched.
+- **`live_*` & `cargo_v2_*`:** Zero changes, never touched.
+- **`OryxOps` backend:** Still under development — removing 5 small direct-DB guard files and calling `OryxGate` makes it cleaner and permanently removes duplicate logic.
 
 **Q: Will we lose history of old stopped-flight incidents or re-engagement DMs?**  
 No. Before retiring old tables, we copy history into `if_dm_events` (or keep the old tables renamed as backups for 1–2 weeks).
 
-**Q: Will this slow down the bot?**  
-It makes the bot **faster and simpler** — fewer queries, no 2,295-row polling table, and live data already cached in memory by OryxGate (`< 5 ms` responses).
+**Q: Will this slow down `OryxGate` or the bot?**  
+No. The single timer loop is only a few small queries per minute, and both `Oryxie` and `OryxOps` get faster because they stop running duplicate polling loops and drop the 2,295-row `if_route_ready_schedule_state` table.
 
-**Q: Why wait for OryxGate `e1274bf`?**  
-Because `e1274bf` turns on `STOPPED` events (so `if_route_ready_schedule_state` and polling workarounds aren't needed anymore) and adds `is_hangared` / `is_parked` / schedule timestamps.
+**Q: Can our system override Infinite Flight's new 24-hour Flight Lock?**  
+Not via API yet — PublicApi v3 has no unlock endpoint (only manual Owner/Admin override on the IF Live website). Normal scheduled flights continue working via PublicApi v3 crew endpoints.
 
 **Q: Who actually changes the MySQL database?**  
-Only the **CEO** runs `CREATE` / `ALTER` / `DROP` queries, per `AGENTS.md`. Oryxie only reads and writes normal rows inside tables the CEO creates.
+Only the **CEO** runs `CREATE` / `ALTER` / `DROP` queries, per `AGENTS.md`. Services only read/write normal rows inside tables the CEO creates.

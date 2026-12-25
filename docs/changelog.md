@@ -37,3 +37,17 @@ These documentation drifts were identified in `C:\Users\anand\Qatari-Virtual\Ory
 - Several OryxGate docs (`architecture.md`, `fleet-fusion-engine.md`, `configuration-spec.md`, `verification-guide.md`, `tasks-and-sprints.md`) still mention IF v2 even though `upstream-integrations.md` notes v2 is deprecated in favor of PublicApi v3.
 - `OryxGate/docs/roadmap.md` still shows Phases 3–6 unchecked.
 - Also noted code gap on `e1274bf`: `app/api/v1/fleet.py` does not yet pass `airport_coords` into `fuse_fleet()`, so `nearest_airport_icao` currently returns `null`.
+
+### Follow-Up Update (2026-12-25) — `OryxOps` Audit Added to Proposal
+- Audited `C:\Users\anand\Qatari-Virtual\OryxOps` (`dev`, docs, backend code, and unmerged `origin/83-task-68` branch).
+- Updated [`docs/live-db-cleanup-proposal.md`](./live-db-cleanup-proposal.md) with Section 8 (**Impact on `OryxOps` & Cross-Repo Decisions**):
+  - Confirmed `OryxOps` only touches `if_stopped_flight_incidents` and `if_ground_takeoff_monitor_state` (none of the other 7 `if_*` tables; `cargo_v2_*` uses a separate sandbox DB).
+  - Listed the exact **5 `OryxOps` backend files** (+ 3 test files) to update if Option A (9 → 3 tables) is approved while `OryxOps` is still in development.
+  - Flagged the 3 cross-repo conflicts for CEO sign-off: `15m/30m` vs. `6h/7h/8h/9h` stopped-flight rules, `lifecycle` naming + `stopped_at_tod == False` filter, and preventing duplicate enforcement workers, plus the SQLAlchemy `one_hour_sent`..`four_hour_sent` crash warning.
+  - Renumbered rollout, decisions, and FAQ sections (`9`–`11`).
+
+### Follow-Up Update (2026-12-25) — Locked In `OryxGate`-Owned Direction & IF 26.6 Flight Lock Note
+- Updated [`docs/live-db-cleanup-proposal.md`](./live-db-cleanup-proposal.md) for CEO sign-off:
+  - Removed the "pick `Oryxie` or `OryxOps` worker" option — locked in **`OryxGate` as sole writer & timer/unassign enforcer** (`if_schedule_monitor_state`, `if_aircraft_alerts`), **`Oryxie` for Discord DMs only** (`if_dm_events`), and **`OryxOps` for Web UI only** (zero `if_*` SQL).
+  - Added Infinite Flight **26.6 24-hour Flight Lock** findings (manual admin override on IF Live website; no dedicated unlock endpoint in PublicApi v3 yet; scheduled flights remain unaffected via v3 crew endpoints).
+  - Simplified rollout steps and CEO decision checklist to **4 approvals**.
