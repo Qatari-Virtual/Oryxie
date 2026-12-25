@@ -134,20 +134,21 @@ Async MySQL database communication via `aiomysql`.
   - `pireps_model.py`: Stored flight reports and logbook history.
   - `routes_model.py`: Curated scheduled routes database.
   - `Owd_route_model.py`: One-Way / World Discovery routes.
-  - `flight_data.py`: CSV/JSON loader for processed airports, runaways, and airframes.
+  - `featured_routes_model.py`: Reads scheduled Feature Routes from the `featured_routes` table in the main MySQL database.
+  - `christmas_model.py`: Christmas Operations 2026 dispatch legs (`christmas_dispatches`).
+  - `flight_data.py`: CSV/JSON loader for processed airports, runways, and airframes.
   - `flight_board_model.py`: State tracking for active Discord flight board messages.
-  - `stopped_flight_model.py`: Incident logs, recovery wave tracking, and warning timestamps.
-  - `reengagement_model.py`: Re-engagement campaign metrics and delivery status.
+  - `stopped_flight_model.py`: Stopped-flight incidents (`if_stopped_flight_incidents`), recovery DM events (`if_stopped_flight_dm_events`), aircraft status text (`if_aircraft_status_logs`), and route-availability flags (`if_aircraft_route_availability`).
+  - `reengagement_model.py`: Re-engagement campaign logs (`if_aircraft_reengagement_logs`).
   - `shop_model.py`: Shop inventory, purchase logs, and coin balances.
   - `mission_module.py`: Mission objectives, completions, and claims.
   - `event_transaction_model.py`: Event registrations and bonus payouts.
+  - `events_model.py`: Weekly Google Sheets Events tables.
   - `va_data_model.py`: Ranks, aircraft rank-locks, and bonus multipliers.
-  - `if_live_tokens_model.py`: Encrypted or persisted OAuth2 tokens for Infinite Flight API.
-- **SQL Schemas & Migrations**:
-  - `migrate_stopped_flight_eta_warning_columns.sql`
-  - `route_ready_notifications_mysql_schema.sql`
-  - `stopped_flight_monitor_mysql_schema.sql`
-  - `takeoff_window_monitor_mysql_schema.sql`
+  - `if_live_tokens_model.py`: Persisted OAuth2 tokens for Infinite Flight API (`live_if_oauth_tokens`).
+  - `checkride_model.py`: Flight training checkride records.
+- **SQL Reference (`database/migrations/`):**
+  - `001_events_schema_reference.sql`: Reference-only Events schema snapshot. Per [`AGENTS.md`](../AGENTS.md), all DDL (`CREATE` / `ALTER` / `DELETE`) is executed manually by the CEO — no executable schema/migration files are kept directly in `database/`.
 
 ---
 

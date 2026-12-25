@@ -42,14 +42,15 @@ Models in `database/` inherit or receive `DatabaseManager` and encapsulate all t
 | `RoutesModel` | `database/routes_model.py` | `routes` | Scheduled routes, origins, destinations, flight numbers, aircraft |
 | `OwdRouteModel` | `database/Owd_route_model.py` | `owd_routes` | One-Way / World Discovery special flight routes |
 | `FlightBoardModel` | `database/flight_board_model.py` | `flight_board` | Active Discord flight board message IDs and channels |
-| `StoppedFlightModel`| `database/stopped_flight_model.py` | `stopped_flight_incidents`, `aircraft_status` | Stalled airborne flight incidents, warnings, recovery waves |
-| `ReengagementModel` | `database/reengagement_model.py` | `reengagement_campaigns` | Inactive pilot re-engagement outreach history |
+| `StoppedFlightModel`| `database/stopped_flight_model.py` | `if_stopped_flight_incidents`, `if_stopped_flight_dm_events`, `if_aircraft_status_logs`, `if_aircraft_route_availability` | Stalled airborne flight incidents, warnings, recovery waves, aircraft status text, and route-availability flags |
+| `ReengagementModel` | `database/reengagement_model.py` | `if_aircraft_reengagement_logs` | Inactive pilot re-engagement outreach history |
 | `ShopModel` | `database/shop_model.py` | `shop_items`, `user_inventory`, `coins` | Virtual economy, store items, purchases |
 | `MissionDB` | `database/mission_module.py` | `missions`, `user_missions` | VA missions and pilot completion logs |
 | `EventTransactionModel` | `database/event_transaction_model.py` | `event_transactions` | Special event attendance and rewards |
-| `FeaturedRoutesModel` | `database/featured_routes.py` | `featured_route_publications` | Feature Routes snapshots and publication state; uses the `featured_routes` database |
+| `FeaturedRoutesModel` | `database/featured_routes_model.py` | `featured_routes` | Reads scheduled Feature Routes airports and codeshare notes directly from the main MySQL database |
+| `ChristmasModel` | `database/christmas_model.py` | `christmas_dispatches` | Christmas Operations 2026 dispatch legs and PIREP approval tracking |
 | `RankModel` / `AircraftModel` | `database/va_data_model.py` | `ranks`, `aircraft_requirements`, `multipliers` | VA hierarchy, aircraft rank locks, point multipliers |
-| `IFLiveTokensModel` | `database/if_live_tokens_model.py` | `if_live_tokens` | Infinite Flight OAuth2 refresh & access tokens |
+| `IFLiveTokensModel` | `database/if_live_tokens_model.py` | `live_if_oauth_tokens` | Infinite Flight OAuth2 refresh & access tokens (shared pool with OryxGate) |
 | `FlightData` | `database/flight_data.py` | In-memory CSV/JSON | Airport coordinates, runways, and airframe data |
 
 ---
@@ -66,21 +67,17 @@ Models in `database/` inherit or receive `DatabaseManager` and encapsulate all t
    ```
 2. **No Direct SQL in Cogs or Services**:
    - Every SQL statement must reside in a Model class inside `database/`.
-3. **Safe Schema Migrations**:
-   - Schema alterations must be placed in `database/*.sql` migration files.
-   - Migrations must be non-destructive (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, avoiding `DROP TABLE`).
-   - If a new feature requires schema changes, document the exact migration script in the feature's documentation and `README.md`.
+3. **CEO-Managed DDL & No Schema Files in Repo**:
+   - Per [`AGENTS.md`](../../AGENTS.md), Oryxie does **not** run `CREATE`, `ALTER`, or `DELETE` DDL statements, and no new SQL database or `.sql` schema files should be added inside the repository.
+   - All schema changes (including the proposed Live table cleanup in [`docs/live-db-cleanup-proposal.md`](../live-db-cleanup-proposal.md)) are reviewed and executed manually by the CEO on the single shared MySQL database.
+4. **Live Operations Table Notes**:
+   - `if_stopped_flight_incidents` still has legacy column names `one_hour_sent`, `two_hour_sent`, `three_hour_sent`, and `four_hour_sent` even though runtime thresholds moved to **6h / 7h / 8h / 9h**. See [`docs/live-db-cleanup-proposal.md`](../live-db-cleanup-proposal.md) for the full cleanup proposal.
+   - `live_if_oauth_tokens` and all other `live_*` tables belong to the shared OryxGate / web platform (`OryxOps` / `CrewCenter`). Do not remove or repurpose them as part of Oryxie monitor cleanups.
 
-### Feature Routes database
+### Feature Routes table
 
-`FeaturedRoutesModel` uses a separate database named `featured_routes` through
-the existing `DatabaseManager` pool and the existing `DB_HOST`, `DB_USER`, and
-`DB_PASSWORD` credentials. `DatabaseManager` accepts an optional database-name
-override; callers that do not provide one continue to use `DB_NAME`.
-
-Before enabling Feature Routes publication tracking, create the
-`featured_routes` database and apply
-[`database/featured_routes_mysql_schema.sql`](../../database/featured_routes_mysql_schema.sql)
-to it. The bot does not create databases or tables automatically. Route and
-aircraft lookups continue to use the existing `RoutesModel` and primary
-database.
+`FeaturedRoutesModel` (`database/featured_routes_model.py`) reads directly from
+the `featured_routes` table in the **main MySQL database** via the shared
+`DatabaseManager` pool (no separate `featured_routes` database, no
+`featured_routes_mysql_schema.sql`, and no separate publication-tracking table).
+Duplicate-post protection is handled using Discord channel history.

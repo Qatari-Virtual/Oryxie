@@ -1,0 +1,39 @@
+# Documentation Maintenance & Change Log
+
+Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findings across **Oryxie**.
+
+---
+
+## 2026-12-25 — Documentation Drift Sync & Live DB Cleanup Pitch Proposal
+
+**Triggered by:** Full read-only audit of all `.md` files across `Oryxie` and `OryxGate`, plus inspection of live MySQL schemas/row counts and OryxGate branch `origin/feat/takeoff-stopped-monitor-support` (`e1274bf`).
+
+### Files Created
+- [`docs/live-db-cleanup-proposal.md`](./live-db-cleanup-proposal.md): Plain-English team pitch explaining how OryxGate replaces duplicated bot state and proposing a safe simplification of the 9 `if_*` Live monitoring tables down to 3 tables (`if_schedule_monitor_state`, `if_dm_events`, `if_aircraft_alerts`) while retiring `if_route_ready_schedule_state` (2,295 rows). Includes live row counts, 6 end-to-end examples, zero-downtime rollout plan, FAQ, and CEO decision checklist. *(Zero DB or Python changes made.)*
+- [`docs/changelog.md`](./changelog.md): Created this documentation change log (no prior changelog file existed in the repo).
+
+### Files Updated (Oryxie Documentation Drift Fixed)
+- [`docs/database/overview.md`](./database/overview.md):
+  - Fixed stale table and model names to match live MySQL and `database/*.py` (`if_stopped_flight_incidents`, `if_stopped_flight_dm_events`, `if_aircraft_status_logs`, `if_aircraft_route_availability`, `if_aircraft_reengagement_logs`, `live_if_oauth_tokens`, `featured_routes_model.py` / `featured_routes`, plus added `ChristmasModel` / `christmas_dispatches`).
+  - Removed obsolete "separate `featured_routes` DB / `featured_routes_mysql_schema.sql`" section.
+  - Updated schema migration rules to match `AGENTS.md` (CEO executes all DDL manually; no `.sql` schema files kept in repo).
+  - Flagged the `if_stopped_flight_incidents` legacy column naming mismatch (`one_hour_sent`..`four_hour_sent` vs. 6h/7h/8h/9h rules).
+- [`docs/oryxgate-integration-plan.md`](./oryxgate-integration-plan.md):
+  - Updated Upstream Contract and Phase 5.1 to reflect OryxGate commit `e1274bf` on `origin/feat/takeoff-stopped-monitor-support`: `STOPPED` event emission, `GET /api/v1/fleet/aircraft/{registration_or_id}/flights`, new `LiveAircraftState` fields (`is_hangared`, `is_parked`, `v3_state`, `position_updated_at`, `nearest_airport_icao` — noting `airport_coords` is not yet wired in `fleet.py`), and full schedule timestamps sorted by `(aircraft_id, sequence)`.
+  - Cross-linked `docs/live-db-cleanup-proposal.md`.
+- [`docs/live-operations-updates-plan.md`](./live-operations-updates-plan.md):
+  - Added note flagging that `if_stopped_flight_incidents` still uses legacy column names `one_hour_sent`, `two_hour_sent`, `three_hour_sent`, and `four_hour_sent` even though runtime thresholds are now **6h / 7h / 8h / 9h**.
+- [`docs/repository-map.md`](./repository-map.md):
+  - Removed non-existent `database/*.sql` schema filenames and updated `database/` model listings (`featured_routes_model.py`, `christmas_model.py`, `events_model.py`, `checkride_model.py`, real table names, and `database/migrations/001_events_schema_reference.sql` reference note).
+- [`README.md`](../README.md):
+  - Updated Feature Routes section to match current implementation (`cogs/featured_routes.py` constants, `featured_routes_model.py`, main MySQL DB, `/featured_routes_preview`, removed stale CrewCenter blocker paragraph and obsolete `featured_routes_config.py` / separate DB references).
+  - Removed obsolete references to missing `database/*.sql` files in Route-Ready and Stopped-Flight setup notes and linked `AGENTS.md` + `docs/live-db-cleanup-proposal.md`.
+- [`docs/README.md`](./README.md):
+  - Added index links for `live-db-cleanup-proposal.md` and `changelog.md`.
+
+### Noted (Not Edited — Lives in `OryxGate` Repo)
+These documentation drifts were identified in `C:\Users\anand\Qatari-Virtual\OryxGate` and left untouched because only Oryxie docs were requested:
+- `OryxGate/docs/developer-guide.md` still omits `e1274bf` additions (`STOPPED` event, `/aircraft/{id}/flights`, schedule timestamps, ground visibility fields).
+- Several OryxGate docs (`architecture.md`, `fleet-fusion-engine.md`, `configuration-spec.md`, `verification-guide.md`, `tasks-and-sprints.md`) still mention IF v2 even though `upstream-integrations.md` notes v2 is deprecated in favor of PublicApi v3.
+- `OryxGate/docs/roadmap.md` still shows Phases 3–6 unchecked.
+- Also noted code gap on `e1274bf`: `app/api/v1/fleet.py` does not yet pass `airport_coords` into `fuse_fleet()`, so `nearest_airport_icao` currently returns `null`.
