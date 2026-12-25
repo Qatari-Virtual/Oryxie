@@ -9,7 +9,8 @@
     "longitude": 51.6081
   },
   "hub_parked_radius_nm": 10.0,
-  "target_pax": 30000,
+  "target_pax": 27000,
+  "target_pax": 28000,
   "west_min_pool_ratio": 0.9,
   "max_active_dispatches_per_pilot": 3,
   "live_board_channel_id": 1575539152961798369,

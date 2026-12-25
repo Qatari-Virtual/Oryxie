@@ -25,7 +25,7 @@ Think of **OryxGate** and **Oryxie** like an airport:
 | Bot Live tables (`if_*`) | **9 tables** | **3 tables** (`2` owned by `OryxGate`, `1` by `Oryxie`) |
 | Separate DM-log tables | **4 tables** | **1 table (`if_dm_events`, `Oryxie` only)** |
 | Giant polling table (`if_route_ready_schedule_state`) | **2,295 rows** | **0 rows (removed)** |
-| Misleading column names (`one_hour_sent` for a 6h alert!) | **4 wrong names** | **1 clear `current_stage` number** |
+| Misleading column names (`one_hour_sent` for a 6h alert!) | **4 wrong names** | **Removed — stopped flights auto-post one `Claim & Recover` alert** |
 | Background timer/unassign workers | **2 competing (`Oryxie` + `OryxOps`)** | **1 single worker (`OryxGate` only)** |
 | Impact on `live_*` / `cargo_v2_*` / pilot hours | — | **Zero (not touched)** |
 
@@ -65,7 +65,7 @@ Row counts below are **real live counts** read from our MySQL database on **2026
 
 | # | Current Table | Live Rows | Plain-English Job | Problem Today |
 | :- | :--- | ---: | :--- | :--- |
-| 1 | `if_stopped_flight_incidents` | **1,004** | Tracks flights stopped in the air (timers, claim button, staff alert msg) | **Misleading columns!** Still named `one_hour_sent`, `two_hour_sent`, `three_hour_sent`, `four_hour_sent` even though the rules are now **6h / 7h / 8h / 9h**. Also duplicates route/reg/callsign from OryxGate. |
+| 1 | `if_stopped_flight_incidents` | **1,004** | Tracks flights stopped in the air (claim button, staff alert msg) | **Legacy wave columns!** Still has `one_hour_sent`, `two_hour_sent`, `three_hour_sent`, `four_hour_sent` even though the current code simply posts **one** recovery alert + `Claim & Recover` button. Also duplicates route/reg/callsign from OryxGate. |
 | 2 | `if_stopped_flight_dm_events` | **269** | Records who received recovery DMs for a stopped flight | Separate notebook #1 just for DMs. |
 | 3 | `if_aircraft_reengagement_logs` | **667** | Records who received "come fly this idle plane" DMs | Separate notebook #2 just for DMs. |
 | 4 | `if_route_ready_dm_events` | **0** | Records who received "your plane just landed, ready to fly!" DMs | Separate notebook #3 just for DMs (currently empty!). |
@@ -115,7 +115,7 @@ Here are the **3 clean tables** that do everything all 9 tables do today — onl
 | `timer_started_at` | `2026-12-25 10:00:00` | Replaces both `assigned_since` and `stopped_since` |
 | `parked_icao` | `OTHH` *(or `NULL` if stopped in air)* | Decides 6h hub vs. 12h outstation limit |
 | `limit_hours` | `6` or `12` | The rule applied to this booking |
-| `current_stage` | `0`, `1`, `2`, `3`, `4` | **Replaces `one_hour_sent`..`four_hour_sent`!** (`1`=6h, `2`=7h, `3`=8h, `4`=9h — so if rules ever change again, the column name never lies!) |
+| `current_stage` *(removed — not needed!)* | — | Stopped flights simply auto-post **one** `🛑 Stopped Flight Recovery` alert with the `✈️ Claim & Recover` button (same as today's `stopped_flight_monitor.py`, just automatic — no Wave 1/2/3 DMs or 7h/8h/9h escalation). |
 | `warning_sent_at` | `2026-12-25 15:30:00` | When the warning DM went out |
 | `warning_attempts` | `1` or `2` | Prevents retrying failed ETA/warning DMs forever |
 | `claim_user_id` | `9e2c...` *(or `NULL`)* | Who clicked the recovery claim button |
@@ -133,14 +133,14 @@ Here are the **3 clean tables** that do everything all 9 tables do today — onl
 | Column | Example Value | Why We Need It |
 | :--- | :--- | :--- |
 | `id` *(PK)* | `1042` | Unique row number |
-| `event_type` | `stopped_wave` / `stopped_eta` / `route_ready` / `reengagement` / `takeoff_warning` / `live_tracker` | What kind of DM this was |
-| `dedup_key` *(UNIQUE)* | `stopped_wave:7df12345:2d65f573:w1` | **Magic duplicate-blocker!** Guarantees the bot can never spam the same pilot twice for the same event |
+| `event_type` | `route_ready` / `reengagement` / `takeoff_warning` / `live_tracker` | What kind of DM this was |
+| `dedup_key` *(UNIQUE)* | `takeoff_warning:7df12345:2d65f573:1` | **Magic duplicate-blocker!** Guarantees the bot can never spam the same pilot twice for the same event |
 | `schedule_id` | `7df12345-...` *(nullable)* | Links back to the flight (if applicable) |
 | `aircraft_id` | `c1f1076b-...` | Links back to the plane |
 | `registration` | `A7-APC` | Easy for humans reading the DB |
 | `if_user_id` | `2d65f573-...` | Pilot's IF UUID |
 | `discord_user_id` | `123456789012345678` | Pilot's Discord ID |
-| `wave_or_attempt` | `1` | Wave number (1, 2, 3) or retry attempt (1, 2) |
+| `attempt` | `1` | Retry attempt (1, 2) |
 | `channel_id` | `158000111222333444` | DM channel ID |
 | `message_id` | `158000111222333999` | Discord message ID (lets us edit live-flight trackers!) |
 | `delivery_status` | `sent` / `failed` / `snoozed` / `completed` | Clear outcome |
@@ -182,9 +182,9 @@ These examples show **exactly** what happens step-by-step in real life — **Bef
 - **10:00 UTC — OryxGate sees:** `A7-APE` is `is_parked: true`, `v3_state: "OnGround"`, `is_hangared: false`, `active_schedule.is_assigned: true`, `actual_departure_utc: null`.
 - **Oryxie saves 1 row in `if_schedule_monitor_state`:**
 
-| schedule_id | monitor_type | registration | lifecycle | timer_started_at | parked_icao | limit_hours | current_stage | warning_sent_at |
-| :--- | :--- | :--- | :--- | :--- | :--- | :---: | :---: | :--- |
-| `sch-100` | `takeoff` | `A7-APE` | `monitoring` | `2026-12-25 10:00` | `OTHH` | `6` | `0` | `NULL` |
+| schedule_id | monitor_type | registration | lifecycle | timer_started_at | parked_icao | limit_hours | warning_sent_at |
+| :--- | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
+| `sch-100` | `takeoff` | `A7-APE` | `monitoring` | `2026-12-25 10:00` | `OTHH` | `6` | `NULL` |
 
 - **15:30 UTC — Reminder DM sent (30 min left):**
   - Oryxie updates `lifecycle = 'warned'`, `warning_sent_at = '2026-12-25 15:30'`.
@@ -203,32 +203,20 @@ These examples show **exactly** what happens step-by-step in real life — **Bef
 
 ### Example 2: Flight Stops in the Air at Top of Descent (`AP+` Hold)
 
-**Story:** Pilot Ahmed flies `A7-APC` (`OTHH → EGLL`, schedule `sch-200`). He falls asleep at Top of Descent and disconnects.
+**Story:** Pilot Ahmed flies `A7-APC` (`OTHH → EGLL`, schedule `sch-200`). He stops at Top of Descent and disconnects.
 
-- **Today (confusing!):**
-  - `if_stopped_flight_incidents` stores `one_hour_sent = 1`, `two_hour_sent = 1`, `three_hour_sent = 0`, `four_hour_sent = 0`.
-  - **WAIT — did those warnings happen at 1h & 2h, or at 6h & 7h?!** Nobody reading the database can tell without digging through Python code!
-  - Recovery DMs go into a *separate* table: `if_stopped_flight_dm_events`.
-- **After cleanup (crystal clear!):**
-  - OryxGate emits `STOPPED_TOD` (or `STOPPED` even if breadcrumbs are unavailable!).
-  - **1 row in `if_schedule_monitor_state`:**
+- **Today:**
+  - `if_stopped_flight_incidents` still has confusing old columns `one_hour_sent`..`four_hour_sent`, while current `cogs/stopped_flight_monitor.py` actually just uses a **manual** `/announce-stopped-flight` command to post a `🛑 Stopped Flight Recovery · A7-APC` embed with **`✈️ Claim & Recover`**.
+- **After cleanup (exact same simple flow, just automatic!):**
+  - `OryxGate` detects `STOPPED` / `STOPPED_TOD` and creates **1 row in `if_schedule_monitor_state`**:
 
-| schedule_id | monitor_type | registration | lifecycle | timer_started_at | current_stage | claim_user_id | alert_message_id |
-| :--- | :--- | :--- | :--- | :--- | :---: | :--- | :--- |
-| `sch-200` | `stopped` | `A7-APC` | `monitoring` | `2026-12-25 02:00` | **`2`** *(7h wave done)* | `NULL` | `158999888777666` |
+| schedule_id | monitor_type | registration | lifecycle | timer_started_at | claim_user_id | alert_message_id |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `sch-200` | `stopped` | `A7-APC` | `monitoring` | `2026-12-25 02:00` | `NULL` | `158999888777666` |
 
-  - Recovery wave DMs sent to eligible Fleet pilots go into **`if_dm_events`**:
-
-| event_type | dedup_key | schedule_id | discord_user_id | wave_or_attempt | delivery_status |
-| :--- | :--- | :--- | :--- | :---: | :--- |
-| `stopped_wave` | `stopped_wave:sch-200:pilotA:w1` | `sch-200` | `111111` | `1` | `sent` |
-| `stopped_wave` | `stopped_wave:sch-200:pilotB:w1` | `sch-200` | `222222` | `1` | `failed` *(DMs closed)* |
-| `stopped_wave` | `stopped_wave:sch-200:pilotB:w1_retry` | `sch-200` | `222222` | `2` | `sent` |
-
-  - When **Pilot Omar** clicks the **Claim** button at 09:15 UTC:
-    - Oryxie calls OryxGate `release` + `claim`.
-    - Updates `claim_user_id = 'omar-uuid'`, `lifecycle = 'claimed'`.
-    - Edits Discord message `158999888777666`.
+  - `Oryxie` sees `alert_message_id IS NULL` and **automatically posts the exact same `🛑 Stopped Flight Recovery · A7-APC` embed + `✈️ Claim & Recover` button** (no staff `/announce-stopped-flight` needed!), then calls `OryxGate` `/ack` to save `alert_message_id = '158999888777666'`.
+  - **If Pilot Omar clicks `✈️ Claim & Recover`:** `Oryxie` calls `OryxGate` `/claim` → swaps crew + sets `lifecycle = 'claimed'`, `claim_user_id = 'omar-uuid'` → edits Discord message `158999888777666` to `Claimed by QRV...` and disables the button.
+  - **If Ahmed resumes or lands first:** `OryxGate` sets `lifecycle = 'resolved'` → `Oryxie` edits Discord message `158999888777666` to `Resolved / No Longer Stopped` and disables the button.
 
 ---
 
@@ -345,7 +333,7 @@ Instead of keeping direct SQLAlchemy access to `if_stopped_flight_incidents` and
 
 | Conflict Today | `Oryxie` | `OryxOps` | Fixed by `OryxGate`-Owned Design |
 | :--- | :--- | :--- | :--- |
-| **1. Stopped-flight timer rule** | **6h / 7h / 8h / 9h** | **15m alert / 30m unassign** | **1 rule** inside `OryxGate` only |
+| **1. Stopped-flight behavior** | Manual `/announce-stopped-flight` + `Claim & Recover` | Auto-unassigns at `15m / 30m` | **1 auto-announce + `Claim & Recover` flow** in `OryxGate` (no waves, no 7h/8h/9h) |
 | **2. `lifecycle` & `stopped_at_tod` filter** | Uses `monitoring` / etc. | Skips `stopped_at_tod == False` | **1 state machine** inside `OryxGate` |
 | **3. Two competing background workers** | `StoppedFlightMonitor` + `TakeoffWindowMonitor` | `guards.py` loop | **1 worker** inside `OryxGate` only |
 
@@ -359,7 +347,7 @@ Instead of keeping direct SQLAlchemy access to `if_stopped_flight_incidents` and
 > **Permission Rule (`AGENTS.md`):** Oryxie and AI coding agents **never** run `CREATE`, `ALTER`, or `DELETE` SQL statements. Every database schema change below must be approved and executed manually by the **CEO**.
 
 1. **Step 1 — Merge & Verify OryxGate `e1274bf`:** Confirm `/fleet/live`, `/fleet/events`, and `/fleet/aircraft/{id}/flights` work in production (plus wire `airport_coords` for `nearest_airport_icao`).
-2. **Step 2 — CEO Sign-Off:** Confirm the unified stopped-flight timer rule (`6h/7h/8h/9h` vs `15m/30m`) and the 3-table schema (Section 10).
+2. **Step 2 — CEO Sign-Off:** Confirm the 3-table schema and auto-announce stopped-flight flow (Section 10).
 3. **Step 3 — CEO Creates New Empty Tables:** `if_schedule_monitor_state`, `if_aircraft_alerts`, and `if_dm_events` (old tables stay untouched for now).
 4. **Step 4 — Copy Existing Active Rows (CEO or migration script):** Backfill active timers/incidents and recent DM history so no pilot gets re-DMed or loses their cooldown.
 5. **Step 5 — Build Monitor Engine in `OryxGate`:** Add the single timer/unassign worker + REST endpoints (`/monitors`, `/alerts`, `/monitors/{id}/ack`, `/monitors/{id}/release`), following `OryxGate`'s SDD flow (docs → tests → code).
@@ -379,8 +367,8 @@ Only **4 quick approvals** are needed to start:
   - `Oryxie` owns & updates **`if_dm_events`** only (Discord DMs, delivery status, retries, alert `message_id`s).
   - `OryxOps` touches **zero `if_*` tables** (calls `OryxGate` REST API only).
   - Retire **`if_route_ready_schedule_state`** (2,295 rows) once `/fleet/events` is live.
-- [ ] **Pick One Stopped-Flight Timer Rule:** Standardize on **6h / 7h / 8h / 9h** (`Oryxie`) or **15m / 30m** (`OryxOps`) inside `OryxGate`.
-- [ ] **Approve `if_live_flight_dm_trackers` (681 rows) folding into `if_dm_events`:** *(Recommended yes.)*
+- [x] **Stopped-Flight Flow Confirmed:** Same `🛑 Stopped Flight Recovery · {REG}` + **`✈️ Claim & Recover`** flow as current `cogs/stopped_flight_monitor.py`, posted **automatically** when `OryxGate` detects `STOPPED` / `STOPPED_TOD` (no Wave 1/2/3 DMs, no 7h/8h/9h escalation).
+- [x] **Skip Backfilling Old `if_live_flight_dm_trackers` (681 rows):** Confirmed — future live-tracker DMs use `if_dm_events` (`event_type='live_tracker'`).
 - [ ] **Confirm `airport_coords` wiring in `OryxGate` `fleet.py`:** *(Recommended yes so `nearest_airport_icao` is computed centrally once.)*
 
 *(IF 26.6 Flight Lock setting note: review org-wide default lock duration in Infinite Flight Live Organization Settings, since PublicApi v3 has no auto-unlock endpoint yet.)*

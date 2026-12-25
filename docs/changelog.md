@@ -51,3 +51,19 @@ These documentation drifts were identified in `C:\Users\anand\Qatari-Virtual\Ory
   - Removed the "pick `Oryxie` or `OryxOps` worker" option — locked in **`OryxGate` as sole writer & timer/unassign enforcer** (`if_schedule_monitor_state`, `if_aircraft_alerts`), **`Oryxie` for Discord DMs only** (`if_dm_events`), and **`OryxOps` for Web UI only** (zero `if_*` SQL).
   - Added Infinite Flight **26.6 24-hour Flight Lock** findings (manual admin override on IF Live website; no dedicated unlock endpoint in PublicApi v3 yet; scheduled flights remain unaffected via v3 crew endpoints).
   - Simplified rollout steps and CEO decision checklist to **4 approvals**.
+
+### Follow-Up Update (2026-12-25) — Draft Cross-Repo GitHub Issues Created
+- After CEO approval of the `OryxGate`-owned architecture, created [`docs/live-revamp-github-issues.md`](./live-revamp-github-issues.md) with **17 draft GitHub Issues** across all scopes (`DB-1`–`DB-2`, `GATE-1`–`GATE-6`, `ORYXIE-1`–`ORYXIE-5`, `OPS-1`–`OPS-4`), formatted to each repo's conventions (SDD for `OryxGate`, Discord-only/DM-only for `Oryxie`, and `OryxOps/AGENTS.md` issue template for `OryxOps`).
+- Awaiting user review & confirmation of the 3 items at the top of the doc before creating any issues on GitHub.
+
+### Follow-Up Update (2026-12-25) — Removed Wave 1/2/3 Escalation from Draft Issues & Proposal
+- Read current `cogs/stopped_flight_monitor.py` line-by-line and removed all Wave 1 / Wave 2 / Wave 3 / 7h / 8h / 9h escalation wording from [`docs/live-revamp-github-issues.md`](./live-revamp-github-issues.md) and [`docs/live-db-cleanup-proposal.md`](./live-db-cleanup-proposal.md).
+- Aligned both docs to the **exact current UX** — automatically posting `🛑 Stopped Flight Recovery · {REG}` + **`✈️ Claim & Recover`** button when `OryxGate` detects `STOPPED` / `STOPPED_TOD` (no manual staff `/announce-stopped-flight` required), auto-closing on claim or resolve.
+- Recorded user confirmations: skip backfilling 681 old `if_live_flight_dm_trackers` rows, default labels, unassigned, milestone **`Live Revamp v1`**. Still waiting for user's explicit go-ahead before creating any GitHub issues.
+
+### Follow-Up Update (2026-12-25) — All 17 GitHub Issues Created Across All 3 Repos
+- Created milestone **`Live Revamp v1`**, labels, and all **17 cross-linked issues** (unassigned) via GitHub CLI:
+  - `Qatari-Virtual/OryxGate`: `#84` (`DB-1`), `#85`–`#90` (`GATE-1`–`GATE-6`), `#91` (`DB-2`)
+  - `Qatari-Virtual/Oryxie`: `#290`–`#294` (`ORYXIE-1`–`ORYXIE-5`)
+  - `Qatari-Virtual/OryxOps`: `#137`–`#140` (`OPS-1`–`OPS-4`)
+- Updated [`docs/live-revamp-github-issues.md`](./live-revamp-github-issues.md) with the complete clickable live issue index.
