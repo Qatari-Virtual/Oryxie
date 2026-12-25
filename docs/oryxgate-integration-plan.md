@@ -6,14 +6,18 @@
 
 ## Upstream Contract & Boundaries
 
-- **OryxGate Supported Scope (`OryxGate/docs/developer-guide.md`):**
+- **OryxGate Supported Scope (`OryxGate/docs/developer-guide.md` + branch `origin/feat/takeoff-stopped-monitor-support` commit `e1274bf`):**
   - **System & Fleet:** `GET /api/v1/health`, `GET /api/v1/fleet/live` (optional `?status=STOPPED|IN_FLIGHT|ON_GROUND`), `GET /api/v1/fleet/stopped`
-  - **Schedules & Aircraft:** `GET /api/v1/fleet/schedules`, `GET /api/v1/fleet/aircraft/{registration_or_id}`, `GET /api/v1/fleet/aircraft/{registration_or_id}/schedules`
+  - **Schedules & Aircraft:** `GET /api/v1/fleet/schedules`, `GET /api/v1/fleet/aircraft/{registration_or_id}`, `GET /api/v1/fleet/aircraft/{registration_or_id}/schedules`, `GET /api/v1/fleet/aircraft/{registration_or_id}/flights` *(added in `e1274bf`, cached 60s, optional takeoff safety check)*
   - **Crew Claim / Release:** `POST /api/v1/fleet/aircraft/{registration_or_id}/claim`, `POST /api/v1/fleet/aircraft/{registration_or_id}/release`
   - **Flights & Telemetry:** `GET /api/v1/flights/{flight_id}/route`, `GET /api/v1/flights/{flight_id}/flightplan`
   - **Pilots & History:** `GET /api/v1/pilots/{identifier}`, `GET /api/v1/pilots/{if_user_id}/flights`, `POST /api/v1/pilots/identify`
   - **CrewCenter / PIREPs:** `GET /api/v1/aircraft/catalog`, `POST /api/v1/pireps`
-  - **Still in testing (Do NOT integrate yet):** `GET /api/v1/fleet/events`
+  - **State-Transition Events (`e1274bf` — pending merge to `main` & live verification):** `GET /api/v1/fleet/events` now emits `TAKEOFF`, `LANDING`, `STOPPED`, `STOPPED_TOD`, and `RESUMED` (no longer drops `STOPPED` transitions when `stopped_at_tod == false`). Keep Phase 5 integration gated until `feat/takeoff-stopped-monitor-support` is merged and verified in production.
+- **New `LiveAircraftState` & Schedule Fields (`e1274bf`):**
+  - `LiveAircraftState` now exposes: `is_hangared` (`visibility == 2`), `is_parked` (`ON_GROUND` and not hangared/maintenance/stopped), `v3_state` (`Unknown`, `OnGround`, `InFlight`, `Cancelled`, `Stopped`, `Maintenance`), `position_updated_at`, and `nearest_airport_icao` (note: **currently always `null` on `e1274bf`** because `app/api/v1/fleet.py` does not yet load/pass `airport_coords` into `fuse_fleet()`).
+  - `ScheduleMetadata` / `OrganizationScheduleItem` now expose: `sequence`, `is_timeless`, `scheduled_departure_utc`, `actual_departure_utc`, `actual_arrival_utc`, and `updated_at`, sorted by `(aircraft_id, sequence)`.
+  - `StoppedFlight` detection remembers last multiplayer `(session_id, flight_id)` in memory and surfaces `v3_state == "Stopped"` even on Pass 0 matches.
 - **Polling & Caching Rules:**
   - Poll at `>= 20s` intervals (OryxGate caches live fleet for 20s and runs a 180s traffic-gated background warmer).
   - Never pass `force_refresh=true` in cog polling loops.
@@ -123,7 +127,7 @@ Update `/available-aircraft` (`AvailabilityView`) so pilots see:
 ## Phase 5: Event-Driven Notifications & Legacy Retirement (Future)
 
 - [ ] **5.1 `cogs/route_ready_notifications.py` (and `cogs/pilot_reengagement_cog.py`)**
-  - Re-enable `cogs/route_ready_notifications.py` once `GET /api/v1/fleet/events` (`TAKEOFF`, `LANDING`, `STOPPED_TOD`, `RESUMED`) is cleared out of testing in `OryxGate/docs/developer-guide.md`.
+  - Re-enable `cogs/route_ready_notifications.py` once OryxGate `feat/takeoff-stopped-monitor-support` (`e1274bf`) is merged to `main` and `GET /api/v1/fleet/events` (`TAKEOFF`, `LANDING`, `STOPPED`, `STOPPED_TOD`, `RESUMED`) is verified in production. This also lets us retire the 2,295-row `if_route_ready_schedule_state` polling table (see [`docs/live-db-cleanup-proposal.md`](./live-db-cleanup-proposal.md)).
 - [ ] **5.2 Retire Direct IF v2/v3 Polling Paths**
   - Gradually retire remaining direct IF v2/v3 read paths in `api/live_fleet_state.py` and cogs once all phases are verified in production.
 
@@ -160,3 +164,6 @@ Update `/available-aircraft` (`AvailabilityView`) so pilots see:
   - Updated Phase 1.2 (`cogs/available_aircraft_cog.py`): `collect_availability` and `search_availability` now use `oryxgate_manager.get_fleet_schedules()` and `get_aircraft_schedules()` when OryxGate is configured (0 direct IF v3 calls), with string/int schedule status handling and IF v3 fallback preserved.
   - Updated Phase 1.4 (`cogs/takeoff_window_monitor.py`): `_run_cycle()` now fetches `oryxgate_manager.get_fleet_schedules()`, respects `is_assigned` / `crew` (preventing `last_pilot_id` false positives on unassigned `ON_GROUND` persistent aircraft), verifies actual takeoffs via `get_pilot_flights(since=...)` before expiring, and releases expired crew via `oryxgate_manager.release_aircraft(...)` (0 direct IF v3 calls).
   - Updated `docs/oryxgate-integration-plan.md` with the expanded endpoint scope and future Phases 2–5 roadmap.
+- **2026-12-25 (OryxGate `e1274bf` Spec Sync):**
+  - Updated Upstream Contract and Phase 5.1 to reflect OryxGate commit `e1274bf` on `origin/feat/takeoff-stopped-monitor-support`: `STOPPED` event emission, `GET /api/v1/fleet/aircraft/{registration_or_id}/flights`, new `LiveAircraftState` fields (`is_hangared`, `is_parked`, `v3_state`, `position_updated_at`, `nearest_airport_icao` — flagging missing `airport_coords` wiring), and full schedule timestamps + `(aircraft_id, sequence)` sorting.
+  - Cross-linked [`docs/live-db-cleanup-proposal.md`](./live-db-cleanup-proposal.md) for the proposed `9 -> 3` `if_*` table simplification.

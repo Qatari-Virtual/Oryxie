@@ -31,6 +31,8 @@
   - Follow-up waves spaced out: Wave 2 DMs at 7 hours, Wave 3 DMs at 8 hours, Staff alert at 9 hours.
   - All text notices, report tags, and embed descriptions updated to state "stopped in the air for 6 hours" and "Resume flight within 6 hours to prevent recovery unassignment".
   - `FLIGHT_RULES` in `cogs/request_flight_cog.py` updated to state 6 hours.
+  - > [!NOTE]
+    > **Database Column Naming Mismatch:** In MySQL, `if_stopped_flight_incidents` still uses the legacy column names `one_hour_sent`, `two_hour_sent`, `three_hour_sent`, and `four_hour_sent` to track the **6h / 7h / 8h / 9h** wave flags. Renaming/replacing these with a single `current_stage` column is proposed for CEO review in [`docs/live-db-cleanup-proposal.md`](./live-db-cleanup-proposal.md).
 
 ### C. Schedule Booking Cap & Dynamic RT Choices ? Solution 1 (Max 3 Round Trips / 6 Legs)
 - In `_build_connected_route_chains(schedules, start_index, hub_icao, max_round_trips=3, max_routes=6)`:
@@ -124,3 +126,5 @@
         - Added `_debug_log()` for `pm2 logs` visibility across `_process_schedule` (6h/7h/8h/9h thresholds), `_unassign_and_alert`, and `claim_stopped_flight`.
         - Initialized `executive_ids = None` in `_process_schedule` before the `available` branch to prevent a potential `UnboundLocalError` on retry.
     - **Test files:** Zero test files touched or created per user instruction.
+  - **2026-12-25 — Doc Alignment Note:**
+    - Flagged the `if_stopped_flight_incidents` legacy column names (`one_hour_sent`..`four_hour_sent`) vs. the active **6h / 7h / 8h / 9h** runtime thresholds, and linked [`docs/live-db-cleanup-proposal.md`](./live-db-cleanup-proposal.md).

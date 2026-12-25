@@ -20,6 +20,8 @@ This documentation provides architectural blueprints, repository navigation, lay
 | **[AI Manager](./api/openrouter-ai.md)** | OpenRouter / OpenAI LLM integration |
 | **[Services Layer](./services/overview.md)** | Business logic, calculations, SimBrief, and PDF generation services |
 | **[Database & Models](./database/overview.md)** | MySQL connection pool, data access models, and SQL migrations |
+| **[Live DB Cleanup Proposal](./live-db-cleanup-proposal.md)** | Plain-English team pitch & examples for simplifying the 9 `if_*` Live monitoring tables to 3 |
+| **[Docs Change Log](./changelog.md)** | Maintenance log of documentation syncs and cross-repo doc-drift notes |
 | **[Development & Contribution Guide](./development-guide.md)** | Local setup, environment variables, branching strategy, and testing |
 
 ---
