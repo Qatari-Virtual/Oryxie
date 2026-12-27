@@ -10,9 +10,11 @@ from google.auth.transport.requests import Request
 from google.oauth2 import service_account
 
 from services.events.parser import (
+    MissingMonthTabsError,
     _cell,
     _find_columns,
     _parse_event_date,
+    format_missing_months,
     parse_tab_month,
     required_months,
 )
@@ -72,8 +74,9 @@ class GoogleSheetsEventsClient:
             found = set(matching_tabs.values())
             missing = wanted_months - found
             if missing:
-                raise ValueError(
-                    "Google Sheet is missing month tab(s) for the requested week."
+                raise MissingMonthTabsError(
+                    "Google Sheet is missing month tab(s): "
+                    f"{format_missing_months(missing)}."
                 )
             tabs: Dict[str, List[Sequence[object]]] = {}
             for name in matching_tabs:

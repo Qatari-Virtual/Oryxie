@@ -25,6 +25,7 @@ from services.events.formatting import (
 )
 from services.events.parser import (
     Event,
+    MissingMonthTabsError,
     build_announcement,
     display_event_time,
     event_departure_datetime,
@@ -101,6 +102,16 @@ class EventsService:
         events = parse_sheet_tabs(tabs, week_start, self.config.column_map)
         return events, utc_now()
 
+    async def _fetch_week_events_for_reminder(
+        self, week_start: date
+    ) -> tuple[list[Event], Optional[str]]:
+        """Fetch upcoming week events, treating missing month tabs as a reminder trigger."""
+        try:
+            events, _ = await self.fetch_week_events(week_start)
+            return events, None
+        except MissingMonthTabsError as exc:
+            return [], str(exc)
+
     async def send_blank_schedule_reminder_if_due(
         self, now: Optional[datetime] = None
     ) -> bool:
@@ -147,7 +158,9 @@ class EventsService:
             return False
 
         try:
-            events, _ = await self.fetch_week_events(week_start)
+            events, missing_tabs_error = await self._fetch_week_events_for_reminder(
+                week_start
+            )
         except Exception as exc:
             await self.model.mark_blank_schedule_reminder_pending(
                 week_id, lease_token, str(exc)
@@ -193,6 +206,8 @@ class EventsService:
             f"⏳ **Time remaining:** <t:{announcement_timestamp}:R>\n\n"
             "Thank you!"
         )
+        if missing_tabs_error:
+            content += f"\n\n⚠️ **Note:** {missing_tabs_error}"
         allowed_mentions = discord.AllowedMentions(
             roles=[discord.Object(id=role_id) for role_id in role_ids],
             users=False,
@@ -262,7 +277,9 @@ class EventsService:
             return False
 
         try:
-            events, _ = await self.fetch_week_events(week_start)
+            events, missing_tabs_error = await self._fetch_week_events_for_reminder(
+                week_start
+            )
         except Exception as exc:
             await self.model.mark_blank_schedule_reminder_pending(
                 stage_key, lease_token, str(exc)
@@ -358,6 +375,9 @@ class EventsService:
                 f"⏳ **Time remaining:** <t:{announcement_timestamp}:R>\n\n"
                 "Please fill in the Google Sheet immediately!"
             )
+
+        if missing_tabs_error:
+            content += f"\n\n⚠️ **Note:** {missing_tabs_error}"
 
         allowed_mentions = discord.AllowedMentions(
             roles=[discord.Object(id=role_id) for role_id in role_ids],
