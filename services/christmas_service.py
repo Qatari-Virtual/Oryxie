@@ -1562,11 +1562,12 @@ class ChristmasService:
                     leg2_sched = await client.create_schedule(if_org_aircraft_id, leg2_req)
                     created_ids.append(str(leg2_sched.id))
 
-                    await client.reorder_schedules(if_org_aircraft_id, str(leg1_sched.id), after_id=None)
-                    await client.reorder_schedules(
-                        if_org_aircraft_id,
-                        str(leg2_sched.id),
-                        after_id=str(leg1_sched.id),
+                    oryxgate = getattr(self.bot, "oryxgate_manager", None)
+                    if oryxgate is None or not getattr(oryxgate, "is_configured", False):
+                        raise RuntimeError("OryxGate is not configured, so the legs cannot be ordered")
+                    # No schedule on the frame has crew (checked above), so this puts them first.
+                    await oryxgate.reorder_aircraft_schedules(
+                        if_org_aircraft_id, [str(leg1_sched.id), str(leg2_sched.id)]
                     )
 
                     await client.assign_crew(
