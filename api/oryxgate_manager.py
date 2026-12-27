@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import aiohttp
 
@@ -97,6 +97,7 @@ class OryxGateManager:
         params: Optional[Dict[str, Any]] = None,
         json_body: Optional[Dict[str, Any]] = None,
         authenticated: bool = True,
+        timeout_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         if authenticated and not self.api_token:
             raise OryxGateAuthError("ORYXGATE_API_TOKEN is not configured.")
@@ -107,8 +108,12 @@ class OryxGateManager:
         if authenticated:
             headers["Authorization"] = f"Bearer {self.api_token}"
 
+        extra: Dict[str, Any] = {}
+        if timeout_seconds is not None:
+            extra["timeout"] = aiohttp.ClientTimeout(total=timeout_seconds)
+
         try:
-            async with session.request(method, url, params=params, json=json_body, headers=headers) as resp:
+            async with session.request(method, url, params=params, json=json_body, headers=headers, **extra) as resp:
                 try:
                     payload = await resp.json(content_type=None)
                 except Exception:
@@ -231,6 +236,22 @@ class OryxGateManager:
         if destination_icao:
             body["destination_icao"] = str(destination_icao).strip().upper()
         return await self._request("POST", f"/fleet/aircraft/{target}/claim", json_body=body, authenticated=True)
+
+    async def reorder_aircraft_schedules(
+        self,
+        registration_or_id: str,
+        schedule_ids: List[str],
+    ) -> Dict[str, Any]:
+        """Move open schedules directly below the assigned block via POST .../schedules/reorder."""
+        target = str(registration_or_id).strip()
+        body = {"schedule_ids": [str(schedule_id).strip() for schedule_id in schedule_ids]}
+        # The gateway moves one schedule per Infinite Flight call and reads back the result.
+        return await self._request(
+            "POST",
+            f"/fleet/aircraft/{target}/schedules/reorder",
+            json_body=body,
+            timeout_seconds=60.0,
+        )
 
     async def release_aircraft(
         self,
