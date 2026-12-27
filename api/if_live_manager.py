@@ -538,10 +538,6 @@ class IFLiveClient:
         result = await self._request("DELETE", f"/live/schedules/{schedule_id}/crew/{user_id}")
         return _build_if_schedule(result)
 
-    async def reorder_schedules(self, aircraft_id: str, schedule_id: str, after_id: str | None = None) -> bool:
-        result = await self._request("PUT", f"/live/aircraft/{aircraft_id}/schedules/reorder", json={"scheduleId": schedule_id, "afterId": after_id})
-        return result is True
-
     async def delete_schedule(self, schedule_id: str) -> bool:
         result = await self._request("DELETE", f"/live/schedules/{schedule_id}")
         return result is True

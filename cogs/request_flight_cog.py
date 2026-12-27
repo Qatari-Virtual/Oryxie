@@ -14,6 +14,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from api.oryxgate_manager import OryxGateError
 from cogs.airline_hubs import (
     DEFAULT_HUB_ICAO,
     RETIRED_REGISTRATIONS,
@@ -586,16 +587,31 @@ def _has_active_assignment_for_pilots(schedules, pilot_ids):
     )
 
 
-def _assigned_schedule_prefix(schedules):
-    """Return the index and ID of the last consecutively assigned route."""
-    index = 0
-    after_id = None
-    for route in schedules:
-        if not (_get(route, "crew", []) or []):
-            break
-        after_id = str(_get(route, "id"))
-        index += 1
-    return index, after_id
+async def _reorder_through_gateway(oryxgate, aircraft_id, route_ids):
+    """Place the routes below the assigned ones. Returns the message to show on failure."""
+    if oryxgate is None or not oryxgate.is_configured:
+        log.error("OryxGate is not configured; cannot reorder aircraft %s", aircraft_id)
+        return (
+            "I can't reorder this aircraft's schedule right now. Nothing was "
+            "assigned; please contact a Live Admin."
+        )
+    try:
+        await oryxgate.reorder_aircraft_schedules(aircraft_id, route_ids)
+    except OryxGateError as exc:
+        log.warning("Could not reorder schedules for aircraft %s: %s", aircraft_id, exc)
+        if exc.status_code in (404, 409):
+            return (
+                "The selected routes changed or are no longer available. Nothing "
+                "was assigned; run `/request-flight` again."
+            )
+        note = ""
+        if exc.status_code is None or "may already have moved" in str(exc):
+            note = " Some routes may already have moved; check the schedule before retrying."
+        return (
+            "I couldn't move the selected route chain beneath the already-assigned "
+            f"routes. Nothing was assigned;{note} please contact a Live Admin."
+        )
+    return None
 
 
 def _next_claimable_index(schedules):
@@ -1614,136 +1630,20 @@ class ClaimRouteView(discord.ui.View):
                     )
                     return
 
-                insertion_index, after_id = _assigned_schedule_prefix(schedules)
                 route_ids = _route_ids(matched_chain)
-                _debug_log(
-                    "ClaimRouteView.confirm: aircraft=%s (%s) matched_chain=%s insertion_index=%s after_id=%s",
-                    registration,
+                failure = await _reorder_through_gateway(
+                    getattr(self.cog.bot, "oryxgate_manager", None),
                     aircraft_id,
                     route_ids,
-                    insertion_index,
-                    after_id,
                 )
-                already_positioned = (
-                    _route_ids(
-                        schedules[
-                            insertion_index : insertion_index + len(route_ids)
-                        ]
+                self.cog._schedule_cache.pop(aircraft_id, None)
+                if failure:
+                    await interaction.edit_original_response(
+                        content=failure,
+                        embed=None,
+                        view=None,
                     )
-                    == route_ids
-                )
-
-                if not already_positioned:
-                    next_after_id = after_id
-                    reordered_count = 0
-                    for route_id in route_ids:
-                        try:
-                            reordered = await client.reorder_schedules(
-                                aircraft_id,
-                                route_id,
-                                after_id=next_after_id,
-                            )
-                        except Exception as exc:
-
-                            log.exception(
-                                "Could not reorder schedule %s for aircraft %s",
-                                route_id,
-                                aircraft_id,
-                            )
-                            partial_reorder_note = (
-                                f" Up to {reordered_count + 1} route(s) may already "
-                                "have moved; check the schedule before retrying."
-                                if reordered_count
-                                else ""
-                            )
-                            await interaction.edit_original_response(
-                                content=(
-                                    "I couldn't move the selected route chain beneath "
-                                    "the already-assigned routes. Nothing was assigned;"
-                                    f"{partial_reorder_note} please contact a Live Admin."
-                                ),
-                                embed=None,
-                                view=None,
-                            )
-                            return
-
-                        if not reordered:
-                            log.warning(
-                                "Infinite Flight did not reorder schedule %s "
-                                "for aircraft %s.",
-                                route_id,
-                                aircraft_id,
-                            )
-                            partial_reorder_note = (
-                                f" Up to {reordered_count} route(s) may already have "
-                                "moved; check the schedule before retrying."
-                                if reordered_count
-                                else ""
-                            )
-                            await interaction.edit_original_response(
-                                content=(
-                                    "Infinite Flight rejected the schedule reorder. "
-                                    "Nothing was assigned;"
-                                    f"{partial_reorder_note} please contact a Live Admin."
-                                ),
-                                embed=None,
-                                view=None,
-                            )
-                            return
-                        next_after_id = route_id
-                        reordered_count += 1
-
-                    self.cog._schedule_cache.pop(aircraft_id, None)
-                    try:
-                        reordered_schedules = _active_schedules(
-                            await self.cog.get_schedules(
-                                client,
-                                aircraft_id,
-                                force=True,
-                            )
-                        )
-                    except Exception as exc:
-
-                        log.exception(
-                            "Could not verify reordered schedules for aircraft %s",
-                            aircraft_id,
-                        )
-                        await interaction.edit_original_response(
-                            content=(
-                                "The schedule reorder was requested, but I couldn't "
-                                "verify the new order. Nothing was assigned; please "
-                                "check the aircraft schedule before retrying."
-                            ),
-                            embed=None,
-                            view=None,
-                        )
-                        return
-
-                    verified_index, _ = _assigned_schedule_prefix(
-                        reordered_schedules
-                    )
-                    if (
-                        _route_ids(
-                            reordered_schedules[
-                                verified_index : verified_index + len(route_ids)
-                            ]
-                        )
-                        != route_ids
-                    ):
-                        log.error(
-                            "Schedule reorder verification failed for aircraft %s",
-                            aircraft_id,
-                        )
-                        await interaction.edit_original_response(
-                            content=(
-                                "Infinite Flight did not place the selected routes "
-                                "beneath the already-assigned routes. Nothing was "
-                                "assigned; please contact a Live Admin."
-                            ),
-                            embed=None,
-                            view=None,
-                        )
-                        return
+                    return
 
                 schedule_order_note = (
                     "The selected route chain is beneath all consecutive "

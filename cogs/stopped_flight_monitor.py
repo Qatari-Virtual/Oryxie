@@ -375,11 +375,6 @@ class StoppedFlightMonitor(commands.Cog):
                     f"for {reg} · ({demand_label}).** "
                     "Please add more routes."
                 )
-                if _is_aircraft_at_othh(fleet_by_id.get(aid), ac_schedules):
-                    msg += (
-                        " Please let it stay unscheduled and prepare it for "
-                        "Xmas Dispatch as it is in OTHH! Merry Christmas 🎄"
-                    )
 
                 try:
                     await channel.send(

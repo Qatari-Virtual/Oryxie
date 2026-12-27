@@ -157,7 +157,7 @@ Because the Live Board & pool now wait until **CrewCenter PIREP approval (`statu
    - **If empty:** Send ephemeral error (e.g. *"❌ `A7-BBA` (`B77L`) does not operate to any designated Eastern Christmas airports in our route database."*).
    - Otherwise, let pilot select destination airport from the matched options (plus optional **Set Co-pilot** button/modal).
 6. **Step 4 — Atomic Creation & Option B Delivery:**
-   - Acquire `asyncio.Lock` → re-verify pool & frame availability → create Leg 1 (`OTHH → Dest`) and Leg 2 (`Dest → OTHH`) via `IFLiveClient.create_schedule()` + `assign_crew()` (+ `reorder_schedules()` ahead of uncrewed schedules) → call `ChristmasModel.create_dispatch_pair()`. (If IF Live fails, delete partial schedule and abort.)
+   - Acquire `asyncio.Lock` → re-verify pool & frame availability → create Leg 1 (`OTHH → Dest`) and Leg 2 (`Dest → OTHH`) via `IFLiveClient.create_schedule()` + `assign_crew()` (+ OryxGate schedule reorder ahead of uncrewed schedules) → call `ChristmasModel.create_dispatch_pair()`. (If IF Live fails, delete partial schedule and abort.)
    - Dispatch & Open Return claims return text briefing + SimBrief dispatch links (`SimBriefService`) + `/cpsc` reminder (no PNG generated at dispatch). Upon `/cpsc` PIREP approval (`status = 1`), `BoardingPassService.render_boarding_pass()` renders per-pilot **v7 `1920 × 750` PIREP-Approved Reward Ticket PNGs** (`APPROVED` stamp + `+TICKETS` reward pill) via `asyncio.to_thread` and sends them via Discord DM.
 
 ---
