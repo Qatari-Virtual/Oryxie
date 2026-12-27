@@ -15,7 +15,10 @@ IMAGE_FILES = {
 }
 SUBMISSIONS_CHANNEL_NAME = "potw-and-lotw-submissions"
 AUTHORIZED_ROLE_NAMES = {"manager", "executive"}
-DEFAULT_POST_CHANNEL_ID = 1405962701242634270
+DEFAULT_POST_CHANNEL_IDS = {
+    "lotw": 1207938859292434473,
+    "potw": 1197457653799059536,
+}
 
 
 def ordinal(number: int) -> str:
@@ -246,7 +249,7 @@ class PotwLotwMessageCog(commands.Cog):
     @app_commands.describe(
         message_type="Choose which weekly photo announcement to post",
         topic="This week's LOTW or POTW topic",
-        channel="Optional destination override (defaults to the weekly announcement channel)",
+        channel="Optional destination override (defaults to the LOTW or POTW channel)",
     )
     async def weekly_photo(
         self,
@@ -279,11 +282,26 @@ class PotwLotwMessageCog(commands.Cog):
             )
             return
 
-        target_channel = channel or interaction.guild.get_channel_or_thread(
-            DEFAULT_POST_CHANNEL_ID
-        )
+        await interaction.response.defer(ephemeral=True)
+
+        default_channel_id = DEFAULT_POST_CHANNEL_IDS[message_type.value]
+        target_channel = channel
+        if target_channel is None:
+            target_channel = (
+                interaction.guild.get_channel_or_thread(default_channel_id)
+                if interaction.guild
+                else None
+            )
+            if target_channel is None:
+                target_channel = self.bot.get_channel(default_channel_id)
+            if target_channel is None:
+                try:
+                    target_channel = await self.bot.fetch_channel(default_channel_id)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    target_channel = None
+
         if not isinstance(target_channel, (discord.TextChannel, discord.Thread)):
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "I can't access the configured weekly announcement channel. "
                 "Choose a destination channel or ask an administrator to check my access.",
                 ephemeral=True,
@@ -323,7 +341,7 @@ class PotwLotwMessageCog(commands.Cog):
 
         try:
             with image_path.open("rb") as image_file:
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     view.preview_content(),
                     file=discord.File(image_file, filename=image_path.name),
                     view=view,
@@ -335,7 +353,7 @@ class PotwLotwMessageCog(commands.Cog):
                 "Could not read the %s announcement preview image",
                 message_type.value.upper(),
             )
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "The announcement image file is missing or unreadable.",
                 ephemeral=True,
             )
