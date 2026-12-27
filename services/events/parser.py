@@ -7,6 +7,17 @@ from typing import Iterable, Mapping, Optional, Sequence
 
 
 UTC = timezone.utc
+
+
+class MissingMonthTabsError(ValueError):
+    """Raised when the Google Sheet is missing one or more required month tabs."""
+
+
+def format_missing_months(missing: Iterable[tuple[int, int]]) -> str:
+    """Format `(year, month)` tuples into readable month-year labels."""
+    return ", ".join(
+        f"{calendar.month_name[month]} {year}" for year, month in sorted(missing)
+    )
 _TIME_PATTERN = re.compile(
     r"(?<!\d)([01]\d|2[0-3]):?([0-5]\d)\s*[zZ](?![A-Za-z])"
 )
@@ -189,10 +200,9 @@ def parse_sheet_tabs(
     found = {parse_tab_month(name) for name, _ in selected_tabs}
     missing = needed - found
     if missing:
-        missing_labels = ", ".join(
-            f"{calendar.month_name[month]} {year}" for year, month in sorted(missing)
+        raise MissingMonthTabsError(
+            f"Google Sheet is missing month tab(s): {format_missing_months(missing)}."
         )
-        raise ValueError(f"Google Sheet is missing month tab(s): {missing_labels}.")
 
     events: list[Event] = []
     week_end = week_start + timedelta(days=6)
