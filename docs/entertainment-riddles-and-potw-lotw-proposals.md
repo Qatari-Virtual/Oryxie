@@ -9,7 +9,7 @@
 
 ### 1. Entertainment Weekly Riddles & Riddle Shop
 Every **Sunday**, Oryxie automatically posts a new riddle in the entertainment channel. Pilots click a **"Submit Answer"** button, which opens a pop-up box (modal) so their guesses stay private and don't spoil the chat.
-- **Points:** 1st correct = **100 pts**, 2nd = **70 pts**, 3rd = **40 pts**, 4th = **10 pts** (5th+ can still answer for fun, 0 pts).
+- **Points:** 1st correct = **100 pts**, 2nd = **70 pts**, 3rd = **40 pts**, 4th = **10 pts**, and **5th+ = 5 pts** (participation), plus a **streak bonus %** for consecutive weekly solves.
 - **Saturday:** Oryxie announces the results, locks the riddle button so it shows as **Previous Riddle / Disabled (Results Announced)**, and waits for Sunday's new riddle to repeat the loop.
 - **Riddle Shop:** A separate shop where pilots spend riddle points on rewards (**5 Hours**, **10 Hours**, **3x Multiplier**, and a **Special Riddle Solver Role**).
 
@@ -35,7 +35,7 @@ Instead of staff manually forwarding every submission from `#potw-and-lotw-submi
    │                                           ▼
    │                                    Normalized answer check
    │                                    ├─ Wrong: Ephemeral feedback + cooldown
-   │                                    └─ Correct: Award 100 / 70 / 40 / 10 / 0 pts
+   │                                    └─ Correct: Award 100 / 70 / 40 / 10 / 5 pts + streak bonus %
    ▼
 [Saturday] Bot announces results + winners
    │       Updates original riddle embed: "Previous Riddle / Disabled (Results Announced)"
@@ -44,30 +44,32 @@ Instead of staff manually forwarding every submission from `#potw-and-lotw-submi
 [Next Sunday] Loop repeats with next queued riddle
 ```
 
-### 1.2 Point Rewards & Shop Economy Evaluation
+### 1.2 Point Rewards, Streak Bonus & Shop Economy
 
-**Proposed Point Rewards per Riddle (1 riddle/week):**
-| Placement | Points |
+**Point Rewards per Riddle (1 riddle/week):**
+| Placement | Base Points |
 | :--- | :--- |
 | 1st Correct | 100 |
 | 2nd Correct | 70 |
 | 3rd Correct | 40 |
 | 4th Correct | 10 |
-| 5th+ Correct | 0 (still allowed to solve) |
+| 5th+ Correct (Participation) | 5 |
 
-**Proposed Base Shop Prices & Economy Review:**
-| Item | Base Price | Time at 100 pts/wk (1st every week) | Time at 40 pts/wk (3rd every week) |
+**Streak Bonus (%):**
+- Solving riddles on consecutive weeks builds a **weekly streak** and grants a percentage bonus on that week's earned points:
+  - Suggested curve: **+10% per consecutive week** after Week 1, capped at **+50%** (at a 5+ week streak).
+  - Example: 1st place (`100 pts`) on a 3-week streak (`+20%`) = **`120 pts`**; 5th+ participation (`5 pts`) on a 5-week streak (`+50%`) = **`8 pts`** (rounded).
+  - Missing a week resets the streak to `0`.
+
+**Updated Shop Prices & Economy:**
+| Item | Price Range (Suggested) | Time at 100 pts/wk (no streak) | Time at 40 pts/wk (no streak) |
 | :--- | :--- | :--- | :--- |
-| **5 Hours** | 750 pts | ~7.5 weeks (~2 months) | ~19 weeks (~4.5 months) |
-| **10 Hours** | 1,200 pts | 12 weeks (~3 months) | 30 weeks (~7 months) |
-| **3x Multiplier** | 1,500 pts | 15 weeks (~3.5 months) | 37.5 weeks (~9 months) |
-| **Riddle Solver Role** | 2,000 pts | 20 weeks (~5 months) | 50 weeks (~1 year) |
+| **5 Hours** | 250–300 pts (e.g., **275**) | ~3 weeks | ~7 weeks |
+| **10 Hours** | 450–550 pts (e.g., **500**) | 5 weeks | ~12–13 weeks |
+| **3x Multiplier** | 650–800 pts (e.g., **750**) | ~7–8 weeks | ~19 weeks |
+| **Riddle Solver Role** | **1,000 pts** | 10 weeks | 25 weeks |
 
-> **Recommendation for Ayush & Bumy:**  
-> Because only **1 riddle is posted per week** and the maximum weekly gain is **100 points**, the base prices are **quite steep** (especially 1,500–2,000 points, which takes 4–5 months of coming 1st *every single week*).  
-> Consider one of two options before implementation:
-> - **Option A (Keep weekly cadence, lower prices):** e.g., `5 Hours = 250–300`, `10 Hours = 450–550`, `3x Multiplier = 650–800`, `Riddle Solver Role = 1,000`.
-> - **Option B (Keep base prices, add small bonuses):** e.g., `+10 pts` participation for any correct answer after 4th place, or a `+25 pt` weekly streak bonus.
+> **Why this works:** Lowering the shop prices into the `250–1,000` range while adding **5 pts participation** and a **streak bonus %** keeps pilots engaged every week—even if they aren't 1st—while still keeping the **Riddle Solver Role** (`1,000 pts`) as a meaningful multi-week achievement.
 
 ### 1.3 Technical Architecture & Implementation Plan (For Claude)
 
@@ -169,7 +171,7 @@ You can vote by clicking the button for the picture you like.
 ## Approval Checklist for Ayush & Bumy
 
 Before Claude begins implementation, please confirm:
-1. **Riddle Shop Pricing:** Keep the base prices (`750` / `1,200` / `1,500` / `2,000`) or adjust them / add participation & streak bonuses?
+1. **Riddle Shop Pricing & Streak %:** Confirm exact prices within the updated ranges (`5 Hours`: `250–300`, `10 Hours`: `450–550`, `3x Multiplier`: `650–800`, `Riddle Solver Role`: `1,000`) and confirm the streak bonus % curve (e.g., `+10%` per consecutive week, capped at `+50%`).
 2. **Riddle Channel & Schedule:** Exact Discord channel ID for posting riddles, exact UTC time on Sunday (post) and Saturday (results), and whether `Riddle Solver Role` already exists (Role ID).
 3. **POTW/LOTW Channel IDs Needed:**
    - Staff server **POTW** parent channel ID (for creating weekly threads)
