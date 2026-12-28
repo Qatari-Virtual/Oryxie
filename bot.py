@@ -274,6 +274,7 @@ class MyBot(commands.Bot):
             # [DISABLED-V3-LIMIT] "cogs.pilot_reengagement_cog",
             "cogs.takeoff_window_monitor",
             "cogs.potw_lotw_message",
+            "cogs.potw_lotw_voting",
             "cogs.riddles_cog",
             "cogs.riddle_shop_cog",
             "cogs.activity_check",

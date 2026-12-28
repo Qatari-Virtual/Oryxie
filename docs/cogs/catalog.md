@@ -200,7 +200,14 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
 - **Primary Responsibility**: Posts the weekly Landing of the Week (LOTW) or Picture of the Week (POTW) announcement.
 - **Commands**:
   - `/potw-lotw-message`: Manager and Executive roles choose the announcement type, enter a topic, and optionally override the destination channel.
-- **Boundaries**: Defaults to channel `1405962701242634270`, offers calendar weeks for the current month, previews the announcement with its image, and posts only after confirmation.
+- **Boundaries**: Defaults to the public channel of the chosen category, offers the weeks of the current month (plus next month's first week in the last 7 days), previews the announcement with its image, and posts only after confirmation. The post also starts the weekly round used by `PotwLotwVotingCog`.
+
+### `potw_lotw_voting.py` (`PotwLotwVotingCog`)
+- **Primary Responsibility**: Collects POTW/LOTW entries from the submissions forum and runs staff voting for the Top 3. `/potw-lotw-message` starts each weekly round.
+- **Buttons**: Members choose POTW or LOTW on their own forum post. Staff vote for up to 3 entries in a thread. Manager and above can remove an entry, and pick the finalists if there is still a tie after 2 hours.
+- **Background Task**: Checks every minute what is due, based on the saved rounds. Every 30 minutes, and at startup, it looks for forum posts it missed.
+- **Permissions**: Needs View Channel, Send Messages in Threads, Attach Files and Read Message History in the submissions forum and both staff channels, plus Send Messages, Create Public Threads and permission to mention the staff role in the staff channels.
+- **Dependencies**: `PotwLotwService`, `PotwLotwModel`, `services/staff_roles.py`, `assets/live_dispatch_center_config.json` (`potw_lotw`).
 
 ### `riddles_cog.py` (`RiddlesCog`)
 - **Primary Responsibility**: Runs the weekly entertainment riddle: posts it on Sunday 1800Z, takes private answers, and announces the results on Saturday 1800Z.

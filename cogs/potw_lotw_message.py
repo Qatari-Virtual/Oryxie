@@ -1,11 +1,15 @@
 import calendar
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Iterable
 
 import discord
 from discord import app_commands
 from discord.ext import commands
+
+from cogs.cog_helpers import timestamp
+from services.potw_lotw_service import PotwLotwService, RoundExistsError
 
 logger = logging.getLogger("oryxie.cogs.potw_lotw_message")
 
@@ -29,11 +33,22 @@ def ordinal(number: int) -> str:
     return f"{number}{suffix}"
 
 
-def calendar_week_options(now: datetime) -> list[discord.SelectOption]:
+def week_heading(month: int, week_number: int) -> str:
+    return f"{ordinal(week_number)} Week of {calendar.month_name[month]}"
+
+
+def find_submissions_channel(
+    channels: Iterable[discord.abc.GuildChannel],
+) -> discord.abc.GuildChannel | None:
+    """The submissions channel is a forum, so `guild.text_channels` lacks it."""
+    return discord.utils.get(channels, name=SUBMISSIONS_CHANNEL_NAME)
+
+
+def month_week_options(year: int, month: int) -> list[discord.SelectOption]:
     weeks = calendar.Calendar(firstweekday=calendar.MONDAY).monthdayscalendar(
-        now.year, now.month
+        year, month
     )
-    month_abbreviation = calendar.month_abbr[now.month]
+    month_abbreviation = calendar.month_abbr[month]
     options = []
 
     for week_number, days in enumerate(weeks, start=1):
@@ -44,10 +59,19 @@ def calendar_week_options(now: datetime) -> list[discord.SelectOption]:
                     f"{ordinal(week_number)} Week "
                     f"({month_abbreviation} {days_in_month[0]}-{days_in_month[-1]})"
                 ),
-                value=str(week_number),
+                value=f"{year}-{month}-{week_number}",
             )
         )
 
+    return options
+
+
+def calendar_week_options(now: datetime) -> list[discord.SelectOption]:
+    """Weeks of this month, plus next month's first week in the last 7 days."""
+    options = month_week_options(now.year, now.month)
+    next_week = now + timedelta(days=7)
+    if next_week.month != now.month:
+        options.append(month_week_options(next_week.year, next_week.month)[0])
     return options
 
 
@@ -78,7 +102,7 @@ def announcement_content(
 class CalendarWeekSelect(discord.ui.Select):
     def __init__(self, options: list[discord.SelectOption]):
         super().__init__(
-            placeholder="Choose a week from this month's calendar",
+            placeholder="Choose a week from the calendar",
             min_values=1,
             max_values=1,
             options=options,
@@ -88,7 +112,8 @@ class CalendarWeekSelect(discord.ui.Select):
         if not isinstance(self.view, WeeklyAnnouncementView):
             raise RuntimeError("Calendar week selector is not attached to its view")
 
-        self.view.week_number = int(self.values[0])
+        year, month, week_number = map(int, self.values[0].split("-"))
+        self.view.week = (year, month, week_number)
         self.view.confirm_button.disabled = False
         await interaction.response.edit_message(
             content=self.view.preview_content(),
@@ -100,40 +125,41 @@ class CalendarWeekSelect(discord.ui.Select):
 class WeeklyAnnouncementView(discord.ui.View):
     def __init__(
         self,
+        photo_service: PotwLotwService | None,
         author_id: int,
         target_channel: discord.TextChannel | discord.Thread,
         message_type: str,
         topic: str,
-        month: str,
         calendar_options: list[discord.SelectOption],
         submissions_reference: str,
         entertainment_reference: str,
         entertainment_role: discord.Role | None,
     ):
         super().__init__(timeout=300)
+        self.photo_service = photo_service
         self.author_id = author_id
         self.target_channel = target_channel
         self.message_type = message_type
         self.topic = topic
-        self.month = month
         self.submissions_reference = submissions_reference
         self.entertainment_reference = entertainment_reference
         self.entertainment_role = entertainment_role
-        self.week_number: int | None = None
+        # Year, month and week number, as chosen from the menu.
+        self.week: tuple[int, int, int] | None = None
+        self._posting = False
 
         self.add_item(CalendarWeekSelect(calendar_options))
         self.confirm_button.disabled = True
 
     def preview_content(self) -> str:
-        week_heading = (
-            f"{ordinal(self.week_number)} Week of {self.month}"
-            if self.week_number is not None
-            else "Select a calendar week below"
-        )
         return announcement_content(
             self.message_type,
             self.topic,
-            week_heading,
+            (
+                week_heading(*self.week[1:])
+                if self.week
+                else "Select a calendar week below"
+            ),
             self.submissions_reference,
             self.entertainment_reference,
         )
@@ -153,7 +179,7 @@ class WeeklyAnnouncementView(discord.ui.View):
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ):
-        if self.week_number is None:
+        if self.week is None:
             await interaction.response.send_message(
                 "Choose a week from the calendar before confirming.",
                 ephemeral=True,
@@ -161,7 +187,63 @@ class WeeklyAnnouncementView(discord.ui.View):
             return
 
         await interaction.response.defer(ephemeral=True)
+        if self._posting:
+            return
+        self._posting = True
+        try:
+            await self._post(interaction)
+        finally:
+            self._posting = False
+
+    async def _find_round(self) -> dict | None:
+        """This week's saved round, if it was announced before."""
+        if self.photo_service is None:
+            return None
+        try:
+            return await self.photo_service.model.get_round_for_week(
+                self.message_type, *self.week
+            )
+        except Exception:
+            logger.exception("Could not check for an earlier announcement")
+            return None
+
+    async def _save_round(
+        self, announced_at: datetime, earlier_round: dict | None
+    ) -> str:
+        """Start taking entries. Returns a note for the person who announced it."""
+        failed = (
+            "⚠️ I couldn't save this week in the database, so I won't collect entries "
+            "or run the voting. Please do it by hand this week."
+        )
+        if self.photo_service is None:
+            return failed
+        try:
+            if earlier_round:
+                await self.photo_service.change_topic(earlier_round["id"], self.topic)
+                return "This week was already open, so I kept the entries so far."
+            photo_round = await self.photo_service.open_round(
+                self.message_type, self.topic, *self.week, announced_at
+            )
+        except RoundExistsError:
+            return "This week was already open, so I kept the entries so far."
+        except Exception:
+            logger.exception("Could not save the %s round", self.message_type)
+            return failed
+        return (
+            "I'm collecting entries until "
+            f"{timestamp(photo_round['submissions_close_at'])}."
+        )
+
+    async def _post(self, interaction: discord.Interaction) -> None:
         kind = "LOTW" if self.message_type == "lotw" else "POTW"
+        earlier_round = await self._find_round()
+        if earlier_round and earlier_round["status"] != "collecting":
+            await interaction.followup.send(
+                f"Entries for this {kind} week have already closed, so it can't be "
+                "announced again. Please choose another week.",
+                ephemeral=True,
+            )
+            return
         image_path = IMAGE_FILES[self.message_type]
         allowed_mentions = discord.AllowedMentions(
             everyone=False,
@@ -171,11 +253,11 @@ class WeeklyAnnouncementView(discord.ui.View):
 
         try:
             with image_path.open("rb") as image_file:
-                await self.target_channel.send(
+                message = await self.target_channel.send(
                     announcement_content(
                         self.message_type,
                         self.topic,
-                        f"{ordinal(self.week_number)} Week of {self.month}",
+                        week_heading(*self.week[1:]),
                         self.submissions_reference,
                         self.entertainment_reference,
                     ),
@@ -212,8 +294,12 @@ class WeeklyAnnouncementView(discord.ui.View):
             )
             return
 
+        note = await self._save_round(message.created_at, earlier_round)
         await interaction.edit_original_response(
-            content=f"Posted the {kind} announcement in {self.target_channel.mention}.",
+            content=(
+                f"Posted the {kind} announcement in {self.target_channel.mention}.\n"
+                f"{note}"
+            ),
             view=None,
             attachments=[],
         )
@@ -310,11 +396,7 @@ class PotwLotwMessageCog(commands.Cog):
 
         now = datetime.now(timezone.utc)
         guild = interaction.guild
-        submission_channel = (
-            discord.utils.get(guild.text_channels, name=SUBMISSIONS_CHANNEL_NAME)
-            if guild
-            else None
-        )
+        submission_channel = find_submissions_channel(guild.channels) if guild else None
         entertainment_role = (
             discord.utils.get(guild.roles, name="Entertainment") if guild else None
         )
@@ -327,11 +409,11 @@ class PotwLotwMessageCog(commands.Cog):
             entertainment_role.mention if entertainment_role else "@Entertainment"
         )
         view = WeeklyAnnouncementView(
+            photo_service=self.bot.potw_lotw_service,
             author_id=interaction.user.id,
             target_channel=target_channel,
             message_type=message_type.value,
             topic=topic,
-            month=now.strftime("%B"),
             calendar_options=calendar_week_options(now),
             submissions_reference=submissions_reference,
             entertainment_reference=entertainment_reference,

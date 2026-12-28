@@ -180,11 +180,9 @@ class PotwLotwService:
         Raises ValueError for unusable input, and RoundExistsError if this week was
         already announced.
         """
-        topic = topic.strip()
         if category not in CATEGORIES:
             raise ValueError("Unknown photo category.")
-        if not topic or len(topic) > MAX_TOPIC_LENGTH:
-            raise ValueError(f"The topic must be 1 to {MAX_TOPIC_LENGTH} characters.")
+        topic = self._check_topic(topic)
         announced_at = utc_naive(announced_at)
         # A week announced early still closes in its own week, not in this one.
         monday = datetime.combine(week_start(year, month, week_number), time.min)
@@ -197,6 +195,26 @@ class PotwLotwService:
                 category, topic, year, month, week_number, announced_at, close_at
             )
             return await self.model.get_round(round_id)
+
+    @staticmethod
+    def _check_topic(topic: str) -> str:
+        topic = topic.strip()
+        if not topic or len(topic) > MAX_TOPIC_LENGTH:
+            raise ValueError(f"The topic must be 1 to {MAX_TOPIC_LENGTH} characters.")
+        return topic
+
+    async def change_topic(self, round_id: int, topic: str) -> None:
+        """Correct the topic of a round that was announced again."""
+        await self.model.set_topic(round_id, self._check_topic(topic))
+
+    def accepts_post(self, photo_round: Dict[str, Any], posted_at: datetime) -> bool:
+        """Whether a post made at this time can be entered in the round."""
+        return (
+            photo_round["status"] == self.model.ROUND_COLLECTING
+            and photo_round["announced_at"]
+            <= utc_naive(posted_at)
+            < photo_round["submissions_close_at"]
+        )
 
     def due_step(
         self, photo_round: Dict[str, Any], now: datetime
@@ -229,42 +247,52 @@ class PotwLotwService:
         message_id: int,
         submitted_at: datetime,
     ) -> EntryResult:
-        """Enter a post in a category. `submitted_at` is when it was posted."""
-        submitted_at = utc_naive(submitted_at)
+        """Enter a post in a category. `submitted_at` is when it was posted.
+
+        A duplicate can be tried again. It counts if the member's first entry has
+        been removed by then.
+        """
         async with self._lock:
-            rounds = {row["id"]: row for row in await self.model.get_open_rounds()}
             photo_round = next(
                 (
                     row
-                    for row in rounds.values()
+                    for row in await self.model.get_open_rounds()
                     if row["category"] == category
-                    and row["status"] == self.model.ROUND_COLLECTING
-                    and row["announced_at"]
-                    <= submitted_at
-                    < row["submissions_close_at"]
+                    and self.accepts_post(row, submitted_at)
                 ),
                 None,
             )
+            earlier = None
             for entry in await self.model.get_entries_for_message(message_id):
-                if entry["status"] != self.model.ENTRY_REMOVED:
+                if entry["status"] == self.model.ENTRY_ACTIVE:
                     return EntryResult(
                         EntryStatus.ALREADY_ENTERED,
-                        rounds.get(entry["round_id"])
-                        or await self.model.get_round(entry["round_id"]),
+                        await self.model.get_round(entry["round_id"]),
                         entry["id"],
                     )
                 if photo_round and entry["round_id"] == photo_round["id"]:
-                    return EntryResult(EntryStatus.REMOVED, photo_round, entry["id"])
+                    earlier = entry
             if photo_round is None:
                 return EntryResult(EntryStatus.NOT_OPEN)
+            if earlier and earlier["status"] == self.model.ENTRY_REMOVED:
+                return EntryResult(EntryStatus.REMOVED, photo_round, earlier["id"])
 
             duplicate = await self.model.has_active_entry(photo_round["id"], discord_id)
+            if earlier:
+                if duplicate:
+                    return EntryResult(
+                        EntryStatus.DUPLICATE, photo_round, earlier["id"]
+                    )
+                await self.model.change_entry_status(
+                    earlier["id"], self.model.ENTRY_DUPLICATE, self.model.ENTRY_ACTIVE
+                )
+                return EntryResult(EntryStatus.ADDED, photo_round, earlier["id"])
             entry_id = await self.model.add_entry(
                 photo_round["id"],
                 discord_id,
                 channel_id,
                 message_id,
-                submitted_at,
+                utc_naive(submitted_at),
                 (
                     self.model.ENTRY_DUPLICATE
                     if duplicate
@@ -290,7 +318,9 @@ class PotwLotwService:
                 self.model.ROUND_STAFF_VOTING,
             ):
                 return False
-            removed = await self.model.remove_entry(entry_id)
+            removed = await self.model.change_entry_status(
+                entry_id, self.model.ENTRY_ACTIVE, self.model.ENTRY_REMOVED
+            )
             if (
                 removed
                 and photo_round["status"] == self.model.ROUND_STAFF_VOTING
@@ -309,7 +339,7 @@ class PotwLotwService:
             photo_round = await self.model.get_round(round_id)
             if self.due_step(photo_round, now) is not RoundStep.CLOSE_SUBMISSIONS:
                 return StaffResult(StaffStatus.NOT_DUE)
-            entries = await self._staff_entries(round_id)
+            entries = await self.get_staff_entries(round_id)
             if not entries:
                 await self.model.close_round(round_id, now)
                 return StaffResult(StaffStatus.NO_ENTRIES)
@@ -324,7 +354,7 @@ class PotwLotwService:
             photo_round = await self.model.get_round(round_id)
             if self.due_step(photo_round, now) is not RoundStep.CHECK_STAFF_VOTING:
                 return StaffResult(StaffStatus.NOT_DUE)
-            entries = await self._staff_entries(round_id)
+            entries = await self.get_staff_entries(round_id)
             if not entries:
                 await self.model.close_round(round_id, now)
                 return StaffResult(StaffStatus.NO_ENTRIES)
@@ -345,6 +375,16 @@ class PotwLotwService:
             await self.model.set_next_check(round_id, next_check_at)
             return StaffResult(StaffStatus.WAITING, entries, next_check_at)
 
+    async def postpone_check(
+        self, photo_round: Dict[str, Any], now: datetime
+    ) -> Dict[str, Any]:
+        """Give staff the full first wait if their thread was only posted now."""
+        next_check_at = utc_naive(now) + timedelta(
+            minutes=self.config.first_check_minutes
+        )
+        await self.model.set_next_check(photo_round["id"], next_check_at)
+        return await self.model.get_round(photo_round["id"])
+
     def needs_manual_pick(self, photo_round: Dict[str, Any]) -> bool:
         return (
             photo_round["status"] == self.model.ROUND_STAFF_VOTING
@@ -363,14 +403,15 @@ class PotwLotwService:
             photo_round = await self.model.get_round(round_id)
             if not self.needs_manual_pick(photo_round):
                 return StaffResult(StaffStatus.NOT_DUE)
-            entries = await self._staff_entries(round_id)
+            entries = await self.get_staff_entries(round_id)
             chosen = [entry for entry in entries if entry["id"] in set(entry_ids)]
             needed = min(self.config.finalist_count, len(entries))
             if len(chosen) != needed or len(entry_ids) != needed:
                 raise ValueError(f"Choose exactly {needed} of the current entries.")
             return await self._open_public_voting(photo_round, chosen, utc_naive(now))
 
-    async def _staff_entries(self, round_id: int) -> List[Dict[str, Any]]:
+    async def get_staff_entries(self, round_id: int) -> List[Dict[str, Any]]:
+        """Current entries with their staff votes, oldest first."""
         return await self.model.get_entries_with_votes(round_id, self.model.STAGE_STAFF)
 
     async def _open_public_voting(

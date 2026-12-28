@@ -103,6 +103,11 @@ class PotwLotwModel:
             (category, self.ROUND_CLOSED),
         )
 
+    async def set_topic(self, round_id: int, topic: str) -> None:
+        await self.db.execute_or_raise(
+            "UPDATE potw_lotw_rounds SET topic = %s WHERE id = %s", (topic, round_id)
+        )
+
     async def start_staff_voting(
         self, round_id: int, started_at: datetime, next_check_at: datetime
     ) -> bool:
@@ -294,11 +299,13 @@ class PotwLotwModel:
             (stage, round_id, self.ENTRY_ACTIVE),
         )
 
-    async def remove_entry(self, entry_id: int) -> bool:
-        """Returns False if the entry was not active."""
+    async def change_entry_status(
+        self, entry_id: int, old_status: str, new_status: str
+    ) -> bool:
+        """Returns False if the entry did not have the old status."""
         changed = await self.db.execute_or_raise(
             "UPDATE potw_lotw_submissions SET status = %s WHERE id = %s AND status = %s",
-            (self.ENTRY_REMOVED, entry_id, self.ENTRY_ACTIVE),
+            (new_status, entry_id, old_status),
         )
         return changed > 0
 
