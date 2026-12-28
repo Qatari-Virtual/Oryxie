@@ -162,6 +162,17 @@ class RiddlesModel:
         )
         return changed > 0
 
+    async def requeue_riddle(self, riddle_id: int) -> bool:
+        """Return an active riddle to the queue if it was never posted in Discord."""
+        changed = await self.db.execute_or_raise(
+            """
+            UPDATE riddles_pool SET status = %s, posted_at = NULL
+            WHERE id = %s AND status = %s AND posted_message_id IS NULL
+            """,
+            (self.STATUS_QUEUED, riddle_id, self.STATUS_ACTIVE),
+        )
+        return changed > 0
+
     # ==================== ANSWERS ====================
 
     async def get_member_answers(

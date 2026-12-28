@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from database.riddles_model import RiddleConflictError, RiddlesModel
+from services.weekly_schedule import WeeklySchedule
 
 CONFIG_PATH = (
     Path(__file__).resolve().parent.parent
@@ -22,6 +23,9 @@ CONFIG_PATH = (
 SOLVER_ROLE_ITEM = "riddle_solver_role"
 MAX_ANSWER_LENGTH = 200
 MAX_SAVE_ATTEMPTS = 3
+# How long after the weekly posting time a riddle may still be posted, for example
+# after a restart. Later than this, the week is skipped.
+LATE_POST_LIMIT = timedelta(hours=24)
 
 _ARTICLES = {"a", "an", "the"}
 _APOSTROPHES = re.compile(r"['’‘`]")
@@ -133,6 +137,8 @@ class RiddleService:
         # Opening and closing use it too, so no answer is accepted after closing.
         self._riddle_lock = asyncio.Lock()
         self._shop_lock = asyncio.Lock()
+        self._post_schedule = WeeklySchedule.from_config(config.post_schedule_utc)
+        self._results_schedule = WeeklySchedule.from_config(config.results_schedule_utc)
 
     # ==================== RIDDLES ====================
 
@@ -187,6 +193,56 @@ class RiddleService:
                 return None
             await self.model.close_riddle(riddle["id"], _utc_naive(now))
             return RiddleResults(riddle, await self.model.get_solvers(riddle["id"]))
+
+    async def return_to_queue(self, riddle_id: int) -> bool:
+        """Put back an active riddle that was never shown to anyone."""
+        async with self._riddle_lock:
+            return await self.model.requeue_riddle(riddle_id)
+
+    async def get_results(self, riddle: Dict[str, Any]) -> RiddleResults:
+        return RiddleResults(riddle, await self.model.get_solvers(riddle["id"]))
+
+    # ==================== SCHEDULE ====================
+    # What is due is worked out from the saved riddles, so a restart never skips
+    # or repeats a step. Returned times are naive UTC, like the saved ones.
+
+    def last_post_time(self, now: datetime) -> datetime:
+        return self._post_schedule.latest(_utc_naive(now))
+
+    def results_time(self, riddle: Dict[str, Any]) -> datetime:
+        """When a posted riddle closes and its results are announced."""
+        return self._results_schedule.next(riddle["posted_at"])
+
+    def are_results_due(self, riddle: Dict[str, Any], now: datetime) -> bool:
+        return _utc_naive(now) >= self.results_time(riddle)
+
+    def post_deadline(self, now: datetime) -> datetime:
+        """Until when this week's riddle may still be posted late."""
+        return self.last_post_time(now) + LATE_POST_LIMIT
+
+    def in_post_window(self, now: datetime) -> bool:
+        return _utc_naive(now) < self.post_deadline(now)
+
+    def is_post_due(
+        self, latest_riddle: Optional[Dict[str, Any]], now: datetime
+    ) -> bool:
+        """Whether this week's riddle still has to be posted."""
+        if not self.in_post_window(now):
+            return False
+        return (
+            latest_riddle is None
+            or latest_riddle["posted_at"] < self.last_post_time(now)
+        )
+
+    async def get_queue(
+        self, now: datetime
+    ) -> List[Tuple[Dict[str, Any], Optional[datetime]]]:
+        """Queued riddles with their expected posting time (None = right away)."""
+        queued = await self.model.get_queued_riddles()
+        due = self.is_post_due(await self.model.get_latest_posted_riddle(), now)
+        next_post = self._post_schedule.next(_utc_naive(now))
+        times = [next_post + timedelta(weeks=week) for week in range(len(queued))]
+        return list(zip(queued, [None, *times] if due else times))
 
     # ==================== ANSWERS ====================
 

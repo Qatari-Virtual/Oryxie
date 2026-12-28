@@ -4,6 +4,14 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-28 — Weekly Riddles
+
+- Added `cogs/riddles_cog.py`, `services/riddle_service.py`, `services/weekly_schedule.py`, `services/staff_roles.py` and `database/riddles_model.py`.
+- Documented `RiddlesCog` in [`docs/cogs/catalog.md`](./cogs/catalog.md).
+- Needs the four riddle tables, which the CEO creates manually (Qatari-Virtual/Oryxie#303). Until they exist, the riddle schedule logs an error every 5 minutes and the riddle commands reply that riddles aren't available. The rest of the bot is not affected.
+
+---
+
 ## 2026-12-25 — Documentation Drift Sync & Live DB Cleanup Pitch Proposal
 
 **Triggered by:** Full read-only audit of all `.md` files across `Oryxie` and `OryxGate`, plus inspection of live MySQL schemas/row counts and OryxGate branch `origin/feat/takeoff-stopped-monitor-support` (`e1274bf`).

@@ -202,6 +202,16 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
   - `/potw-lotw-message`: Manager and Executive roles choose the announcement type, enter a topic, and optionally override the destination channel.
 - **Boundaries**: Defaults to channel `1405962701242634270`, offers calendar weeks for the current month, previews the announcement with its image, and posts only after confirmation.
 
+### `riddles_cog.py` (`RiddlesCog`)
+- **Primary Responsibility**: Runs the weekly entertainment riddle: posts it on Sunday 1800Z, takes private answers, and announces the results on Saturday 1800Z.
+- **Commands**:
+  - `/riddle-add`: Manager and above add a riddle to the queue.
+  - `/riddle-queue`: Manager and above see queued riddles, their answers and expected posting times.
+  - `/riddle-points`: Members see their own points and streak.
+- **Background Task**: Checks every minute what is due, based on the saved riddles. A late riddle is still posted for up to 24 hours. An empty queue alerts the staff log channel.
+- **Permissions**: Needs View Channel, Send Messages, Embed Links and Read Message History in the riddle channel. History is used to avoid duplicate posts after a restart.
+- **Dependencies**: `RiddleService`, `RiddlesModel`, `PilotsModel`, `services/staff_roles.py`, `assets/live_dispatch_center_config.json` (`riddles`).
+
 ### `hajj_operations.py` (`HajjOperationsCog`)
 - **Primary Responsibility**: Seasonal operations handling charter flights into Jeddah (OEJN) and Medina (OEMA).
 - **Dependencies**: `assets/hajj_config.json`, `FlightService`.

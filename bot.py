@@ -261,6 +261,7 @@ class MyBot(commands.Bot):
             # [DISABLED-V3-LIMIT] "cogs.pilot_reengagement_cog",
             "cogs.takeoff_window_monitor",
             "cogs.potw_lotw_message",
+            "cogs.riddles_cog",
             "cogs.activity_check",
             "cogs.checkride_tracker",
             "cogs.christmas_operations",
