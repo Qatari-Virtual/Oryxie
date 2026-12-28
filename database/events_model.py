@@ -1893,6 +1893,24 @@ class EventsModel:
             (first, last),
         )
 
+    async def upcoming_claims(self, first: date) -> List[Dict]:
+        """Active claims for events on or after this date, in any week."""
+        return await self.db.fetch_all_or_raise(
+            """
+            SELECT c.week_id, c.event_id, c.event_name, c.event_date,
+                   c.selected_time, c.claimed_by
+            FROM events_weekly_claims c
+            JOIN events_weekly_events e
+              ON e.week_id = c.week_id AND e.event_id = c.event_id
+            WHERE e.is_active = 1
+              AND c.claim_status = 'claimed'
+              AND c.active_claim = 1
+              AND c.event_date >= %s
+            ORDER BY c.event_date, c.id
+            """,
+            (first,),
+        )
+
     async def update_claim_schedule(
         self,
         claim_id: int,

@@ -196,6 +196,13 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
   - `/event-flight`: Event briefing, slot booking, and route distribution.
 - **Dependencies**: `EventTransactionModel`, `RoutesModel`.
 
+### `event_schedule_announcement.py` (`EventScheduleAnnouncementCog`)
+- **Primary Responsibility**: Lets the lead of a claimed event write its announcement and schedule it for 24 hours before departure.
+- **Commands**:
+  - `/schedule-event-announcement`: Shows a dropdown if the lead has several events, then a form, a private preview and a public confirmation that pings only the lead. For a saved announcement it offers Edit and Cancel.
+- **Boundaries**: Only a member with an active claim can schedule, edit or cancel. The posting time always follows the departure time of the claim. If the claim passes to another lead, they write their own announcement. The bot doesn't post the announcements yet.
+- **Dependencies**: `ScheduledAnnouncementService`, `EventsModel`, `assets/live_dispatch_center_config.json` (`events`).
+
 ### `potw_lotw_message.py` (`PotwLotwMessageCog`)
 - **Primary Responsibility**: Posts the weekly Landing of the Week (LOTW) or Picture of the Week (POTW) announcement.
 - **Commands**:

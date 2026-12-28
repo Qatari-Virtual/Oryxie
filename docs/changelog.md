@@ -4,9 +4,16 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-29 — Schedule Event Announcements
+
+- Added `/schedule-event-announcement`. A lead writes the announcement of an event they claimed, checks a private preview, and schedules it for 24 hours before departure. Running it again lets them edit or cancel it.
+- The command says it isn't set up yet until `events.announcement_channel_id` is filled in `assets/live_dispatch_center_config.json`. The bot doesn't post the announcements yet.
+
+---
+
 ## 2026-12-29 — Saved Items for Event Announcements
 
-- `EventsModel` can now save scheduled announcements, the number of hosts per event and extra-event requests (`get_saved_item`, `find_saved_items`, `create_saved_item`, `change_saved_item`). No command uses them yet.
+- `EventsModel` can now save scheduled announcements, the number of hosts per event and extra-event requests (`get_saved_item`, `find_saved_items`, `create_saved_item`, `change_saved_item`).
 - They share the table `events_blank_schedule_reminders`, so no database changes are needed. The keys start with `A`, `H` or `L`, and the data is JSON in `last_error`.
 
 ---
