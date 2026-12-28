@@ -1280,11 +1280,53 @@ class PotwLotwVotingCog(commands.Cog):
                 ),
             )
             message_id = message.id
+            if not results.hours_added:
+                await self._ask_staff_for_hours(results)
         if role is None:
             logger.error("The %s winner role %s doesn't exist", category, role_id)
         else:
             await self._move_winner_role(channel.guild, role, winner_id)
         return message_id
+
+    async def _ask_staff_for_hours(self, results: RoundResults) -> None:
+        """Tell the winner and staff if the winner has no clear pilot account."""
+        winner_id = int(results.winner["discord_id"])
+        logger.warning("Photo winner %s doesn't have exactly one pilot", winner_id)
+        told = await self._tell_winner_about_hours(results)
+        try:
+            thread = await get_channel(self.bot, results.round["staff_thread_id"])
+            await thread.send(
+                f"⚠️ I couldn't add the {self.config.winner_hours} hours for "
+                f"<@{winner_id}>, because their Discord account isn't linked to "
+                "exactly one active pilot. Please add them by hand.\n"
+                + (
+                    "I sent them a DM asking them to open a ticket for the CMO."
+                    if told
+                    else "I couldn't send them a DM, so please contact them."
+                ),
+                allowed_mentions=NO_PINGS,
+            )
+        except discord.HTTPException:
+            logger.exception("Could not ask staff to add the hours of %s", winner_id)
+
+    async def _tell_winner_about_hours(self, results: RoundResults) -> bool:
+        """DM the winner how to get their hours. Returns False if that fails."""
+        winner_id = int(results.winner["discord_id"])
+        category = results.round["category"].upper()
+        hours = self.config.winner_hours
+        try:
+            user = self.bot.get_user(winner_id) or await self.bot.fetch_user(winner_id)
+            await user.send(
+                f"🏆 Congratulations on winning this week's {category}!\n\n"
+                f"I couldn't add your {hours} hours, because your Discord account "
+                "isn't linked to exactly one active Qatari Virtual pilot account."
+                "\n\nPlease open a ticket in the main Qatari Virtual server and "
+                "contact the CMO, so your hours can be added."
+            )
+        except discord.HTTPException as error:
+            logger.warning("Could not DM photo winner %s: %s", winner_id, error)
+            return False
+        return True
 
     async def _move_winner_role(
         self, guild: discord.Guild, role: discord.Role, winner_id: int
@@ -1331,12 +1373,18 @@ class PotwLotwVotingCog(commands.Cog):
     ) -> str:
         category = results.round["category"]
         title = role.mention if role else f"**{WINNER_TITLES[category]}**"
+        hours = f"{self.config.winner_hours} hours"
+        reward = (
+            f"We have deposited {hours} into your account"
+            if results.hours_added
+            else f"Our staff will add {hours} to your account"
+        )
         text = (
             f"{WINNER_INTRO}\n\n"
             f"Congratulations <@{results.winner['discord_id']}>\n\n"
             f"You have been crowned {title} {WINNER_PRAISE[category]}\n\n"
-            "We have deposited 5 hours into your account, in addition to a x3 "
-            "multiplier to use on your next flight!\n\n"
+            f"{reward}, in addition to a x3 multiplier to use on your next "
+            "flight!\n\n"
             "Keep up the great work!\n\n"
             f"The code to use is **{self.config.winner_multiplier_code}**"
         )

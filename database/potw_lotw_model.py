@@ -203,10 +203,16 @@ class PotwLotwModel:
         return row_counts[0] > 0
 
     async def close_round(
-        self, round_id: int, closed_at: datetime, winner_id: Optional[int] = None
+        self,
+        round_id: int,
+        closed_at: datetime,
+        winner_id: Optional[int] = None,
+        reward_pilot_id: Optional[int] = None,
+        reward_seconds: int = 0,
     ) -> bool:
-        """Close a round and save its winner together, or neither.
+        """Close a round, save its winner and add their flight time, or do nothing.
 
+        The time is added in the same transaction, so it can't be added twice.
         Returns False if the round was already closed.
         """
         statements = [
@@ -230,8 +236,24 @@ class PotwLotwModel:
                     True,
                 )
             )
+            if reward_pilot_id is not None:
+                statements.append(
+                    (
+                        "UPDATE pilots SET transhours = transhours + %s WHERE id = %s",
+                        (reward_seconds, reward_pilot_id),
+                        True,
+                    )
+                )
         row_counts = await self.db.execute_transaction_or_raise(statements)
         return row_counts[0] > 0
+
+    async def get_reward_pilot_id(self, discord_id: int) -> Optional[int]:
+        """The active pilot of a member, or None if there isn't exactly one."""
+        pilots = await self.db.fetch_all_or_raise(
+            "SELECT id FROM pilots WHERE discordid = %s AND status = 1",
+            (str(discord_id),),
+        )
+        return pilots[0]["id"] if len(pilots) == 1 else None
 
     # ==================== ENTRIES ====================
 

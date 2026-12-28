@@ -11,6 +11,7 @@ import discord
 from api.google_sheets_events import GoogleSheetsEventsClient
 from services.events.config import EventsConfig
 from services.events.formatting import (
+    build_announcement_reminder,
     build_claim_cancellation_parts,
     build_claim_notification_embed,
     build_claim_notification_mentions,
@@ -21,6 +22,7 @@ from services.events.formatting import (
     event_record_date as _event_record_date,
     hidden_message_marker as _hidden_message_marker,
     hidden_text_marker as _hidden_text_marker,
+    is_announcement_reminder,
     replace_announcement_event as _replace_announcement_event,
 )
 from services.events.parser import (
@@ -30,6 +32,7 @@ from services.events.parser import (
     display_event_time,
     event_departure_datetime,
     event_time_options,
+    keep_event_ids,
     monday_of_week,
     normalize_zulu_time,
     parse_sheet_tabs,
@@ -43,6 +46,8 @@ _DELETED_REPLACEMENT_IN_PROGRESS = (
     "deleted_announcement_replacement_in_progress"
 )
 _THREAD_REFERENCE_PREFIX = "Weekly discussion: "
+# The week_id column of these reminders holds 10 characters, and "2026-W53" takes 8.
+_REMINDER_STAGE_KEYS = {"24h": "A", "12h": "B", "1h": "C"}
 
 
 class SavedAnnouncementLookupError(RuntimeError):
@@ -51,6 +56,10 @@ class SavedAnnouncementLookupError(RuntimeError):
 
 class SavedAnnouncementNotFoundError(SavedAnnouncementLookupError):
     """Raised only when Discord confirms the saved announcement is deleted."""
+
+
+class SavedMessageMismatchError(RuntimeError):
+    """Raised when a saved message exists but isn't the one the bot expects."""
 
 
 class ClaimNotificationResult(str, Enum):
@@ -79,8 +88,11 @@ class EventsService:
         self._sync_backoff: dict[tuple[str, str], tuple[int, datetime]] = {}
         self._cancellation_backoff: dict[int, tuple[int, datetime]] = {}
         self._active_claim_sends: set[int] = set()
+        self._unverifiable_claims: set[int] = set()
         self._sending_claim_seen_at: dict[int, datetime] = {}
         self._sent_saturday_reminders: set[str] = set()
+        self._announcement_reminders_sent: set[tuple[int, date]] = set()
+        self._announcement_reminder_retry_at: dict[int, datetime] = {}
 
     async def initialize(self) -> None:
         self.config.validate()
@@ -101,6 +113,26 @@ class EventsService:
         tabs = await self.sheets.fetch_week_tabs(week_start)
         events = parse_sheet_tabs(tabs, week_start, self.config.column_map)
         return events, utc_now()
+
+    async def _fetch_events_to_save(
+        self, week_start: date
+    ) -> tuple[list[Event], datetime]:
+        """Fetch the week from the sheet, with the IDs its events already have."""
+        events, synced_at = await self.fetch_week_events(week_start)
+        week_id = week_identifier(week_start)
+        saved = await self.model.get_week_events(week_id, active_only=False)
+        events = keep_event_ids(events, saved)
+        kept = {event.event_id for event in events}
+        for claim in await self.model.active_week_claims(week_id):
+            if claim["event_id"] not in kept:
+                logger.warning(
+                    "Claim %s will be cancelled, because %s is no longer in the "
+                    "sheet for %s.",
+                    claim["id"],
+                    claim["event_name"],
+                    week_id,
+                )
+        return events, synced_at
 
     async def _fetch_week_events_for_reminder(
         self, week_start: date
@@ -265,7 +297,7 @@ class EventsService:
             stage = "1h"
 
         week_id = week_identifier(week_start)
-        stage_key = f"{week_id}:{stage}"
+        stage_key = f"{week_id}:{_REMINDER_STAGE_KEYS[stage]}"
         if stage_key in self._sent_saturday_reminders:
             return False
 
@@ -450,7 +482,7 @@ class EventsService:
 
         try:
             try:
-                events, synced_at = await self.fetch_week_events(week_start)
+                events, synced_at = await self._fetch_events_to_save(week_start)
             except Exception:
                 if not allow_cached_on_sheet_error:
                     raise
@@ -556,7 +588,7 @@ class EventsService:
             except SavedAnnouncementNotFoundError:
                 if not replace_deleted:
                     raise
-                events, synced_at = await self.fetch_week_events(week_start)
+                events, synced_at = await self._fetch_events_to_save(week_start)
                 active_claims = await self.model.active_week_claims(week_id)
                 announcement_events, claimant_ids = (
                     self._events_with_claim_mentions(events, active_claims)
@@ -613,7 +645,7 @@ class EventsService:
 
             if not republish:
                 return "already_published"
-            events, synced_at = await self.fetch_week_events(week_start)
+            events, synced_at = await self._fetch_events_to_save(week_start)
             active_claims = await self.model.active_week_claims(week_id)
             announcement_events, claimant_ids = (
                 self._events_with_claim_mentions(events, active_claims)
@@ -816,6 +848,18 @@ class EventsService:
             self._active_claim_sends.add(claim_id)
             try:
                 return await self._send_claim_notification_locked(claim)
+            except SavedMessageMismatchError as exc:
+                # Checking again gives the same answer, and posting again would
+                # ping everyone twice. So report it once and leave it alone.
+                if claim_id not in self._unverifiable_claims:
+                    self._unverifiable_claims.add(claim_id)
+                    logger.warning(
+                        "Claim %s was announced, but its message can't be "
+                        "verified and won't be checked again until a restart: %s",
+                        claim_id,
+                        exc,
+                    )
+                return ClaimNotificationResult.FAILED
             except Exception:
                 logger.exception(
                     "Could not verify or deliver notification for claim %s.",
@@ -1179,7 +1223,9 @@ class EventsService:
             saved_request = await self._fetch_saved_message(
                 thread,
                 claim.get("notification_time_request_message_id"),
-                lambda message: message.content == time_request,
+                lambda message: self._time_request_matches(
+                    message, time_request, claim
+                ),
                 "missing-time request",
             )
             time_request_message_id = (
@@ -1265,10 +1311,14 @@ class EventsService:
                 self._last_sent_claim_notification_audit = now
             for record in sent_claims or []:
                 claim_id = int(record["id"])
+                if claim_id in self._unverifiable_claims:
+                    continue
                 try:
                     claim = await self.model.get_claim_by_id(claim_id)
                     if claim:
                         result = await self.send_claim_notification(claim)
+                        if claim_id in self._unverifiable_claims:
+                            continue
                         if result not in (
                             ClaimNotificationResult.ALREADY_DELIVERED,
                             ClaimNotificationResult.DELIVERED,
@@ -1856,8 +1906,9 @@ class EventsService:
                 continue
             available_times = event_time_options(event.event_time)
             selected_time = claim.get("selected_time")
-            if selected_time not in available_times:
-                selected_time = available_times[0] if available_times else None
+            # An empty time cell doesn't remove the time of the claim.
+            if available_times and selected_time not in available_times:
+                selected_time = available_times[0]
             await self.model.update_claim_schedule(
                 claim["id"],
                 event.name,
@@ -1957,6 +2008,67 @@ class EventsService:
                     logger.exception(
                         "Could not deliver event reminder for claim %s.", claim_id
                     )
+
+    async def send_announcement_reminders(self) -> None:
+        """Ask each lead to announce their event, 24 hours before it starts."""
+        now = utc_now()
+        until = now + timedelta(hours=24)
+        for claim in await self.model.claims_departing_between(
+            now.date(), until.date()
+        ):
+            claim_id = int(claim["id"])
+            event_date = _event_record_date(claim)
+            departure = event_departure_datetime(event_date, claim["selected_time"])
+            # In the last hour, the one-hour reminder is enough.
+            if departure is None or not (
+                now + timedelta(hours=1) < departure <= until
+            ):
+                continue
+            key = (claim_id, event_date)
+            retry_at = self._announcement_reminder_retry_at.get(claim_id)
+            if key in self._announcement_reminders_sent or (
+                retry_at is not None and now < retry_at
+            ):
+                continue
+            try:
+                if await self._send_announcement_reminder(claim, departure):
+                    self._announcement_reminders_sent.add(key)
+                    self._announcement_reminder_retry_at.pop(claim_id, None)
+                    continue
+            except Exception:
+                logger.exception(
+                    "Could not send the 24-hour announcement reminder of claim %s; "
+                    "it will be retried in 15 minutes.",
+                    claim_id,
+                )
+            self._announcement_reminder_retry_at[claim_id] = now + timedelta(
+                minutes=15
+            )
+
+    async def _send_announcement_reminder(
+        self, claim: Dict, departure: datetime
+    ) -> bool:
+        thread, thread_result = await self._current_claim_thread(claim)
+        if thread_result is not None:
+            return False
+        # The thread is the only record of it, so look there after a restart.
+        async for message in thread.history(limit=500):
+            if message.author.id == self.bot.user.id and is_announcement_reminder(
+                message.content, claim
+            ):
+                return True
+        if not await self.model.is_claim_active(int(claim["id"])):
+            return False
+        await thread.send(
+            build_announcement_reminder(claim, departure),
+            allowed_mentions=discord.AllowedMentions(
+                users=[discord.Object(id=int(claim["claimed_by"]))],
+                roles=False,
+                everyone=False,
+                replied_user=False,
+            ),
+        )
+        return True
 
     async def active_schedule(self, week_id: str) -> tuple[Optional[Dict], list[Dict]]:
         publication = await self.model.get_week(week_id)
@@ -2214,21 +2326,36 @@ class EventsService:
             message = await channel.fetch_message(int(message_id))
         except discord.NotFound:
             return None
-        if (
-            message.author.id != self.bot.user.id
-            or not matches(message)
-        ):
-            raise RuntimeError(
-                f"Saved {message_description} message {message_id} "
-                "does not match the expected bot message."
-            )
-        return message
+        if message.author.id != self.bot.user.id:
+            reason = f"it was posted by another account ({message.author.id})"
+        elif not matches(message):
+            reason = "its text or embed is different"
+        else:
+            return message
+        raise SavedMessageMismatchError(
+            f"Saved {message_description} message {message_id} "
+            f"does not match the expected bot message: {reason}."
+        )
 
     def _claim_mention_matches(
         self, message, content: str, claim: Dict
     ) -> bool:
-        return message.content == content and (
-            not message.embeds or self._claim_embed_matches(message, claim)
+        if message.embeds:
+            # The embed identifies the claim, so the text may have changed since.
+            return bool(message.content) and self._claim_embed_matches(
+                message, claim
+            )
+        return (
+            message.content == content
+            or _hidden_message_marker(claim["id"]) in message.content
+        )
+
+    @staticmethod
+    def _time_request_matches(message, content: str, claim: Dict) -> bool:
+        return (
+            message.content == content
+            or _hidden_message_marker(claim["id"], "missing-time")
+            in message.content
         )
 
     async def _find_claim_mention(

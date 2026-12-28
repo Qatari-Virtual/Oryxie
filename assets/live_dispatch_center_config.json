@@ -31,6 +31,7 @@
     "winner_potw_role_id": 1200004560056504330,
     "winner_lotw_role_id": 1208443943897800716,
     "winner_multiplier_code": "300000",
+    "winner_hours": 5,
     "minimum_staff_role": "Manager",
     "submissions_close_utc": { "weekday": "saturday", "time": "06:00" },
     "public_voting_close_utc": { "weekday": "sunday", "time": "10:00" },

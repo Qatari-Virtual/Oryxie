@@ -1,7 +1,7 @@
 import calendar
 import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Iterable, Mapping, Optional, Sequence
 
@@ -258,6 +258,75 @@ def _parse_month_tab(
             )
         )
     return parsed
+
+
+def keep_event_ids(
+    events: Iterable[Event], saved_events: Iterable[Mapping]
+) -> list[Event]:
+    """Give events the IDs they were saved with, so claims stay on their event.
+
+    A new ID comes from the sheet row. That row changes when rows are added or
+    removed, or when an event moves to another day, so the saved events are matched
+    by name, date and row instead. Only clear matches count.
+    """
+
+    def clean(value: object) -> str:
+        return " ".join(str(value or "").casefold().split())
+
+    new = list(events)
+    new_keys = [
+        {
+            "row": clean(event.row_reference),
+            "name": clean(event.name),
+            "date": event.event_date,
+        }
+        for event in new
+    ]
+    saved = {}
+    for row in saved_events:
+        saved_date = row["event_date"]
+        if isinstance(saved_date, datetime):
+            saved_date = saved_date.date()
+        saved[str(row["event_id"])] = {
+            "row": clean(row["row_reference"]),
+            "name": clean(row["event_name"]),
+            "date": saved_date,
+            "active": int(row.get("is_active", 1) or 0) == 1,
+        }
+
+    ids: dict[int, str] = {}
+    for fields, active_only in (
+        (("row", "name", "date"), False),
+        (("name", "date"), False),
+        (("name",), True),  # Moved to another day.
+        (("row", "date"), True),  # Renamed.
+        (("date",), True),  # Renamed, and its row moved.
+    ):
+        old_by_key: dict[tuple, list[str]] = {}
+        for event_id, values in saved.items():
+            if event_id in ids.values() or (active_only and not values["active"]):
+                continue
+            key = tuple(values[field] for field in fields)
+            old_by_key.setdefault(key, []).append(event_id)
+        new_by_key: dict[tuple, list[int]] = {}
+        for index, values in enumerate(new_keys):
+            if index not in ids:
+                key = tuple(values[field] for field in fields)
+                new_by_key.setdefault(key, []).append(index)
+        for key, indexes in new_by_key.items():
+            matches = old_by_key.get(key, [])
+            if len(indexes) == 1 and len(matches) == 1:
+                ids[indexes[0]] = matches[0]
+
+    result = []
+    for index, event in enumerate(new):
+        event_id = ids.get(index, event.event_id)
+        if index not in ids and event_id in saved:
+            # Another event had this row before, so this one needs its own ID.
+            identity = "|".join(str(value) for value in new_keys[index].values())
+            event_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        result.append(replace(event, event_id=event_id))
+    return result
 
 
 def _find_columns(
