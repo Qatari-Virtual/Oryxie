@@ -160,6 +160,11 @@ class OryxGateManager:
         """Fetch unauthenticated health status from GET /api/v1/health."""
         return await self._request("GET", "/health", authenticated=False)
 
+    async def get_if_login_status(self) -> Dict[str, Any]:
+        """Which admin logins work, from GET /api/v1/auth/if/status (no tokens in it)."""
+        payload = await self._request("GET", "/auth/if/status", authenticated=True)
+        return payload.get("data") or {}
+
     async def get_live_fleet(self, status: Optional[str] = None) -> Dict[str, Any]:
         """Fetch consolidated live fleet snapshot from GET /api/v1/fleet/live."""
         params: Optional[Dict[str, str]] = None
