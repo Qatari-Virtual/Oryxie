@@ -4,6 +4,12 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-28 — API Access sign-in reminder
+
+- Added `cogs/api_access_reminder.py`, `OryxGateManager.get_if_login_status`, three methods in `database/if_live_tokens_model.py`, `API_ACCESS_URL`, and a catalog entry. New column `live_if_oauth_tokens.reauth_notified_at`, to be added by hand before release.
+
+---
+
 ## 2026-12-25 — Documentation Drift Sync & Live DB Cleanup Pitch Proposal
 
 **Triggered by:** Full read-only audit of all `.md` files across `Oryxie` and `OryxGate`, plus inspection of live MySQL schemas/row counts and OryxGate branch `origin/feat/takeoff-stopped-monitor-support` (`e1274bf`).

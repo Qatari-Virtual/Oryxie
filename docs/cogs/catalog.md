@@ -229,6 +229,11 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
 
 ## 🛠️ Domain 7: Administration, Utilities & Integrations
 
+### `api_access_reminder.py` (`ApiAccessReminder`)
+- Every 10 minutes asks OryxGate which API Access logins are broken and DMs that admin a sign-in link (`API_ACCESS_URL`).
+- One DM for each time a login breaks: `live_if_oauth_tokens.reauth_notified_at` is set on send and cleared once the login works again. A DM that fails is retried after a day. Never-finished logins are skipped.
+- Needs the `reauth_notified_at` column (added by hand) and Oryxie's OryxGate token allowed to read login status (`IF_LOGIN_API_TOKENS`).
+
 ### `notification_cog.py` (`NotificationCog`)
 - **Primary Responsibility**: Runs an internal `aiohttp` web server (default port `8081`) listening for webhooks from Oryxpace to send staff task updates via Discord DMs.
 - **Endpoints**: `GET /health`, `POST /notify`.

@@ -251,6 +251,7 @@ class MyBot(commands.Bot):
             "cogs.route_ready_notifications",
             # [DISABLED-V3-LIMIT] "cogs.pilot_reengagement_cog",
             "cogs.takeoff_window_monitor",
+            "cogs.api_access_reminder",
             "cogs.potw_lotw_message",
             "cogs.activity_check",
             "cogs.checkride_tracker",
