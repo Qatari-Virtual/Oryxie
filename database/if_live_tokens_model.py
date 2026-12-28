@@ -81,3 +81,27 @@ class IFLiveTokensModel:
         """
         args = (pilot_id,)
         return await self.db.execute(query, args)
+
+    # OryxGate and OryxOps show updated_at as the last login change, so these keep it as it was.
+
+    async def get_reauth_notices(self) -> Dict:
+        """pilot_id -> when they were told to sign in again (None if not told)."""
+        query = "SELECT pilot_id, reauth_notified_at FROM live_if_oauth_tokens"
+        rows = await self.db.fetch_all_or_raise(query)
+        return {row["pilot_id"]: row["reauth_notified_at"] for row in rows}
+
+    async def mark_reauth_notified(self, pilot_id: int) -> int:
+        query = """
+            UPDATE live_if_oauth_tokens
+            SET reauth_notified_at = NOW(), updated_at = updated_at
+            WHERE pilot_id = %s
+        """
+        return await self.db.execute_or_raise(query, (pilot_id,))
+
+    async def clear_reauth_notified(self, pilot_id: int) -> int:
+        query = """
+            UPDATE live_if_oauth_tokens
+            SET reauth_notified_at = NULL, updated_at = updated_at
+            WHERE pilot_id = %s
+        """
+        return await self.db.execute_or_raise(query, (pilot_id,))
