@@ -49,6 +49,8 @@ Models in `database/` inherit or receive `DatabaseManager` and encapsulate all t
 | `EventTransactionModel` | `database/event_transaction_model.py` | `event_transactions` | Special event attendance and rewards |
 | `FeaturedRoutesModel` | `database/featured_routes_model.py` | `featured_routes` | Reads scheduled Feature Routes airports and codeshare notes directly from the main MySQL database |
 | `ChristmasModel` | `database/christmas_model.py` | `christmas_dispatches` | Christmas Operations 2026 dispatch legs and PIREP approval tracking |
+| `RiddlesModel` | `database/riddles_model.py` | `riddles_pool`, `riddle_submissions`, `riddle_points_ledger`, `riddle_shop_purchases` | Weekly riddles, answers, riddle points and Riddle Shop purchases |
+| `PotwLotwModel` | `database/potw_lotw_model.py` | `potw_lotw_rounds`, `potw_lotw_submissions`, `potw_lotw_votes` | Weekly photo rounds, entries, and staff and public votes |
 | `RankModel` / `AircraftModel` | `database/va_data_model.py` | `ranks`, `aircraft_requirements`, `multipliers` | VA hierarchy, aircraft rank locks, point multipliers |
 | `IFLiveTokensModel` | `database/if_live_tokens_model.py` | `live_if_oauth_tokens` | Infinite Flight OAuth2 refresh & access tokens (shared pool with OryxGate) |
 | `FlightData` | `database/flight_data.py` | In-memory CSV/JSON | Airport coordinates, runways, and airframe data |

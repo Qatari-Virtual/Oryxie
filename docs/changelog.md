@@ -4,6 +4,14 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-28 — POTW/LOTW Voting Rules
+
+- Added `database/potw_lotw_model.py` and `services/potw_lotw_service.py`. Nothing uses them in Discord yet.
+- Added the riddle and photo voting models and services to the [database](./database/overview.md) and [services](./services/overview.md) overviews and the [repository map](./repository-map.md).
+- Needs the three photo voting tables, which the CEO creates manually (Qatari-Virtual/Oryxie#308).
+
+---
+
 ## 2026-12-28 — Weekly Riddles
 
 - Added `cogs/riddles_cog.py`, `cogs/riddle_shop_cog.py`, `cogs/cog_helpers.py`, `services/riddle_service.py`, `services/weekly_schedule.py`, `services/staff_roles.py` and `database/riddles_model.py`.

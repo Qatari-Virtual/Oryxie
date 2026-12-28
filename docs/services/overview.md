@@ -80,6 +80,12 @@ The `services/` directory contains all domain logic, mathematical validations, a
 ### `route_map_service.py` (`RouteMapService`)
 - **Role**: Generates flight path map images plotting departure, arrival, waypoints, and orthographic great-circle curves.
 
+### `riddle_service.py` (`RiddleService`)
+- **Role**: Checks riddle answers and works out placement, points, streaks, what is due each week, and Riddle Shop purchases.
+
+### `potw_lotw_service.py` (`PotwLotwService`)
+- **Role**: Runs the rules for weekly POTW/LOTW rounds: which entries count, vote limits, whether the Top 3 is clear, when staff must pick by hand, and the winner.
+
 ### `priority_service.py` (`PriorityService`)
 - **Role**: Calculates priority weighting for pilot flight bids and VIP charter slot allocations.
 

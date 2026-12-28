@@ -31,6 +31,7 @@ from database.christmas_model import ChristmasModel
 from database.events_model import EventsModel
 from database.featured_routes_model import FeaturedRoutesModel
 from database.riddles_model import RiddlesModel
+from database.potw_lotw_model import PotwLotwModel
 try:
     from services.ai_service import AIService
 except ImportError:
@@ -48,6 +49,7 @@ from services.boarding_pass_service import BoardingPassService
 from services.christmas_service import ChristmasService
 from services.events.event_service import EventsService
 from services.riddle_service import RiddleConfig, RiddleService
+from services.potw_lotw_service import PotwLotwConfig, PotwLotwService
 
 load_dotenv()
 
@@ -79,6 +81,7 @@ class MyBot(commands.Bot):
         self.events_service: EventsService = None
         self.featured_routes_model: FeaturedRoutesModel = None
         self.riddles_model: RiddlesModel = None
+        self.potw_lotw_model: PotwLotwModel = None
         self.flightdata: FlightData = None
         # VA Data Models
         self.rank_model: RankModel = None
@@ -106,6 +109,7 @@ class MyBot(commands.Bot):
         self.boarding_pass_service: BoardingPassService = None
         self.christmas_service: ChristmasService = None
         self.riddle_service: RiddleService = None
+        self.potw_lotw_service: PotwLotwService = None
 
     async def setup_hook(self):
         """
@@ -133,6 +137,7 @@ class MyBot(commands.Bot):
         self.events_model = EventsModel(self.db_manager)
         self.events_service = EventsService(self, self.events_model)
         self.riddles_model = RiddlesModel(self.db_manager)
+        self.potw_lotw_model = PotwLotwModel(self.db_manager)
         
         # Initialize VA Data Models
         self.rank_model = RankModel(self.db_manager)
@@ -158,6 +163,14 @@ class MyBot(commands.Bot):
             self.riddle_service = RiddleService(self.riddles_model, RiddleConfig.load())
         except Exception as e:
             logging.warning("Riddle settings could not be loaded; riddles disabled: %s", e)
+        try:
+            self.potw_lotw_service = PotwLotwService(
+                self.potw_lotw_model, PotwLotwConfig.load()
+            )
+        except Exception as e:
+            logging.warning(
+                "POTW/LOTW settings could not be loaded; photo voting disabled: %s", e
+            )
         self.auto_pirep_service = None  # Lazy loaded in cog
         print("DatabaseManager, FlightData, and Services instances created.")
         

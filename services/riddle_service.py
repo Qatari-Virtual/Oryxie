@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from database.riddles_model import RiddleConflictError, RiddlesModel
-from services.weekly_schedule import WeeklySchedule
+from services.weekly_schedule import WeeklySchedule, utc_naive
 
 CONFIG_PATH = (
     Path(__file__).resolve().parent.parent
@@ -106,13 +106,6 @@ class RiddleAlreadyActiveError(Exception):
     """A new riddle cannot be opened while another one is active."""
 
 
-def _utc_naive(value: datetime) -> datetime:
-    """Convert an aware datetime to the naive UTC form stored in MySQL."""
-    if value.tzinfo is None:
-        return value
-    return value.astimezone(timezone.utc).replace(tzinfo=None)
-
-
 def normalize_answer(text: str) -> str:
     """Reduce an answer to the form used for comparison.
 
@@ -180,7 +173,7 @@ class RiddleService:
                 raise RiddleAlreadyActiveError("Another riddle is still active.")
             riddle = await self.model.get_next_queued_riddle()
             if not riddle or not await self.model.activate_riddle(
-                riddle["id"], _utc_naive(now)
+                riddle["id"], utc_naive(now)
             ):
                 return None
             return await self.model.get_active_riddle()
@@ -191,7 +184,7 @@ class RiddleService:
             riddle = await self.model.get_active_riddle()
             if not riddle:
                 return None
-            await self.model.close_riddle(riddle["id"], _utc_naive(now))
+            await self.model.close_riddle(riddle["id"], utc_naive(now))
             return RiddleResults(riddle, await self.model.get_solvers(riddle["id"]))
 
     async def return_to_queue(self, riddle_id: int) -> bool:
@@ -207,21 +200,21 @@ class RiddleService:
     # or repeats a step. Returned times are naive UTC, like the saved ones.
 
     def last_post_time(self, now: datetime) -> datetime:
-        return self._post_schedule.latest(_utc_naive(now))
+        return self._post_schedule.latest(utc_naive(now))
 
     def results_time(self, riddle: Dict[str, Any]) -> datetime:
         """When a posted riddle closes and its results are announced."""
         return self._results_schedule.next(riddle["posted_at"])
 
     def are_results_due(self, riddle: Dict[str, Any], now: datetime) -> bool:
-        return _utc_naive(now) >= self.results_time(riddle)
+        return utc_naive(now) >= self.results_time(riddle)
 
     def post_deadline(self, now: datetime) -> datetime:
         """Until when this week's riddle may still be posted late."""
         return self.last_post_time(now) + LATE_POST_LIMIT
 
     def in_post_window(self, now: datetime) -> bool:
-        return _utc_naive(now) < self.post_deadline(now)
+        return utc_naive(now) < self.post_deadline(now)
 
     def is_post_due(
         self, latest_riddle: Optional[Dict[str, Any]], now: datetime
@@ -240,7 +233,7 @@ class RiddleService:
         """Queued riddles with their expected posting time (None = right away)."""
         queued = await self.model.get_queued_riddles()
         due = self.is_post_due(await self.model.get_latest_posted_riddle(), now)
-        next_post = self._post_schedule.next(_utc_naive(now))
+        next_post = self._post_schedule.next(utc_naive(now))
         times = [next_post + timedelta(weeks=week) for week in range(len(queued))]
         return list(zip(queued, [None, *times] if due else times))
 
@@ -315,7 +308,7 @@ class RiddleService:
         riddle = await self.model.get_active_riddle()
         if riddle and riddle["id"] != riddle_id:
             riddle = None
-        return await self._check_member(riddle, discord_id, _utc_naive(now))
+        return await self._check_member(riddle, discord_id, utc_naive(now))
 
     async def submit_answer(
         self,
@@ -327,7 +320,7 @@ class RiddleService:
     ) -> AnswerResult:
         """Check and save one answer. Blank answers are not counted."""
         answer = answer.strip()
-        submitted_at = _utc_naive(now)
+        submitted_at = utc_naive(now)
         async with self._riddle_lock:
             for attempt in range(MAX_SAVE_ATTEMPTS):
                 check = await self.check_can_answer(riddle_id, discord_id, now)
@@ -397,7 +390,7 @@ class RiddleService:
                 return PurchaseResult(PurchaseStatus.ALREADY_OWNED, cost=cost)
 
             purchase_id = await self.model.create_purchase(
-                discord_id, item_key, cost, _utc_naive(now)
+                discord_id, item_key, cost, utc_naive(now)
             )
             balance = await self.model.get_balance(discord_id)
             if purchase_id is None:
@@ -419,4 +412,4 @@ class RiddleService:
         self, purchase_id: int, staff_id: int, now: datetime
     ) -> bool:
         """Cancel and refund a purchase. Returns False if it was already handled."""
-        return await self.model.cancel_purchase(purchase_id, staff_id, _utc_naive(now))
+        return await self.model.cancel_purchase(purchase_id, staff_id, utc_naive(now))

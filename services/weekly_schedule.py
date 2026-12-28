@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
 from typing import Mapping
 
 _WEEKDAYS = (
@@ -16,6 +16,13 @@ _WEEKDAYS = (
     "sunday",
 )
 _WEEK = timedelta(days=7)
+
+
+def utc_naive(value: datetime) -> datetime:
+    """Convert an aware datetime to the naive UTC form stored in MySQL."""
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 @dataclass(frozen=True)
