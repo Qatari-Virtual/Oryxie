@@ -1,5 +1,6 @@
 import calendar
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
@@ -9,7 +10,11 @@ from discord import app_commands
 from discord.ext import commands
 
 from cogs.cog_helpers import timestamp
-from services.potw_lotw_service import PotwLotwService, RoundExistsError
+from services.potw_lotw_service import (
+    PotwLotwService,
+    RoundExistsError,
+    week_start,
+)
 
 logger = logging.getLogger("oryxie.cogs.potw_lotw_message")
 
@@ -99,6 +104,51 @@ def announcement_content(
     )
 
 
+@dataclass(frozen=True)
+class AnnouncementMentions:
+    """The channel and role named in an announcement, or plain names if missing."""
+
+    submissions: str
+    entertainment: str
+    entertainment_role: discord.Role | None
+
+    @classmethod
+    def from_guild(cls, guild: discord.Guild | None) -> "AnnouncementMentions":
+        channel = find_submissions_channel(guild.channels) if guild else None
+        role = discord.utils.get(guild.roles, name="Entertainment") if guild else None
+        return cls(
+            channel.mention if channel else f"#{SUBMISSIONS_CHANNEL_NAME}",
+            role.mention if role else "@Entertainment",
+            role,
+        )
+
+
+async def send_announcement(
+    channel: discord.abc.Messageable,
+    message_type: str,
+    topic: str,
+    heading: str,
+    mentions: AnnouncementMentions,
+) -> discord.Message:
+    """Post a weekly announcement with its image and the Entertainment ping."""
+    image_path = IMAGE_FILES[message_type]
+    role = mentions.entertainment_role
+    with image_path.open("rb") as image_file:
+        return await channel.send(
+            announcement_content(
+                message_type,
+                topic,
+                heading,
+                mentions.submissions,
+                mentions.entertainment,
+            ),
+            file=discord.File(image_file, filename=image_path.name),
+            allowed_mentions=discord.AllowedMentions(
+                everyone=False, users=False, roles=[role] if role else False
+            ),
+        )
+
+
 class CalendarWeekSelect(discord.ui.Select):
     def __init__(self, options: list[discord.SelectOption]):
         super().__init__(
@@ -131,9 +181,7 @@ class WeeklyAnnouncementView(discord.ui.View):
         message_type: str,
         topic: str,
         calendar_options: list[discord.SelectOption],
-        submissions_reference: str,
-        entertainment_reference: str,
-        entertainment_role: discord.Role | None,
+        mentions: AnnouncementMentions,
     ):
         super().__init__(timeout=300)
         self.photo_service = photo_service
@@ -141,9 +189,7 @@ class WeeklyAnnouncementView(discord.ui.View):
         self.target_channel = target_channel
         self.message_type = message_type
         self.topic = topic
-        self.submissions_reference = submissions_reference
-        self.entertainment_reference = entertainment_reference
-        self.entertainment_role = entertainment_role
+        self.mentions = mentions
         # Year, month and week number, as chosen from the menu.
         self.week: tuple[int, int, int] | None = None
         self._posting = False
@@ -160,8 +206,8 @@ class WeeklyAnnouncementView(discord.ui.View):
                 if self.week
                 else "Select a calendar week below"
             ),
-            self.submissions_reference,
-            self.entertainment_reference,
+            self.mentions.submissions,
+            self.mentions.entertainment,
         )
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -200,8 +246,8 @@ class WeeklyAnnouncementView(discord.ui.View):
         if self.photo_service is None:
             return None
         try:
-            return await self.photo_service.model.get_round_for_week(
-                self.message_type, *self.week
+            return await self.photo_service.find_round(
+                self.message_type, week_start(*self.week)
             )
         except Exception:
             logger.exception("Could not check for an earlier announcement")
@@ -244,26 +290,15 @@ class WeeklyAnnouncementView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        image_path = IMAGE_FILES[self.message_type]
-        allowed_mentions = discord.AllowedMentions(
-            everyone=False,
-            users=False,
-            roles=[self.entertainment_role] if self.entertainment_role else False,
-        )
 
         try:
-            with image_path.open("rb") as image_file:
-                message = await self.target_channel.send(
-                    announcement_content(
-                        self.message_type,
-                        self.topic,
-                        week_heading(*self.week[1:]),
-                        self.submissions_reference,
-                        self.entertainment_reference,
-                    ),
-                    file=discord.File(image_file, filename=image_path.name),
-                    allowed_mentions=allowed_mentions,
-                )
+            message = await send_announcement(
+                self.target_channel,
+                self.message_type,
+                self.topic,
+                week_heading(*self.week[1:]),
+                self.mentions,
+            )
         except OSError:
             logger.exception("Could not read the %s announcement image", kind)
             await interaction.followup.send(
@@ -395,19 +430,6 @@ class PotwLotwMessageCog(commands.Cog):
             return
 
         now = datetime.now(timezone.utc)
-        guild = interaction.guild
-        submission_channel = find_submissions_channel(guild.channels) if guild else None
-        entertainment_role = (
-            discord.utils.get(guild.roles, name="Entertainment") if guild else None
-        )
-        submissions_reference = (
-            submission_channel.mention
-            if submission_channel
-            else f"#{SUBMISSIONS_CHANNEL_NAME}"
-        )
-        entertainment_reference = (
-            entertainment_role.mention if entertainment_role else "@Entertainment"
-        )
         view = WeeklyAnnouncementView(
             photo_service=self.bot.potw_lotw_service,
             author_id=interaction.user.id,
@@ -415,9 +437,7 @@ class PotwLotwMessageCog(commands.Cog):
             message_type=message_type.value,
             topic=topic,
             calendar_options=calendar_week_options(now),
-            submissions_reference=submissions_reference,
-            entertainment_reference=entertainment_reference,
-            entertainment_role=entertainment_role,
+            mentions=AnnouncementMentions.from_guild(interaction.guild),
         )
         image_path = IMAGE_FILES[message_type.value]
 

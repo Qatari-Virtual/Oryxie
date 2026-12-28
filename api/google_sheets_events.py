@@ -310,14 +310,21 @@ class GoogleSheetsEventsClient:
         ]
 
     async def _get_tab_values(
-        self, session: aiohttp.ClientSession, headers: dict, tab_name: str
+        self,
+        session: aiohttp.ClientSession,
+        headers: dict,
+        tab_name: str,
+        value_render_option: str = "FORMATTED_VALUE",
     ) -> List[Sequence[object]]:
         sheet_range = quote(f"'{tab_name}'!A:Z", safe="")
         url = f"{_SHEETS_API}/{self.spreadsheet_id}/values/{sheet_range}"
         async with session.get(
             url,
             headers=headers,
-            params={"majorDimension": "ROWS", "valueRenderOption": "FORMATTED_VALUE"},
+            params={
+                "majorDimension": "ROWS",
+                "valueRenderOption": value_render_option,
+            },
         ) as response:
             await self._raise_for_google_error(response)
             payload = await response.json()

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from database.potw_lotw_model import PotwLotwModel
 from services.weekly_schedule import WeeklySchedule, utc_naive
@@ -47,6 +47,9 @@ class PotwLotwConfig:
     first_check_minutes: int
     recheck_minutes: int
     manual_pick_after_minutes: int
+    topics_sheet_id: str
+    topic_reminder_channel_id: int
+    announce_utc: Dict[str, str]
 
     @classmethod
     def load(cls, path: Path = CONFIG_PATH) -> "PotwLotwConfig":
@@ -150,6 +153,21 @@ def week_start(year: int, month: int, week_number: int) -> date:
     return monday
 
 
+def week_names(monday: date) -> List[Tuple[int, int, int]]:
+    """Year, month and number of a week, the opposite of `week_start`.
+
+    A week across two months has two names, for example the 5th week of March and the
+    1st week of April. The month of its Monday comes first.
+    """
+    names = []
+    for day in (monday, monday + timedelta(days=6)):
+        first_week = week_start(day.year, day.month, 1)
+        name = (day.year, day.month, (monday - first_week).days // 7 + 1)
+        if name not in names:
+            names.append(name)
+    return names
+
+
 class PotwLotwService:
     """Decides what happens in a round. No Discord code and no SQL."""
 
@@ -165,6 +183,16 @@ class PotwLotwService:
         self._lock = asyncio.Lock()
 
     # ==================== ROUNDS ====================
+
+    async def find_round(
+        self, category: str, monday: date
+    ) -> Optional[Dict[str, Any]]:
+        """This week's round, under either name of a week across two months."""
+        for name in week_names(monday):
+            photo_round = await self.model.get_round_for_week(category, *name)
+            if photo_round:
+                return photo_round
+        return None
 
     async def open_round(
         self,
@@ -182,14 +210,16 @@ class PotwLotwService:
         """
         if category not in CATEGORIES:
             raise ValueError("Unknown photo category.")
-        topic = self._check_topic(topic)
+        topic = self.check_topic(topic)
         announced_at = utc_naive(announced_at)
         # A week announced early still closes in its own week, not in this one.
-        monday = datetime.combine(week_start(year, month, week_number), time.min)
-        close_at = self._submissions_close.next(max(announced_at, monday))
+        monday = week_start(year, month, week_number)
+        close_at = self._submissions_close.next(
+            max(announced_at, datetime.combine(monday, time.min))
+        )
 
         async with self._lock:
-            if await self.model.get_round_for_week(category, year, month, week_number):
+            if await self.find_round(category, monday):
                 raise RoundExistsError("This week was already announced.")
             round_id = await self.model.create_round(
                 category, topic, year, month, week_number, announced_at, close_at
@@ -197,7 +227,7 @@ class PotwLotwService:
             return await self.model.get_round(round_id)
 
     @staticmethod
-    def _check_topic(topic: str) -> str:
+    def check_topic(topic: str) -> str:
         topic = topic.strip()
         if not topic or len(topic) > MAX_TOPIC_LENGTH:
             raise ValueError(f"The topic must be 1 to {MAX_TOPIC_LENGTH} characters.")
@@ -205,7 +235,7 @@ class PotwLotwService:
 
     async def change_topic(self, round_id: int, topic: str) -> None:
         """Correct the topic of a round that was announced again."""
-        await self.model.set_topic(round_id, self._check_topic(topic))
+        await self.model.set_topic(round_id, self.check_topic(topic))
 
     def accepts_post(self, photo_round: Dict[str, Any], posted_at: datetime) -> bool:
         """Whether a post made at this time can be entered in the round."""

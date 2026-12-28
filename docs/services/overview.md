@@ -86,6 +86,9 @@ The `services/` directory contains all domain logic, mathematical validations, a
 ### `potw_lotw_service.py` (`PotwLotwService`)
 - **Role**: Runs the rules for weekly POTW/LOTW rounds: which entries count, vote limits, whether the Top 3 is clear, when staff must pick by hand, and the winner.
 
+### `photo_topics_service.py` (`PhotoTopicsService`)
+- **Role**: Works out which week needs an announcement or a reminder, and reads or ticks its row in the photo topics Google Sheet.
+
 ### `priority_service.py` (`PriorityService`)
 - **Role**: Calculates priority weighting for pilot flight bids and VIP charter slot allocations.
 

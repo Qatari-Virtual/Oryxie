@@ -34,6 +34,9 @@
     "finalist_count": 3,
     "first_check_minutes": 30,
     "recheck_minutes": 15,
-    "manual_pick_after_minutes": 120
+    "manual_pick_after_minutes": 120,
+    "topics_sheet_id": "1iUG1IKzJQFeMW9R0tc8DZ-Iy-RSmPaYjeVdu2KH7dV0",
+    "topic_reminder_channel_id": 1587074320289763328,
+    "announce_utc": { "weekday": "monday", "time": "12:00" }
   }
 }

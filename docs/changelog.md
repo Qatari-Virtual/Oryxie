@@ -7,6 +7,7 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 ## 2026-12-28 — POTW/LOTW Voting
 
 - Added `cogs/potw_lotw_voting.py`, `database/potw_lotw_model.py` and `services/potw_lotw_service.py`, and documented `PotwLotwVotingCog` in [`docs/cogs/catalog.md`](./cogs/catalog.md). It covers entries, staff voting, public voting and the winner announcement.
+- Added `cogs/potw_lotw_topics.py`, `services/photo_topics_service.py` and `api/google_sheets_topics.py`. They announce the weekly topics from a Google Sheet, using the service account of the weekly events.
 - `/potw-lotw-message` now saves the weekly round, offers next month's first week near the end of a month, and finds the submissions forum.
 - Added the riddle and photo voting models and services to the [database](./database/overview.md) and [services](./services/overview.md) overviews and the [repository map](./repository-map.md).
 - Needs the three photo voting tables, which the CEO creates manually (Qatari-Virtual/Oryxie#308). Until they exist, the announcement is still posted, but no entries are collected.
