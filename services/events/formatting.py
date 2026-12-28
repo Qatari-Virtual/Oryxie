@@ -214,6 +214,33 @@ def build_reminder_content(reminder: Dict) -> str:
     return content + hidden_message_marker(reminder["id"])
 
 
+ANNOUNCEMENT_REMINDER_HEADING = "📢 **Announcement time!**"
+
+
+def build_announcement_reminder(claim: Dict, departure: datetime) -> str:
+    """Ask the lead to announce their event, 24 hours before it starts."""
+    timestamp = int(departure.timestamp())
+    return (
+        f"<@{claim['claimed_by']}>\n\n"
+        f"{ANNOUNCEMENT_REMINDER_HEADING}\n\n"
+        f"Your event starts <t:{timestamp}:R>. Please announce it now.\n\n"
+        f"Event: **{claim['event_name']}**\n"
+        f"Date: {event_record_date(claim).strftime('%d %B %Y')}\n"
+        f"Departure: <t:{timestamp}:F>\n"
+        f"-# Claim ID: {claim['id']}"
+    )
+
+
+def is_announcement_reminder(content: str, claim: Dict) -> bool:
+    """Whether a message is this claim's reminder for its current date."""
+    lines = content.splitlines()
+    return (
+        ANNOUNCEMENT_REMINDER_HEADING in lines
+        and f"-# Claim ID: {claim['id']}" in lines
+        and f"Date: {event_record_date(claim).strftime('%d %B %Y')}" in lines
+    )
+
+
 def replace_announcement_event(
     content: str,
     week_start: date,

@@ -1,13 +1,15 @@
 import logging
 import os
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from services.events.parser import (
+    MissingMonthTabsError,
     active_week_start,
+    event_departure_datetime,
     event_time_options,
     normalize_zulu_time,
     utc_now,
@@ -416,7 +418,7 @@ class EventManagementCog(commands.Cog):
 
     @app_commands.command(
         name="event_status",
-        description="View the current week's events publication and reminder status.",
+        description="View this week's events, the next event and next week's plan.",
     )
     async def event_status(self, interaction: discord.Interaction):
         if not _is_manager(interaction.user, self.config):
@@ -485,6 +487,9 @@ class EventManagementCog(commands.Cog):
         else:
             sheets_status = "Configured; not yet retrieved"
 
+        next_event = _describe_next_event(events, claims_by_event, utc_now())
+        next_week_name, next_week = await self._describe_next_week(week_start)
+
         claim_status_lines = []
         for event in events:
             claim = claims_by_event.get(str(event["event_id"]))
@@ -521,6 +526,8 @@ class EventManagementCog(commands.Cog):
                 value=pages[page_index],
                 inline=False,
             )
+            embed.add_field(name="Next event", value=next_event, inline=False)
+            embed.add_field(name=next_week_name, value=next_week, inline=False)
             embed.add_field(name="Publication", value=publication_status, inline=True)
             embed.add_field(name="Announcement channel", value=channel_status, inline=False)
             embed.add_field(name="Announcement message ID", value=str(message_id), inline=True)
@@ -548,6 +555,76 @@ class EventManagementCog(commands.Cog):
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
+
+
+    async def _describe_next_week(self, week_start: date) -> tuple[str, str]:
+        """When next week's post goes out, and which events the sheet has so far."""
+        next_start = week_start + timedelta(days=7)
+        post_at = datetime.combine(
+            next_start - timedelta(days=1), time(16, 0), tzinfo=timezone.utc
+        )
+        name = f"Next week ({_date_range(next_start)})"
+        text = f"Weekly post: {_timestamp(post_at)}\n"
+        try:
+            events, _ = await self.service.fetch_week_events(next_start)
+        except MissingMonthTabsError as exc:
+            return name, f"{text}⚠️ {exc}"
+        except Exception:
+            logger.exception("Could not read next week's events for the status.")
+            return name, f"{text}⚠️ The Google Sheet could not be read."
+        if not events:
+            return name, (
+                f"{text}No events in the sheet yet. The CMO and Marketing Manager "
+                "are reminded 24, 12 and 1 hour before the post."
+            )
+        lines = [
+            f"- {event.event_date.strftime('%a %d %b')}, "
+            f"{event.event_time or 'no time yet'}: {event.name[:80]}"
+            + (f" (lead: {event.lead[:40]})" if event.lead else "")
+            for event in events
+        ]
+        text += f"Events in the sheet: {len(events)}\n"
+        for shown in range(len(lines), -1, -1):
+            hidden = len(lines) - shown
+            more = [f"- and {hidden} more"] if hidden else []
+            value = text + "\n".join(lines[:shown] + more)
+            if len(value) <= 1024:
+                break
+        return name, value
+
+
+def _timestamp(moment: datetime) -> str:
+    seconds = int(moment.timestamp())
+    return f"<t:{seconds}:F> (<t:{seconds}:R>)"
+
+
+def _describe_next_event(
+    events: list[dict], claims_by_event: dict[str, dict], now: datetime
+) -> str:
+    """The next event of the published week, and when its lead should announce it."""
+    upcoming = []
+    for event in events:
+        event_date = event["event_date"]
+        if isinstance(event_date, datetime):
+            event_date = event_date.date()
+        claim = claims_by_event.get(str(event["event_id"]))
+        selected_time = (claim or {}).get("selected_time") or event.get("event_time")
+        departure = event_departure_datetime(event_date, selected_time or "")
+        if departure > now if departure else event_date >= now.date():
+            end_of_day = datetime.combine(event_date, time.max, tzinfo=timezone.utc)
+            upcoming.append((departure or end_of_day, departure, event, claim))
+    if not upcoming:
+        return "No more events in the published week."
+    _, departure, event, claim = min(upcoming, key=lambda item: item[0])
+    lead = f"<@{claim['claimed_by']}>" if claim else "Unclaimed"
+    text = f"**{event['event_name'][:200]}**\nLead: {lead}\n"
+    if departure is None:
+        event_date = event["event_date"]
+        return f"{text}Date: {event_date.strftime('%d %B %Y')}, no departure time yet"
+    return (
+        f"{text}Departure: {_timestamp(departure)}\n"
+        f"Announce it: {_timestamp(departure - timedelta(hours=24))}"
+    )
 
 
 def _paginate_lines(lines: list[str], max_length: int = 1024) -> list[str]:

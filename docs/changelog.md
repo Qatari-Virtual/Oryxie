@@ -4,12 +4,25 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-29 — Event Claim Checks
+
+- Fixed `EventsService` logging a full error every 5 minutes for claims that were already announced. A post by the bot with the right claim ID now counts as delivered, even if its text has changed since.
+- If a saved claim message really can't be verified, the bot logs one warning with the reason and leaves it alone until a restart.
+- Claims now stay on their event when sheet rows move, or when an event is renamed or moved to another day. `keep_event_ids` gives events the IDs they were saved with. Only an event that is gone from the sheet loses its claim, and this is logged.
+- A failed database read no longer updates the announcement as if nobody had claimed anything. The update stops with an error instead. An empty time cell in the sheet no longer clears a claim's departure time.
+- Added a 24-hour "Announcement time!" message in the weekly thread, which pings the lead of each claimed event. No table changes are needed.
+- Fixed the empty-sheet reminders 24, 12 and 1 hour before the weekly post. Their key was too long for `events_blank_schedule_reminders.week_id`, so they were never sent.
+- `/event_status` shows the next event, when to announce it, and next week's events and post time.
+
+---
+
 ## 2026-12-28 — POTW/LOTW Voting
 
 - Added `cogs/potw_lotw_voting.py`, `database/potw_lotw_model.py` and `services/potw_lotw_service.py`, and documented `PotwLotwVotingCog` in [`docs/cogs/catalog.md`](./cogs/catalog.md). It covers entries, staff voting, public voting and the winner announcement.
 - Added `cogs/potw_lotw_topics.py`, `services/photo_topics_service.py` and `api/google_sheets_topics.py`. They announce the weekly topics from a Google Sheet, using the service account of the weekly events.
 - A member with two posts in one category can now choose which one to delete. This needs **Manage Threads** in the submissions forum.
 - A single entry now wins without voting, and the winner gets the Champion Spotter or Smooth Operator role. This needs **Manage Roles**, with the bot's role above both.
+- The bot adds the winner's 5 hours to `pilots.transhours` in the same transaction that closes the round. No table changes are needed. A winner without exactly one active pilot account gets a DM to open a ticket for the CMO.
 - Fixed: a restart during public voting could turn off the new vote buttons while finishing the previous week.
 - `/potw-lotw-message` now saves the weekly round, offers next month's first week near the end of a month, and finds the submissions forum.
 - Added the riddle and photo voting models and services to the [database](./database/overview.md) and [services](./services/overview.md) overviews and the [repository map](./repository-map.md).

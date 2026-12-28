@@ -44,6 +44,7 @@ class PotwLotwConfig:
     winner_potw_role_id: int
     winner_lotw_role_id: int
     winner_multiplier_code: str
+    winner_hours: int
     minimum_staff_role: str
     submissions_close_utc: Dict[str, str]
     public_voting_close_utc: Dict[str, str]
@@ -122,6 +123,7 @@ class RoundResults:
     round: Dict[str, Any]
     finalists: List[Dict[str, Any]]
     winner: Optional[Dict[str, Any]]
+    hours_added: bool = False  # False if staff must add the winner's hours.
 
 
 def rank_entries(entries: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -584,8 +586,19 @@ class PotwLotwService:
             if self.due_step(photo_round, now) is not RoundStep.CLOSE_PUBLIC_VOTING:
                 return None
             results = await self.get_results(photo_round)
-            winner_id = results.finalists[0]["id"] if results.finalists else None
-            await self.model.close_round(round_id, utc_naive(now), winner_id)
+            winner_id = pilot_id = None
+            if results.finalists:
+                winner_id = results.finalists[0]["id"]
+                pilot_id = await self.model.get_reward_pilot_id(
+                    results.finalists[0]["discord_id"]
+                )
+            await self.model.close_round(
+                round_id,
+                utc_naive(now),
+                winner_id,
+                pilot_id,
+                self.config.winner_hours * 3600,
+            )
             return await self.get_results(await self.model.get_round(round_id))
 
     async def get_finalists(self, round_id: int) -> List[Dict[str, Any]]:
@@ -603,4 +616,7 @@ class PotwLotwService:
         """Finalists with public votes, best first. The earlier entry wins a tie."""
         finalists = rank_entries(await self.get_finalists(photo_round["id"]))
         winner = next((entry for entry in finalists if entry["is_winner"]), None)
-        return RoundResults(photo_round, finalists, winner)
+        hours_added = winner is not None and (
+            await self.model.get_reward_pilot_id(winner["discord_id"]) is not None
+        )
+        return RoundResults(photo_round, finalists, winner, hours_added)
