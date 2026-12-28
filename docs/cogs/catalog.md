@@ -203,10 +203,10 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
 - **Boundaries**: Defaults to the public channel of the chosen category, offers the weeks of the current month (plus next month's first week in the last 7 days), previews the announcement with its image, and posts only after confirmation. The post also starts the weekly round used by `PotwLotwVotingCog`.
 
 ### `potw_lotw_voting.py` (`PotwLotwVotingCog`)
-- **Primary Responsibility**: Collects POTW/LOTW entries from the submissions forum and runs staff voting for the Top 3. `/potw-lotw-message` starts each weekly round.
-- **Buttons**: Members choose POTW or LOTW on their own forum post. Staff vote for up to 3 entries in a thread. Manager and above can remove an entry, and pick the finalists if there is still a tie after 2 hours.
+- **Primary Responsibility**: Collects POTW/LOTW entries from the submissions forum, runs staff voting for the Top 3, then runs public voting and announces the winner. `/potw-lotw-message` starts each weekly round.
+- **Buttons**: Members choose POTW or LOTW on their own forum post. Staff vote for up to 3 entries in a thread. Manager and above can remove an entry, and pick the finalists if there is still a tie after 2 hours. In the public channel, each member has one vote per category and can move it or take it back.
 - **Background Task**: Checks every minute what is due, based on the saved rounds. Every 30 minutes, and at startup, it looks for forum posts it missed.
-- **Permissions**: Needs View Channel, Send Messages in Threads, Attach Files and Read Message History in the submissions forum and both staff channels, plus Send Messages, Create Public Threads and permission to mention the staff role in the staff channels.
+- **Permissions**: Needs View Channel, Send Messages in Threads, Attach Files and Read Message History in the submissions forum and both staff channels, plus Send Messages, Create Public Threads and permission to mention the staff role in the staff channels. In both public channels it needs View Channel, Send Messages, Attach Files, Read Message History and permission to mention the Entertainment role.
 - **Dependencies**: `PotwLotwService`, `PotwLotwModel`, `services/staff_roles.py`, `assets/live_dispatch_center_config.json` (`potw_lotw`).
 
 ### `riddles_cog.py` (`RiddlesCog`)

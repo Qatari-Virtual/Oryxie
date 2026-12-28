@@ -1,8 +1,8 @@
-"""POTW/LOTW entries and staff voting.
+"""POTW/LOTW entries, staff voting, public voting and winners.
 
 Members enter by choosing a category on their own forum post. After the cutoff,
-staff vote in a thread until the Top 3 is clear. The rules live in
-`services/potw_lotw_service.py`.
+staff vote in a thread until the Top 3 is clear. Members then vote on the finalists
+in the public channel. The rules live in `services/potw_lotw_service.py`.
 
 Every step first checks what is already saved or posted, so it is safe to repeat
 after a restart or an error.
@@ -24,8 +24,10 @@ from cogs.potw_lotw_message import (
     ordinal,
 )
 from services.potw_lotw_service import (
+    CATEGORIES,
     EntryResult,
     EntryStatus,
+    RoundResults,
     RoundStep,
     StaffResult,
     StaffStatus,
@@ -41,10 +43,13 @@ CATCH_UP_INTERVAL = timedelta(minutes=30)
 ARCHIVED_POST_LIMIT = 50
 POST_HISTORY_LIMIT = 20
 STAFF_HISTORY_LIMIT = 500
+PUBLIC_HISTORY_LIMIT = 200
 SELECT_LIMIT = 25
 CONFIRM_TIMEOUT_SECONDS = 180
 THREAD_ARCHIVE_MINUTES = 4320
 STAFF_INTRO = "📋 **Staff check**"
+ENTERTAINMENT_ROLE_NAME = "Entertainment"
+PUBLIC_INTRO = "Time To Vote!"
 
 LINK_PATTERN = re.compile(r"https?://\S+")
 NO_PINGS = discord.AllowedMentions.none()
@@ -63,6 +68,31 @@ def thread_name(photo_round: Dict[str, Any]) -> str:
         f"{ordinal(photo_round['week_number'])} Week of "
         f"{calendar.month_name[photo_round['month']]}"
     )
+
+
+def photo_word(category: str) -> str:
+    return "picture" if category == "potw" else "landing"
+
+
+def public_announcement(category: str, finalist_count: int, role: str) -> str:
+    chosen = (
+        "The finalist has been chosen"
+        if finalist_count == 1
+        else f"The top {finalist_count} have been chosen"
+    )
+    word = photo_word(category)
+    return (
+        f"{PUBLIC_INTRO}\n\n"
+        f"Hey {role}\n\n"
+        f"Thank you to all participants in this week's {category.upper()}.\n\n"
+        f"{chosen} and it is now in your hands.\n\n"
+        f"You can vote by clicking the button for the {word} you like.\n\n"
+        f"📢 : Each member can only vote on ONE {word}."
+    )
+
+
+def winner_heading(category: str) -> str:
+    return f"🏆 **{category.upper()} Winner**"
 
 
 def find_media(message: discord.Message) -> Optional[discord.Attachment]:
@@ -190,6 +220,48 @@ def staff_view(*buttons: StaffButton) -> discord.ui.View:
     return view
 
 
+class PublicVoteButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"photo_public:(?P<id>[0-9]+)",
+):
+    """The entry ID is in the button, so it survives restarts."""
+
+    def __init__(self, entry_id: int, label: str = "Vote", disabled: bool = False):
+        super().__init__(
+            discord.ui.Button(
+                label=label,
+                style=discord.ButtonStyle.success,
+                custom_id=f"photo_public:{entry_id}",
+                disabled=disabled,
+            )
+        )
+        self.entry_id = entry_id
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: "re.Match[str]",
+    ):
+        return cls(int(match["id"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        cog = interaction.client.get_cog("PotwLotwVotingCog")
+        if cog is None:
+            await interaction.response.send_message(UNAVAILABLE_MESSAGE, ephemeral=True)
+            return
+        await cog.vote_public(interaction, self.entry_id)
+
+
+def single_button_view(
+    button: discord.ui.DynamicItem[discord.ui.Button],
+) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(button)
+    return view
+
+
 class RemoveView(discord.ui.View):
     """Private confirmation, because removing an entry can't be undone."""
 
@@ -253,16 +325,20 @@ class PotwLotwVotingCog(commands.Cog):
         self._prompted: Set[int] = set()
         # Rounds whose staff thread is known to be complete, and in which state.
         self._synced: Dict[int, bool] = {}
+        # Rounds whose finalists are known to be posted.
+        self._published: Set[int] = set()
+        # Categories whose last closed round may still need its winner post.
+        self._unfinished: Set[str] = set(CATEGORIES)
 
     async def cog_load(self):
         # Keeps the buttons on existing messages working after a restart.
         self.bot.add_view(EntryView(self))
-        self.bot.add_dynamic_items(StaffButton)
+        self.bot.add_dynamic_items(StaffButton, PublicVoteButton)
         self.photo_schedule.start()
 
     async def cog_unload(self):
         self.photo_schedule.cancel()
-        self.bot.remove_dynamic_items(StaffButton)
+        self.bot.remove_dynamic_items(StaffButton, PublicVoteButton)
 
     # ==================== SCHEDULE ====================
 
@@ -303,7 +379,23 @@ class PotwLotwVotingCog(commands.Cog):
             except Exception:
                 self._retry_at[round_id] = now + RETRY_DELAY
                 self._synced.pop(round_id, None)
+                self._published.discard(round_id)
                 logger.exception("Photo round %s failed; retrying later", round_id)
+
+        for category in sorted(self._unfinished):
+            photo_round = await self.model.get_latest_closed_round(category)
+            round_id = photo_round["id"] if photo_round else None
+            if now < self._retry_at.get(round_id, now):
+                continue
+            try:
+                if photo_round and photo_round["public_message_id"]:
+                    await self._announce_winner(photo_round)
+                self._unfinished.discard(category)
+            except Exception:
+                self._retry_at[round_id] = now + RETRY_DELAY
+                logger.exception(
+                    "Could not announce the winner of photo round %s", round_id
+                )
 
     async def _run_round(self, photo_round: Dict[str, Any], now: datetime) -> None:
         round_id = photo_round["id"]
@@ -314,6 +406,11 @@ class PotwLotwVotingCog(commands.Cog):
                 return
             photo_round = await self.model.get_round(round_id)
 
+        if photo_round["status"] == self.model.ROUND_PUBLIC_VOTING:
+            photo_round = await self._publish_finalists(photo_round, now)
+            if await self.service.close_public_voting(round_id, now):
+                self._unfinished.add(photo_round["category"])
+            return
         if photo_round["status"] != self.model.ROUND_STAFF_VOTING:
             return
         photo_round = await self._sync_staff_thread(photo_round, now)
@@ -836,6 +933,213 @@ class PotwLotwVotingCog(commands.Cog):
         except Exception:
             logger.exception("Could not announce the finalists of round %s", round_id)
         return "Finalists saved."
+
+
+    # ==================== PUBLIC VOTING ====================
+
+    async def _publish_finalists(
+        self, photo_round: Dict[str, Any], now: datetime
+    ) -> Dict[str, Any]:
+        """Post whatever is still missing in the public channel. Returns the round."""
+        round_id = photo_round["id"]
+        if round_id in self._published:
+            return photo_round
+        category = photo_round["category"]
+        finalists = await self.service.get_finalists(round_id)
+        channel = await get_channel(
+            self.bot,
+            photo_round["public_channel_id"]
+            or getattr(self.config, f"public_{category}_channel_id"),
+        )
+
+        message_id = photo_round["public_message_id"]
+        if not message_id:
+            message_id = await self._find_public_intro(
+                channel, _aware(photo_round["staff_voting_started_at"])
+            )
+            if message_id is None:
+                message_id = await self._post_public_intro(
+                    channel, category, len(finalists)
+                )
+            await self.model.set_public_message(round_id, channel.id, message_id)
+
+        posted = await self._read_vote_messages(channel, message_id)
+        missing = [
+            (number, entry)
+            for number, entry in enumerate(finalists, start=1)
+            if entry["id"] not in posted
+        ]
+        for number, entry in missing:
+            await self._post_finalist(channel, number, entry)
+        if missing:
+            await self.service.ensure_public_time(photo_round, now)
+        self._published.add(round_id)
+        return await self.model.get_round(round_id)
+
+    async def _find_public_intro(
+        self, channel: discord.abc.Messageable, after: datetime
+    ) -> Optional[int]:
+        """Find an announcement that was posted before a crash, but not saved."""
+        async for message in channel.history(
+            limit=PUBLIC_HISTORY_LIMIT, after=after, oldest_first=True
+        ):
+            if message.author.id == self.bot.user.id and message.content.startswith(
+                PUBLIC_INTRO
+            ):
+                return message.id
+        return None
+
+    async def _post_public_intro(
+        self, channel: discord.abc.Messageable, category: str, finalist_count: int
+    ) -> int:
+        role = discord.utils.get(channel.guild.roles, name=ENTERTAINMENT_ROLE_NAME)
+        message = await channel.send(
+            public_announcement(
+                category,
+                finalist_count,
+                role.mention if role else f"@{ENTERTAINMENT_ROLE_NAME}",
+            ),
+            allowed_mentions=discord.AllowedMentions(
+                everyone=False, users=False, roles=[role] if role else False
+            ),
+        )
+        return message.id
+
+    async def _post_finalist(
+        self, channel: discord.abc.Messageable, number: int, entry: Dict[str, Any]
+    ) -> None:
+        text = f"**Entry {number}** by <@{entry['discord_id']}>"
+        view = single_button_view(
+            PublicVoteButton(entry["id"], f"Vote for Entry {number}")
+        )
+        source = await self._fetch_source(entry)
+        if source is None:
+            await channel.send(
+                f"{text}\nThe member has deleted the original post.",
+                view=view,
+                allowed_mentions=NO_PINGS,
+            )
+            return
+        await send_entry(channel, source, text, channel.guild.filesize_limit, view)
+
+    async def _read_vote_messages(
+        self, channel: discord.abc.Messageable, intro_id: int
+    ) -> Dict[int, discord.Message]:
+        """Return the posted finalists by entry ID."""
+        messages: Dict[int, discord.Message] = {}
+        async for message in channel.history(
+            limit=PUBLIC_HISTORY_LIMIT,
+            after=discord.Object(int(intro_id)),
+            oldest_first=True,
+        ):
+            if message.author.id != self.bot.user.id:
+                continue
+            for row in message.components:
+                for item in getattr(row, "children", []):
+                    match = re.fullmatch(
+                        r"photo_public:([0-9]+)", getattr(item, "custom_id", None) or ""
+                    )
+                    if match:
+                        messages[int(match[1])] = message
+        return messages
+
+    async def vote_public(self, interaction: discord.Interaction, entry_id: int) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            entry = await self.model.get_entry(entry_id)
+            photo_round = await self.model.get_round(entry["round_id"])
+            result = await self.service.vote_public(
+                entry_id, interaction.user.id, utc_now()
+            )
+        except Exception:
+            logger.exception("Could not save a public photo vote")
+            await interaction.followup.send(UNAVAILABLE_MESSAGE, ephemeral=True)
+            return
+        if result.status is VoteStatus.CLOSED:
+            text = "Voting is closed."
+        else:
+            text = {
+                VoteStatus.ADDED: "✅ Vote saved. Press the button again to take it back.",
+                VoteStatus.CHANGED: "🔄 Your vote moved to this entry.",
+                VoteStatus.WITHDRAWN: "↩️ Vote taken back.",
+            }[result.status]
+            text += f"\nVoting closes {timestamp(photo_round['public_close_at'])}."
+        await interaction.followup.send(text, ephemeral=True)
+
+    # ==================== WINNER ====================
+
+    async def _announce_winner(self, photo_round: Dict[str, Any]) -> None:
+        """Announce the winner, then disable the buttons.
+
+        The buttons are disabled last, so an active button after a restart means
+        there is still something to do.
+        """
+        channel = await get_channel(self.bot, photo_round["public_channel_id"])
+        messages = await self._read_vote_messages(
+            channel, photo_round["public_message_id"]
+        )
+        active = {
+            entry_id: message
+            for entry_id, message in messages.items()
+            if not all(
+                item.disabled for row in message.components for item in row.children
+            )
+        }
+        if not active:
+            return
+
+        results = await self.service.get_results(photo_round)
+        if results.winner and not await self._is_winner_posted(channel, photo_round):
+            await channel.send(
+                self._winner_text(results, messages.get(results.winner["id"])),
+                allowed_mentions=discord.AllowedMentions(
+                    everyone=False,
+                    roles=False,
+                    users=[discord.Object(int(results.winner["discord_id"]))],
+                ),
+            )
+        for entry_id, message in active.items():
+            label = message.components[0].children[0].label
+            await message.edit(
+                view=single_button_view(
+                    PublicVoteButton(entry_id, label, disabled=True)
+                )
+            )
+
+    async def _is_winner_posted(
+        self, channel: discord.abc.Messageable, photo_round: Dict[str, Any]
+    ) -> bool:
+        closed_at = _aware(photo_round["closed_at"])
+        async for message in channel.history(
+            limit=PUBLIC_HISTORY_LIMIT,
+            after=closed_at - timedelta(minutes=1),
+            oldest_first=True,
+        ):
+            if message.author.id == self.bot.user.id and message.content.startswith(
+                winner_heading(photo_round["category"])
+            ):
+                return True
+        return False
+
+    def _winner_text(
+        self, results: RoundResults, winner_message: Optional[discord.Message]
+    ) -> str:
+        category = results.round["category"]
+        winner = results.winner
+        text = (
+            f"{winner_heading(category)}\n"
+            f"Congratulations <@{winner['discord_id']}>! Your {photo_word(category)} "
+            f"won this week's {category.upper()} with {count(winner['votes'], 'vote')}."
+            f"\nTopic: **{results.round['topic']}**"
+        )
+        if winner_message:
+            text += f"\n[See the winning {photo_word(category)}]"
+            text += f"({winner_message.jump_url})"
+        if len(results.finalists) > 1:
+            text += "\n\n**Results**\n" + self._describe_votes(results.finalists)
+            if results.finalists[0]["votes"] == results.finalists[1]["votes"]:
+                text += "\nThe votes were tied, so the earlier entry wins."
+        return text
 
 
 async def setup(bot: commands.Bot):

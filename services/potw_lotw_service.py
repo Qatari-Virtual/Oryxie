@@ -429,6 +429,14 @@ class PotwLotwService:
         )
         return StaffResult(StaffStatus.FINALISTS_CHOSEN, finalists)
 
+    async def ensure_public_time(
+        self, photo_round: Dict[str, Any], now: datetime
+    ) -> None:
+        """Give members enough time to vote if the finalists are only posted now."""
+        close_at = utc_naive(now) + MIN_PUBLIC_VOTING
+        if close_at > photo_round["public_close_at"]:
+            await self.model.set_public_close(photo_round["id"], close_at)
+
     # ==================== VOTES ====================
 
     async def vote_staff(self, entry_id: int, voter_id: int, now: datetime) -> VoteResult:
@@ -506,11 +514,15 @@ class PotwLotwService:
             await self.model.close_round(round_id, utc_naive(now), winner_id)
             return await self.get_results(await self.model.get_round(round_id))
 
+    async def get_finalists(self, round_id: int) -> List[Dict[str, Any]]:
+        """Finalists with their public votes, oldest first."""
+        entries = await self.model.get_entries_with_votes(
+            round_id, self.model.STAGE_PUBLIC
+        )
+        return [entry for entry in entries if entry["is_finalist"]]
+
     async def get_results(self, photo_round: Dict[str, Any]) -> RoundResults:
         """Finalists with public votes, best first. The earlier entry wins a tie."""
-        entries = await self.model.get_entries_with_votes(
-            photo_round["id"], self.model.STAGE_PUBLIC
-        )
-        finalists = rank_entries([entry for entry in entries if entry["is_finalist"]])
+        finalists = rank_entries(await self.get_finalists(photo_round["id"]))
         winner = next((entry for entry in finalists if entry["is_winner"]), None)
         return RoundResults(photo_round, finalists, winner)

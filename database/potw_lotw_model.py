@@ -158,6 +158,15 @@ class PotwLotwModel:
             (int(channel_id), int(message_id), round_id),
         )
 
+    async def set_public_close(self, round_id: int, public_close_at: datetime) -> None:
+        await self.db.execute_or_raise(
+            """
+            UPDATE potw_lotw_rounds SET public_close_at = %s
+            WHERE id = %s AND status = %s
+            """,
+            (public_close_at, round_id, self.ROUND_PUBLIC_VOTING),
+        )
+
     async def start_public_voting(
         self, round_id: int, finalist_ids: Sequence[int], public_close_at: datetime
     ) -> bool:
