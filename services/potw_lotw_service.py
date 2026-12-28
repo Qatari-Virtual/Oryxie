@@ -5,7 +5,8 @@ A round moves through these stages, and every stage is saved in the database:
     collecting -> staff_voting -> public_voting -> closed
 
 With 3 or fewer entries there is nothing to vote on, so the staff stage is only a
-short wait in which staff can remove an entry that breaks the rules.
+short wait in which staff can remove an entry that breaks the rules. A single entry
+then wins without public voting.
 """
 
 from __future__ import annotations
@@ -40,6 +41,9 @@ class PotwLotwConfig:
     public_potw_channel_id: int
     public_lotw_channel_id: int
     staff_ping_role_id: int
+    winner_potw_role_id: int
+    winner_lotw_role_id: int
+    winner_multiplier_code: str
     minimum_staff_role: str
     submissions_close_utc: Dict[str, str]
     public_voting_close_utc: Dict[str, str]
@@ -178,6 +182,7 @@ class PotwLotwService:
             config.submissions_close_utc
         )
         self._public_close = WeeklySchedule.from_config(config.public_voting_close_utc)
+        self._announce = WeeklySchedule.from_config(config.announce_utc)
         # Covers every change, so rapid clicks can't pass a limit and nothing is
         # accepted while a round moves to its next stage.
         self._lock = asyncio.Lock()
@@ -335,6 +340,42 @@ class PotwLotwService:
                 entry_id,
             )
 
+    async def get_member_entry(
+        self, round_id: int, discord_id: int
+    ) -> Optional[Dict[str, Any]]:
+        """The member's entry that counts in this round, if any."""
+        return next(
+            (
+                entry
+                for entry in await self.get_staff_entries(round_id)
+                if int(entry["discord_id"]) == int(discord_id)
+            ),
+            None,
+        )
+
+    async def withdraw_entry(self, entry_id: int, discord_id: int) -> bool:
+        """Take back a member's own entry so they can enter another post.
+
+        Returns False if it isn't their current entry or entries have closed.
+        """
+        async with self._lock:
+            entry = await self.model.get_entry(entry_id)
+            if not entry or int(entry["discord_id"]) != int(discord_id):
+                return False
+            photo_round = await self.model.get_round(entry["round_id"])
+            if photo_round["status"] != self.model.ROUND_COLLECTING:
+                return False
+            return await self.model.change_entry_status(
+                entry_id, self.model.ENTRY_ACTIVE, self.model.ENTRY_REMOVED
+            )
+
+    async def is_entered(self, message_id: int) -> bool:
+        """Whether this post counts as an entry in any round."""
+        return any(
+            entry["status"] == self.model.ENTRY_ACTIVE
+            for entry in await self.model.get_entries_for_message(message_id)
+        )
+
     async def remove_entry(self, entry_id: int, now: datetime) -> bool:
         """Remove an entry that breaks the rules, before public voting starts.
 
@@ -450,10 +491,13 @@ class PotwLotwService:
         finalists: List[Dict[str, Any]],
         now: datetime,
     ) -> StaffResult:
-        close_at = max(
-            self._public_close.next(photo_round["submissions_close_at"]),
-            now + MIN_PUBLIC_VOTING,
-        )
+        if len(finalists) == 1:
+            close_at = now  # Nothing to vote on, so the only entry wins.
+        else:
+            close_at = max(
+                self._public_close.next(photo_round["submissions_close_at"]),
+                now + MIN_PUBLIC_VOTING,
+            )
         await self.model.start_public_voting(
             photo_round["id"], [entry["id"] for entry in finalists], close_at
         )
@@ -550,6 +594,10 @@ class PotwLotwService:
             round_id, self.model.STAGE_PUBLIC
         )
         return [entry for entry in entries if entry["is_finalist"]]
+
+    def next_topic_at(self, photo_round: Dict[str, Any]) -> datetime:
+        """When the topic after a closed round is announced."""
+        return self._announce.next(photo_round["closed_at"])
 
     async def get_results(self, photo_round: Dict[str, Any]) -> RoundResults:
         """Finalists with public votes, best first. The earlier entry wins a tie."""

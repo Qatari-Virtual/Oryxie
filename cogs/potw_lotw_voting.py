@@ -50,6 +50,13 @@ THREAD_ARCHIVE_MINUTES = 4320
 STAFF_INTRO = "📋 **Staff check**"
 ENTERTAINMENT_ROLE_NAME = "Entertainment"
 PUBLIC_INTRO = "Time To Vote!"
+WINNER_INTRO = "🏆 **Winner!**"
+# Used if the winner role is missing. Otherwise the role itself is shown.
+WINNER_TITLES = {"potw": "Champion Spotter", "lotw": "Smooth Operator"}
+WINNER_PRAISE = {
+    "potw": "for winning this week's POTW. Very, very nice shot.",
+    "lotw": "for winning this LOTW. Nice landing.",
+}
 
 LINK_PATTERN = re.compile(r"https?://\S+")
 NO_PINGS = discord.AllowedMentions.none()
@@ -89,10 +96,6 @@ def public_announcement(category: str, finalist_count: int, role: str) -> str:
         f"You can vote by clicking the button for the {word} you like.\n\n"
         f"📢 : Each member can only vote on ONE {word}."
     )
-
-
-def winner_heading(category: str) -> str:
-    return f"🏆 **{category.upper()} Winner**"
 
 
 def find_media(message: discord.Message) -> Optional[discord.Attachment]:
@@ -288,6 +291,44 @@ class RemoveView(discord.ui.View):
         )
 
 
+class DuplicateView(discord.ui.View):
+    """Lets a member choose which of their two posts to keep. Only they can see it."""
+
+    def __init__(
+        self,
+        cog: "PotwLotwVotingCog",
+        category: str,
+        previous: Dict[str, Any],
+        prompt: discord.Message,
+    ):
+        super().__init__(timeout=CONFIRM_TIMEOUT_SECONDS)
+        self.cog = cog
+        self.category = category
+        self.previous = previous
+        self.prompt = prompt
+        self.delete_previous.label = f"Delete Previous {category.upper()} Post"
+
+    @discord.ui.button(style=discord.ButtonStyle.danger)
+    async def delete_previous(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        await interaction.response.edit_message(content="Replacing…", view=None)
+        text = await self.cog.replace_entry(
+            interaction, self.category, self.previous, self.prompt
+        )
+        await interaction.edit_original_response(content=text)
+
+    @discord.ui.button(label="Delete This Post", style=discord.ButtonStyle.danger)
+    async def delete_this(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        await interaction.response.edit_message(content="Deleting…", view=None)
+        problem = await self.cog.delete_new_post(interaction)
+        # Without a problem, this message is gone together with the post.
+        if problem:
+            await interaction.edit_original_response(content=problem)
+
+
 class PickSelect(discord.ui.Select):
     def __init__(
         self,
@@ -388,7 +429,7 @@ class PotwLotwVotingCog(commands.Cog):
             if now < self._retry_at.get(round_id, now):
                 continue
             try:
-                if photo_round and photo_round["public_message_id"]:
+                if photo_round:
                     await self._announce_winner(photo_round)
                 self._unfinished.discard(category)
             except Exception:
@@ -407,7 +448,9 @@ class PotwLotwVotingCog(commands.Cog):
             photo_round = await self.model.get_round(round_id)
 
         if photo_round["status"] == self.model.ROUND_PUBLIC_VOTING:
-            photo_round = await self._publish_finalists(photo_round, now)
+            # A single entry wins right away, so there is nothing to vote on.
+            if len(await self.service.get_finalists(round_id)) > 1:
+                photo_round = await self._publish_finalists(photo_round, now)
             if await self.service.close_public_voting(round_id, now):
                 self._unfinished.add(photo_round["category"])
             return
@@ -522,34 +565,60 @@ class PotwLotwVotingCog(commands.Cog):
             )
             return
         await interaction.response.defer()
+        previous = None
         try:
-            source = await thread.fetch_message(thread.id)
-            if not has_entry_content(source):
-                await interaction.followup.send(
-                    "I can't find a photo, video or link in the first message of this "
-                    "post. Please make a new post that includes it.",
-                    ephemeral=True,
-                )
+            result, problem = await self._enter_thread(thread, category)
+            if problem is None:
+                content, view = self._entered_message(result)
+                await interaction.edit_original_response(content=content, view=view)
                 return
-            result = await self.service.add_entry(
-                category, thread.owner_id, thread.id, source.id, source.created_at
-            )
-            if result.status in (EntryStatus.ADDED, EntryStatus.ALREADY_ENTERED):
-                await interaction.edit_original_response(
-                    content=(
-                        f"✅ Entered in this week's **{result.round['category'].upper()}"
-                        f"**. The topic is **{result.round['topic']}**."
-                    ),
-                    view=staff_view(StaffButton("remove", result.entry_id)),
+            if result and result.status is EntryStatus.DUPLICATE:
+                previous = await self.service.get_member_entry(
+                    result.round["id"], thread.owner_id
                 )
-                return
-            text = self._entry_problem(result, category.upper())
-        except discord.NotFound:
-            text = "I can't find the first message of this post. Please make a new post."
         except Exception:
             logger.exception("Could not enter a photo post")
-            text = UNAVAILABLE_MESSAGE
-        await interaction.followup.send(text, ephemeral=True)
+            problem = UNAVAILABLE_MESSAGE
+        if previous is None:
+            await interaction.followup.send(problem, ephemeral=True)
+            return
+        await interaction.followup.send(
+            f"{problem}\nYour earlier post: <#{previous['source_channel_id']}>\n\n"
+            "You can delete the earlier post and enter this one instead, or delete this "
+            "one. A deleted post can't be restored.",
+            view=DuplicateView(self, category, previous, interaction.message),
+            ephemeral=True,
+        )
+
+    async def _enter_thread(
+        self, thread: discord.Thread, category: str
+    ) -> Tuple[Optional[EntryResult], Optional[str]]:
+        """Enter a post. The text says why it wasn't entered, or is None if it was."""
+        try:
+            source = await thread.fetch_message(thread.id)
+        except discord.NotFound:
+            return None, (
+                "I can't find the first message of this post. Please make a new post."
+            )
+        if not has_entry_content(source):
+            return None, (
+                "I can't find a photo, video or link in the first message of this "
+                "post. Please make a new post that includes it."
+            )
+        result = await self.service.add_entry(
+            category, thread.owner_id, thread.id, source.id, source.created_at
+        )
+        if result.status in (EntryStatus.ADDED, EntryStatus.ALREADY_ENTERED):
+            return result, None
+        return result, self._entry_problem(result, category.upper())
+
+    @staticmethod
+    def _entered_message(result: EntryResult) -> Tuple[str, discord.ui.View]:
+        return (
+            f"✅ Entered in this week's **{result.round['category'].upper()}"
+            f"**. The topic is **{result.round['topic']}**.",
+            staff_view(StaffButton("remove", result.entry_id)),
+        )
 
     @staticmethod
     def _entry_problem(result: EntryResult, kind: str) -> str:
@@ -561,6 +630,73 @@ class PotwLotwVotingCog(commands.Cog):
         if result.status is EntryStatus.REMOVED:
             return f"Staff removed this post from {kind}. You can make a new post."
         return f"{kind} isn't taking this post. Entries may have closed."
+
+    async def replace_entry(
+        self,
+        interaction: discord.Interaction,
+        category: str,
+        previous: Dict[str, Any],
+        prompt: discord.Message,
+    ) -> str:
+        """Delete the member's earlier post, enter this one, and return the reply."""
+        thread, member_id = interaction.channel, interaction.user.id
+        try:
+            # Check this post first, so nobody loses their entry for an unusable one.
+            if await self.service.is_entered(thread.id):
+                return "This post is already entered, so I didn't change anything."
+            if not has_entry_content(await thread.fetch_message(thread.id)):
+                return "I can't find a photo, video or link in this post."
+            if not await self.service.withdraw_entry(previous["id"], member_id):
+                return (
+                    "Your earlier entry can't be replaced any more. It was already "
+                    "removed, or entries have closed."
+                )
+            result, problem = await self._enter_thread(thread, category)
+            if problem is None:
+                content, view = self._entered_message(result)
+                await prompt.edit(content=content, view=view, allowed_mentions=NO_PINGS)
+        except Exception:
+            logger.exception("Could not replace photo entry %s", previous["id"])
+            return (
+                "Something went wrong. Please press the "
+                f"{category.upper()} button on this post again."
+            )
+        if problem:
+            return problem
+        if await self._delete_post(previous["source_channel_id"], member_id):
+            return "✅ Your earlier post was deleted, and this one is entered instead."
+        return (
+            "✅ This post is entered instead of your earlier one. I couldn't delete the "
+            "earlier post, so please delete it yourself."
+        )
+
+    async def delete_new_post(self, interaction: discord.Interaction) -> Optional[str]:
+        """Delete the post this was pressed in. Returns why not, or None if deleted."""
+        try:
+            # It may have been entered after the buttons were shown.
+            if await self.service.is_entered(interaction.channel.id):
+                return "This post is entered now, so I didn't delete it."
+        except Exception:
+            logger.exception("Could not check a photo post before deleting it")
+            return UNAVAILABLE_MESSAGE
+        if await self._delete_post(interaction.channel.id, interaction.user.id):
+            return None
+        return "I couldn't delete this post, so please delete it yourself."
+
+    async def _delete_post(self, thread_id: int, member_id: int) -> bool:
+        """Delete a member's own forum post. Returns whether it is gone."""
+        try:
+            thread = await get_channel(self.bot, thread_id)
+            if not self._is_photo_post(thread) or thread.owner_id != member_id:
+                logger.error("Refused to delete %s: not this member's post", thread_id)
+                return False
+            await thread.delete()
+        except discord.NotFound:
+            pass  # The member already deleted it.
+        except Exception:
+            logger.exception("Could not delete photo post %s", thread_id)
+            return False
+        return True
 
     # ==================== REMOVING ENTRIES ====================
 
@@ -769,8 +905,13 @@ class PotwLotwVotingCog(commands.Cog):
                 f"Please vote for {limit} of these {entry_count} {kind} entries. Choose "
                 f"only {limit}. Press an entry again to take your vote back.\n"
             )
+        elif entry_count == 1:
+            text += f"This is the only {kind} entry, so it wins without any voting.\n"
         else:
-            text += f"{kind} entries: {entry_count}. No staff vote is needed.\n"
+            text += (
+                f"{kind} entries: {entry_count}. The Top {limit} go to the public vote, "
+                "so all of them go through and no staff vote is needed.\n"
+            )
         text += (
             f"{self.config.minimum_staff_role}s and above can remove entries that break "
             "the rules."
@@ -808,10 +949,11 @@ class PotwLotwVotingCog(commands.Cog):
         self, photo_round: Dict[str, Any], result: StaffResult
     ) -> None:
         thread = await get_channel(self.bot, photo_round["staff_thread_id"])
-        await thread.send(
-            "✅ **Finalists chosen**\n" + self._describe_votes(result.entries),
-            allowed_mentions=NO_PINGS,
-        )
+        if len(result.entries) == 1:
+            text = f"✅ <@{result.entries[0]['discord_id']}> wins with the only entry."
+        else:
+            text = "✅ **Finalists chosen**\n" + self._describe_votes(result.entries)
+        await thread.send(text, allowed_mentions=NO_PINGS)
 
     async def _report_no_entries(self, photo_round: Dict[str, Any]) -> None:
         kind = photo_round["category"].upper()
@@ -1069,34 +1211,46 @@ class PotwLotwVotingCog(commands.Cog):
     # ==================== WINNER ====================
 
     async def _announce_winner(self, photo_round: Dict[str, Any]) -> None:
-        """Announce the winner, then disable the buttons.
+        """Announce the winner, then mark the round as finished.
 
-        The buttons are disabled last, so an active button after a restart means
-        there is still something to do.
+        The mark is made last, so without it there is still something to do after a
+        restart. It is the disabled buttons, or the saved message if there was only one
+        entry and so no public voting.
         """
-        channel = await get_channel(self.bot, photo_round["public_channel_id"])
+        results = await self.service.get_results(photo_round)
+        channel = await get_channel(
+            self.bot,
+            photo_round["public_channel_id"]
+            or getattr(self.config, f"public_{photo_round['category']}_channel_id"),
+        )
+        if not photo_round["public_message_id"]:
+            if results.winner:
+                source = await self._fetch_source(results.winner)
+                message_id = await self._post_winner(channel, results, source)
+                await self.model.set_public_message(
+                    photo_round["id"], channel.id, message_id
+                )
+            return
+
         messages = await self._read_vote_messages(
             channel, photo_round["public_message_id"]
         )
+        # The next round's buttons may be in the channel too. Leave those alone.
+        finalist_ids = {entry["id"] for entry in results.finalists}
         active = {
             entry_id: message
             for entry_id, message in messages.items()
-            if not all(
+            if entry_id in finalist_ids
+            and not all(
                 item.disabled for row in message.components for item in row.children
             )
         }
         if not active:
             return
 
-        results = await self.service.get_results(photo_round)
-        if results.winner and not await self._is_winner_posted(channel, photo_round):
-            await channel.send(
-                self._winner_text(results, messages.get(results.winner["id"])),
-                allowed_mentions=discord.AllowedMentions(
-                    everyone=False,
-                    roles=False,
-                    users=[discord.Object(int(results.winner["discord_id"]))],
-                ),
+        if results.winner:
+            await self._post_winner(
+                channel, results, messages.get(results.winner["id"])
             )
         for entry_id, message in active.items():
             label = message.components[0].children[0].label
@@ -1106,40 +1260,95 @@ class PotwLotwVotingCog(commands.Cog):
                 )
             )
 
-    async def _is_winner_posted(
+    async def _post_winner(
+        self,
+        channel: discord.abc.Messageable,
+        results: RoundResults,
+        winning_message: Optional[discord.Message],
+    ) -> int:
+        """Post the winner unless that was already done, and move the role to them."""
+        category = results.round["category"]
+        winner_id = int(results.winner["discord_id"])
+        role_id = getattr(self.config, f"winner_{category}_role_id")
+        role = channel.guild.get_role(role_id)
+        message_id = await self._find_winner_post(channel, results.round)
+        if message_id is None:
+            message = await channel.send(
+                self._winner_text(results, winning_message, role),
+                allowed_mentions=discord.AllowedMentions(
+                    everyone=False, roles=False, users=[discord.Object(winner_id)]
+                ),
+            )
+            message_id = message.id
+        if role is None:
+            logger.error("The %s winner role %s doesn't exist", category, role_id)
+        else:
+            await self._move_winner_role(channel.guild, role, winner_id)
+        return message_id
+
+    async def _move_winner_role(
+        self, guild: discord.Guild, role: discord.Role, winner_id: int
+    ) -> None:
+        """Give the role to the winner only. A problem never blocks the results."""
+        reason = "Weekly photo winner"
+        try:
+            winner = guild.get_member(winner_id) or await guild.fetch_member(winner_id)
+            if role not in winner.roles:
+                await winner.add_roles(role, reason=reason)
+        except discord.HTTPException:
+            logger.exception("Could not give %s the role %s", winner_id, role.name)
+        for member in list(role.members):
+            if member.id == winner_id:
+                continue
+            try:
+                await member.remove_roles(role, reason=reason)
+            except discord.HTTPException:
+                logger.exception("Could not take %s from %s", role.name, member.id)
+
+    async def _find_winner_post(
         self, channel: discord.abc.Messageable, photo_round: Dict[str, Any]
-    ) -> bool:
+    ) -> Optional[int]:
+        """Find a winner post from before a restart."""
         closed_at = _aware(photo_round["closed_at"])
         async for message in channel.history(
             limit=PUBLIC_HISTORY_LIMIT,
             after=closed_at - timedelta(minutes=1),
             oldest_first=True,
         ):
-            if message.author.id == self.bot.user.id and message.content.startswith(
-                winner_heading(photo_round["category"])
+            if (
+                message.author.id == self.bot.user.id
+                and message.content.startswith(WINNER_INTRO)
+                and photo_round["category"].upper() in message.content
             ):
-                return True
-        return False
+                return message.id
+        return None
 
     def _winner_text(
-        self, results: RoundResults, winner_message: Optional[discord.Message]
+        self,
+        results: RoundResults,
+        winning_message: Optional[discord.Message],
+        role: Optional[discord.Role],
     ) -> str:
         category = results.round["category"]
-        winner = results.winner
+        title = role.mention if role else f"**{WINNER_TITLES[category]}**"
         text = (
-            f"{winner_heading(category)}\n"
-            f"Congratulations <@{winner['discord_id']}>! Your {photo_word(category)} "
-            f"won this week's {category.upper()} with {count(winner['votes'], 'vote')}."
-            f"\nTopic: **{results.round['topic']}**"
+            f"{WINNER_INTRO}\n\n"
+            f"Congratulations <@{results.winner['discord_id']}>\n\n"
+            f"You have been crowned {title} {WINNER_PRAISE[category]}\n\n"
+            "We have deposited 5 hours into your account, in addition to a x3 "
+            "multiplier to use on your next flight!\n\n"
+            "Keep up the great work!\n\n"
+            f"The code to use is **{self.config.winner_multiplier_code}**"
         )
-        if winner_message:
-            text += f"\n[See the winning {photo_word(category)}]"
-            text += f"({winner_message.jump_url})"
+        if winning_message:
+            text += f"\n\n[See the winning {photo_word(category)}]"
+            text += f"({winning_message.jump_url})"
         if len(results.finalists) > 1:
             text += "\n\n**Results**\n" + self._describe_votes(results.finalists)
             if results.finalists[0]["votes"] == results.finalists[1]["votes"]:
                 text += "\nThe votes were tied, so the earlier entry wins."
-        return text
+        next_topic = timestamp(self.service.next_topic_at(results.round))
+        return f"{text}\n\nNew topic will be announced {next_topic}"
 
 
 async def setup(bot: commands.Bot):
