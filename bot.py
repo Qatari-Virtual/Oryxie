@@ -22,6 +22,7 @@ from database.va_data_model import RankModel, AircraftModel, MultiplierModel
 from api.manager import InfiniteFlightAPIManager
 from api.crewcenter_manager import CrewCenterAPIManager
 from api.if_live_manager import IFLiveManager
+from api.google_sheets_topics import GoogleSheetsTopicsClient
 from api.oryxgate_manager import OryxGateManager
 from database.if_live_tokens_model import IFLiveTokensModel
 from database.stopped_flight_model import StoppedFlightModel
@@ -30,6 +31,8 @@ from database.checkride_model import CheckrideModel
 from database.christmas_model import ChristmasModel
 from database.events_model import EventsModel
 from database.featured_routes_model import FeaturedRoutesModel
+from database.riddles_model import RiddlesModel
+from database.potw_lotw_model import PotwLotwModel
 try:
     from services.ai_service import AIService
 except ImportError:
@@ -46,6 +49,9 @@ from services.fleet_service import FleetService
 from services.boarding_pass_service import BoardingPassService
 from services.christmas_service import ChristmasService
 from services.events.event_service import EventsService
+from services.riddle_service import RiddleConfig, RiddleService
+from services.photo_topics_service import PhotoTopicsService
+from services.potw_lotw_service import PotwLotwConfig, PotwLotwService
 
 load_dotenv()
 
@@ -76,6 +82,8 @@ class MyBot(commands.Bot):
         self.events_model: EventsModel = None
         self.events_service: EventsService = None
         self.featured_routes_model: FeaturedRoutesModel = None
+        self.riddles_model: RiddlesModel = None
+        self.potw_lotw_model: PotwLotwModel = None
         self.flightdata: FlightData = None
         # VA Data Models
         self.rank_model: RankModel = None
@@ -102,6 +110,9 @@ class MyBot(commands.Bot):
         self.fleet_service: FleetService = None
         self.boarding_pass_service: BoardingPassService = None
         self.christmas_service: ChristmasService = None
+        self.riddle_service: RiddleService = None
+        self.potw_lotw_service: PotwLotwService = None
+        self.photo_topics_service: PhotoTopicsService = None
 
     async def setup_hook(self):
         """
@@ -128,6 +139,8 @@ class MyBot(commands.Bot):
         self.christmas_model = ChristmasModel(self.db_manager)
         self.events_model = EventsModel(self.db_manager)
         self.events_service = EventsService(self, self.events_model)
+        self.riddles_model = RiddlesModel(self.db_manager)
+        self.potw_lotw_model = PotwLotwModel(self.db_manager)
         
         # Initialize VA Data Models
         self.rank_model = RankModel(self.db_manager)
@@ -149,6 +162,24 @@ class MyBot(commands.Bot):
         self.fleet_service = FleetService(self)
         self.boarding_pass_service = BoardingPassService()
         self.christmas_service = ChristmasService(self)
+        try:
+            self.riddle_service = RiddleService(self.riddles_model, RiddleConfig.load())
+        except Exception as e:
+            logging.warning("Riddle settings could not be loaded; riddles disabled: %s", e)
+        try:
+            photo_config = PotwLotwConfig.load()
+            self.potw_lotw_service = PotwLotwService(self.potw_lotw_model, photo_config)
+            self.photo_topics_service = PhotoTopicsService(
+                GoogleSheetsTopicsClient(
+                    photo_config.topics_sheet_id,
+                    os.getenv("EVENTS_GOOGLE_SERVICE_ACCOUNT_FILE", ""),
+                ),
+                photo_config,
+            )
+        except Exception as e:
+            logging.warning(
+                "POTW/LOTW settings could not be loaded; photo voting disabled: %s", e
+            )
         self.auto_pirep_service = None  # Lazy loaded in cog
         print("DatabaseManager, FlightData, and Services instances created.")
         
@@ -253,6 +284,10 @@ class MyBot(commands.Bot):
             "cogs.takeoff_window_monitor",
             "cogs.api_access_reminder",
             "cogs.potw_lotw_message",
+            "cogs.potw_lotw_voting",
+            "cogs.potw_lotw_topics",
+            "cogs.riddles_cog",
+            "cogs.riddle_shop_cog",
             "cogs.activity_check",
             "cogs.checkride_tracker",
             "cogs.christmas_operations",

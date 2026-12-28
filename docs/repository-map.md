@@ -136,6 +136,8 @@ Async MySQL database communication via `aiomysql`.
   - `Owd_route_model.py`: One-Way / World Discovery routes.
   - `featured_routes_model.py`: Reads scheduled Feature Routes from the `featured_routes` table in the main MySQL database.
   - `christmas_model.py`: Christmas Operations 2026 dispatch legs (`christmas_dispatches`).
+  - `riddles_model.py`: Weekly riddles, answers, riddle points and Riddle Shop purchases.
+  - `potw_lotw_model.py`: Weekly POTW/LOTW rounds, entries and votes.
   - `flight_data.py`: CSV/JSON loader for processed airports, runways, and airframes.
   - `flight_board_model.py`: State tracking for active Discord flight board messages.
   - `stopped_flight_model.py`: Stopped-flight incidents (`if_stopped_flight_incidents`), recovery DM events (`if_stopped_flight_dm_events`), aircraft status text (`if_aircraft_status_logs`), and route-availability flags (`if_aircraft_route_availability`).
