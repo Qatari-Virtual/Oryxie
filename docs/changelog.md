@@ -4,6 +4,13 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-29 — Saved Items for Event Announcements
+
+- `EventsModel` can now save scheduled announcements, the number of hosts per event and extra-event requests (`get_saved_item`, `find_saved_items`, `create_saved_item`, `change_saved_item`). No command uses them yet.
+- They share the table `events_blank_schedule_reminders`, so no database changes are needed. The keys start with `A`, `H` or `L`, and the data is JSON in `last_error`.
+
+---
+
 ## 2026-12-29 — Event Claim Checks
 
 - Fixed `EventsService` logging a full error every 5 minutes for claims that were already announced. A post by the bot with the right claim ID now counts as delivered, even if its text has changed since.

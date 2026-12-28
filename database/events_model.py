@@ -1,4 +1,7 @@
+import hashlib
+import json
 import uuid
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, Iterable, List, Optional
 
@@ -9,6 +12,29 @@ from .manager import DatabaseManager
 
 class EventsSchemaValidationError(RuntimeError):
     """Raised when the Events subsystem's manually managed schema is incomplete."""
+
+
+# The kinds of saved items. Each is the first letter of its key in week_id, while the
+# keys of the empty-sheet reminders start with a year.
+SCHEDULED_ANNOUNCEMENT = "A"
+HOST_LIMIT = "H"
+EXTRA_EVENT_REQUEST = "L"
+_SAVED_ITEM_KINDS = (SCHEDULED_ANNOUNCEMENT, HOST_LIMIT, EXTRA_EVENT_REQUEST)
+
+
+@dataclass(frozen=True)
+class SavedItem:
+    """Data of one event, or of one member and event, as it was last read."""
+
+    key: str
+    kind: str
+    week_id: str
+    event_id: str
+    member_id: Optional[int]
+    status: str
+    data: Dict
+    version: str
+    has_lock: bool = False
 
 
 class EventsModel:
@@ -244,6 +270,148 @@ class EventsModel:
             WHERE status = 'sending'
             """
         )
+
+    # Saved items: scheduled announcements, host limits and extra-event requests.
+    # They share the table of the empty-sheet reminders, so no new table is needed:
+    #   week_id      the key: the kind and 9 characters of a hash
+    #   last_error   the data as JSON, although the name of the column doesn't fit
+    #   lease_token  the version, which is new after every change
+    #   lease_until  until when the item is locked
+
+    async def get_saved_item(
+        self,
+        kind: str,
+        week_id: str,
+        event_id: str,
+        member_id: Optional[int] = None,
+    ) -> Optional[SavedItem]:
+        key = _saved_item_key(kind, week_id, event_id, member_id)
+        item = await self._read_saved_item(key)
+        if item and (item.week_id, item.event_id, item.member_id) != (
+            week_id,
+            event_id,
+            member_id,
+        ):
+            raise RuntimeError(
+                f"Saved item {key} belongs to another event or member."
+            )
+        return item
+
+    async def find_saved_items(
+        self, kind: str, statuses: Iterable[str]
+    ) -> List[SavedItem]:
+        """All items of a kind with one of these statuses, the oldest first."""
+        _check_saved_item_kind(kind)
+        statuses = tuple(statuses)
+        if not statuses:
+            return []
+        placeholders = ", ".join(["%s"] * len(statuses))
+        rows = await self.db.fetch_all_or_raise(
+            f"""
+            SELECT week_id, status, lease_token, last_error
+            FROM events_blank_schedule_reminders
+            WHERE week_id LIKE %s AND status IN ({placeholders})
+            ORDER BY created_at, week_id
+            """,
+            (f"{kind}%", *statuses),
+        )
+        return [_saved_item(row) for row in rows]
+
+    async def create_saved_item(
+        self,
+        kind: str,
+        week_id: str,
+        week_start: date,
+        event_id: str,
+        status: str,
+        data: Dict,
+        member_id: Optional[int] = None,
+    ) -> Optional[SavedItem]:
+        """Save a new item. Returns None if there already is one."""
+        key = _saved_item_key(kind, week_id, event_id, member_id)
+        _check_saved_item_status(status)
+        item = SavedItem(
+            key, kind, week_id, event_id, member_id, status, data, uuid.uuid4().hex
+        )
+        # Not INSERT IGNORE, because that also hides values that don't fit.
+        created = await self.db.execute_or_raise(
+            """
+            INSERT INTO events_blank_schedule_reminders (
+                week_id, week_start, status, lease_token, last_error
+            ) VALUES (%s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE week_id = VALUES(week_id)
+            """,
+            (key, week_start, status, item.version, _saved_item_json(item)),
+        )
+        if created == 1 or await self._saved_item_has_version(item):
+            return item
+        return None
+
+    async def change_saved_item(
+        self,
+        item: SavedItem,
+        status: str,
+        data: Dict,
+        now: datetime,
+        *,
+        lock_for: Optional[timedelta] = None,
+    ) -> Optional[SavedItem]:
+        """Change an item only if nobody else changed or locked it since it was read.
+
+        Returns the new item, or None if someone else was first. With ``lock_for``,
+        only the returned item can make changes until that time has passed. The next
+        change without it also removes the lock.
+        """
+        _check_saved_item_status(status)
+        changed_item = replace(
+            item,
+            status=status,
+            data=data,
+            version=uuid.uuid4().hex,
+            has_lock=lock_for is not None,
+        )
+        changed = await self.db.execute_or_raise(
+            """
+            UPDATE events_blank_schedule_reminders
+            SET status = %s, last_error = %s, lease_token = %s, lease_until = %s
+            WHERE week_id = %s AND status = %s AND lease_token = %s
+              AND (%s = 1 OR lease_until IS NULL OR lease_until <= %s)
+            """,
+            (
+                status,
+                _saved_item_json(changed_item),
+                changed_item.version,
+                _db_datetime(now + lock_for) if lock_for is not None else None,
+                item.key,
+                item.status,
+                item.version,
+                int(item.has_lock),
+                _db_datetime(now),
+            ),
+        )
+        if changed == 1 or await self._saved_item_has_version(changed_item):
+            return changed_item
+        return None
+
+    async def _read_saved_item(self, key: str) -> Optional[SavedItem]:
+        row = await self.db.fetch_one_or_raise(
+            """
+            SELECT week_id, status, lease_token, last_error
+            FROM events_blank_schedule_reminders
+            WHERE week_id = %s
+            """,
+            (key,),
+        )
+        return _saved_item(row) if row else None
+
+    async def _saved_item_has_version(self, item: SavedItem) -> bool:
+        """Whether a write worked after all.
+
+        After a lost connection the query runs twice, and the second run finds
+        nothing left to change.
+        """
+        saved = await self._read_saved_item(item.key)
+        return saved is not None and saved.version == item.version
 
     async def recover_interrupted_activity_notifications(self) -> int:
         unknown_dm_count = await self.db.execute_or_raise(
@@ -1908,6 +2076,52 @@ class EventsModel:
             (week_id,),
         )
         return int((row or {}).get("count") or 0)
+
+
+def _check_saved_item_kind(kind: str) -> None:
+    if kind not in _SAVED_ITEM_KINDS:
+        raise ValueError(f"Unknown kind of saved item: {kind!r}.")
+
+
+def _check_saved_item_status(status: str) -> None:
+    # recover_interrupted_blank_schedule_reminders changes "sending" on every start.
+    if not status or len(status) > 16 or status == "sending":
+        raise ValueError(f"A saved item can't have the status {status!r}.")
+
+
+def _saved_item_key(
+    kind: str, week_id: str, event_id: str, member_id: Optional[int]
+) -> str:
+    """A key that fits in the 10 characters of week_id."""
+    _check_saved_item_kind(kind)
+    identity = f"{week_id}|{event_id}|{member_id or ''}"
+    return kind + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:9]
+
+
+def _saved_item_json(item: SavedItem) -> str:
+    return json.dumps(
+        {
+            "week_id": item.week_id,
+            "event_id": item.event_id,
+            "member_id": item.member_id,
+            "data": item.data,
+        },
+        ensure_ascii=False,
+    )
+
+
+def _saved_item(row: Dict) -> SavedItem:
+    saved = json.loads(row["last_error"])
+    return SavedItem(
+        key=row["week_id"],
+        kind=row["week_id"][0],
+        week_id=saved["week_id"],
+        event_id=saved["event_id"],
+        member_id=saved["member_id"],
+        status=row["status"],
+        data=saved["data"],
+        version=row["lease_token"],
+    )
 
 
 def _db_datetime(value: Optional[datetime]) -> Optional[datetime]:
