@@ -14,6 +14,14 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from cogs.cog_helpers import (
+    EMBED_COLOR,
+    count,
+    get_channel,
+    require_staff,
+    timestamp,
+    utc_now,
+)
 from services.riddle_service import (
     MAX_ANSWER_LENGTH,
     AnswerResult,
@@ -25,7 +33,6 @@ from services.staff_roles import roles_at_or_above
 logger = logging.getLogger("oryxie.cogs.riddles_cog")
 
 SUBMIT_BUTTON_ID = "riddle:submit_answer"
-EMBED_COLOR = 0x5C0632
 MAX_QUESTION_LENGTH = 1000
 QUEUE_LIMIT = 10
 RESULTS_LIMIT = 20
@@ -40,23 +47,8 @@ UNAVAILABLE_MESSAGE = (
 )
 
 
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def _timestamp(value: datetime, style: str = "F") -> str:
-    """Show a time in each reader's own time zone. Saved times are naive UTC."""
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return discord.utils.format_dt(value, style)
-
-
 def _shorten(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
-def _count(number: int, noun: str) -> str:
-    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
 
 
 def _riddle_footer(riddle_id: int) -> str:
@@ -91,20 +83,20 @@ def answer_message(result: AnswerResult) -> str:
             "✅ **Correct!**\n"
             f"Place: **#{result.placement}**\n"
             f"Points earned: **{result.points}**{bonus}\n"
-            f"Streak: **{_count(result.streak, 'riddle')}**\n\n"
+            f"Streak: **{count(result.streak, 'riddle')}**\n\n"
             "Please keep the answer to yourself until the results are out."
         )
     if status is AnswerStatus.WRONG:
         if not result.answers_left:
             return "❌ Not quite, and that was your last answer for this riddle."
         return (
-            f"❌ Not quite. You have {_count(result.answers_left, 'answer')} left "
-            f"and can try again {_timestamp(result.retry_at, 'R')}."
+            f"❌ Not quite. You have {count(result.answers_left, 'answer')} left "
+            f"and can try again {timestamp(result.retry_at, 'R')}."
         )
     if status is AnswerStatus.COOLDOWN:
         return (
-            f"⏳ You can answer again {_timestamp(result.retry_at, 'R')}. "
-            f"You have {_count(result.answers_left, 'answer')} left."
+            f"⏳ You can answer again {timestamp(result.retry_at, 'R')}. "
+            f"You have {count(result.answers_left, 'answer')} left."
         )
     if status is AnswerStatus.INVALID:
         return (
@@ -127,7 +119,7 @@ class AnswerModal(discord.ui.Modal, title="Submit Your Answer"):
         self.message_id = message_id
 
     async def on_submit(self, interaction: discord.Interaction):
-        submitted_at = _utc_now()
+        submitted_at = utc_now()
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             text = await self.cog.submit_answer(
@@ -203,7 +195,7 @@ class AddRiddleModal(discord.ui.Modal, title="Add a Riddle"):
 
         text = f"✅ Riddle #{riddle_id} added to the queue."
         try:
-            for riddle, post_at in await self.cog.service.get_queue(_utc_now()):
+            for riddle, post_at in await self.cog.service.get_queue(utc_now()):
                 if riddle["id"] == riddle_id:
                     text += f" Posting: {self.cog.describe_post_time(post_at)}."
         except Exception:
@@ -248,7 +240,7 @@ class RiddlesCog(commands.Cog):
 
     @tasks.loop(minutes=1)
     async def riddle_schedule(self):
-        now = _utc_now()
+        now = utc_now()
         if self._retry_at and now < self._retry_at:
             return
         try:
@@ -284,21 +276,12 @@ class RiddlesCog(commands.Cog):
         if not self.service.is_post_due(latest, now):
             return
         # Check the channel first, so a riddle isn't opened with nowhere to go.
-        await self._get_channel(self.config.riddle_channel_id)
+        await get_channel(self.bot, self.config.riddle_channel_id)
         riddle = await self.service.open_next_riddle(now)
         if riddle:
             await self._publish(riddle, now)
         else:
             await self._alert_empty_queue(now)
-
-    async def _get_channel(self, channel_id: int) -> discord.abc.Messageable:
-        channel_id = int(channel_id)
-        channel = self.bot.get_channel(channel_id)
-        if channel is None:
-            channel = await self.bot.fetch_channel(channel_id)
-        if not isinstance(channel, discord.abc.Messageable):
-            raise RuntimeError(f"Channel {channel_id} can't receive messages.")
-        return channel
 
     async def _find_post(
         self, channel: discord.abc.Messageable, footer: str, since: datetime
@@ -316,7 +299,7 @@ class RiddlesCog(commands.Cog):
 
     async def _publish(self, riddle: Dict[str, Any], now: datetime) -> None:
         """Post an active riddle that has no saved message yet."""
-        channel = await self._get_channel(self.config.riddle_channel_id)
+        channel = await get_channel(self.bot, self.config.riddle_channel_id)
         message = await self._find_post(
             channel, _riddle_footer(riddle["id"]), riddle["posted_at"]
         )
@@ -335,8 +318,8 @@ class RiddlesCog(commands.Cog):
 
     async def _announce_results(self, riddle: Dict[str, Any], now: datetime) -> None:
         """Post the results and disable the riddle's button, unless already done."""
-        channel = await self._get_channel(
-            riddle["posted_channel_id"] or self.config.riddle_channel_id
+        channel = await get_channel(
+            self.bot, riddle["posted_channel_id"] or self.config.riddle_channel_id
         )
         try:
             original = await channel.fetch_message(int(riddle["posted_message_id"]))
@@ -364,11 +347,11 @@ class RiddlesCog(commands.Cog):
         post_time = self.service.last_post_time(now)
         if self._alerted_post_time == post_time:
             return
-        channel = await self._get_channel(self.config.staff_log_channel_id)
+        channel = await get_channel(self.bot, self.config.staff_log_channel_id)
         await channel.send(
             "⚠️ **No riddle was posted because the queue is empty.**\n"
             "Add one with `/riddle-add` before "
-            f"{_timestamp(self.service.post_deadline(now))} and it will be posted right "
+            f"{timestamp(self.service.post_deadline(now))} and it will be posted right "
             "away. After that, this week is skipped. Streaks are not affected."
         )
         self._alerted_post_time = post_time
@@ -391,14 +374,14 @@ class RiddlesCog(commands.Cog):
             config = self.config
             places = " / ".join(str(points) for points in config.placement_points)
             embed.add_field(
-                name="Closes", value=_timestamp(self.service.results_time(riddle))
+                name="Closes", value=timestamp(self.service.results_time(riddle))
             )
             embed.add_field(
                 name="How it works",
                 value=(
                     "Press **Submit Answer** below. Only you can see your answer.\n"
-                    f"You get {_count(config.max_answers_per_riddle, 'answer')}, with "
-                    f"{_count(config.wrong_answer_cooldown_minutes, 'minute')} between "
+                    f"You get {count(config.max_answers_per_riddle, 'answer')}, with "
+                    f"{count(config.wrong_answer_cooldown_minutes, 'minute')} between "
                     "wrong ones.\n"
                     f"Points by place: {places}, then {config.participation_points} for "
                     "everyone else who solves it. Solving riddles in a row earns a bonus."
@@ -419,13 +402,13 @@ class RiddlesCog(commands.Cog):
         embed.add_field(name="Answer", value=riddle["answer_canonical"], inline=False)
         lines = [
             f"**#{solver['placement']}** <@{solver['discord_id']}>: "
-            f"{_count(solver['points_awarded'], 'point')}"
+            f"{count(solver['points_awarded'], 'point')}"
             for solver in solvers[:RESULTS_LIMIT]
         ]
         if len(solvers) > RESULTS_LIMIT:
             lines.append(f"…and {len(solvers) - RESULTS_LIMIT} more")
         embed.add_field(
-            name=f"Solved by {_count(len(solvers), 'member')}" if solvers else "Solved by",
+            name=f"Solved by {count(len(solvers), 'member')}" if solvers else "Solved by",
             value="\n".join(lines) or "Nobody solved this one.",
             inline=False,
         )
@@ -434,7 +417,7 @@ class RiddlesCog(commands.Cog):
 
     @staticmethod
     def describe_post_time(post_at: Optional[datetime]) -> str:
-        return _timestamp(post_at) if post_at else "in the next few minutes"
+        return timestamp(post_at) if post_at else "in the next few minutes"
 
     # ==================== ANSWERS ====================
 
@@ -450,7 +433,7 @@ class RiddlesCog(commands.Cog):
         riddle = await self._get_riddle_for(message_id)
         if not riddle:
             return AnswerResult(AnswerStatus.CLOSED)
-        return await self.service.check_can_answer(riddle["id"], member_id, _utc_now())
+        return await self.service.check_can_answer(riddle["id"], member_id, utc_now())
 
     async def open_answer_form(self, interaction: discord.Interaction) -> None:
         message_id = interaction.message.id
@@ -493,16 +476,9 @@ class RiddlesCog(commands.Cog):
     # ==================== COMMANDS ====================
 
     async def _require_staff(self, interaction: discord.Interaction) -> bool:
-        if isinstance(interaction.user, discord.Member) and any(
-            role.name.casefold() in self.staff_roles for role in interaction.user.roles
-        ):
-            return True
-        await interaction.response.send_message(
-            f"Only members with the {self.config.minimum_staff_role} role or higher "
-            "can use this command.",
-            ephemeral=True,
+        return await require_staff(
+            interaction, self.staff_roles, self.config.minimum_staff_role
         )
-        return False
 
     @app_commands.command(
         name="riddle-add", description="Staff: add a riddle to the weekly queue"
@@ -534,7 +510,7 @@ class RiddlesCog(commands.Cog):
             return
         await interaction.response.defer(ephemeral=True)
         try:
-            queue = await self.service.get_queue(_utc_now())
+            queue = await self.service.get_queue(utc_now())
         except Exception:
             logger.exception("Could not load the riddle queue")
             await interaction.followup.send(UNAVAILABLE_MESSAGE, ephemeral=True)
@@ -580,7 +556,7 @@ class RiddlesCog(commands.Cog):
             return
         embed = discord.Embed(title="Your Riddle Points", color=EMBED_COLOR)
         embed.add_field(name="Points", value=f"{balance:,}")
-        embed.add_field(name="Streak", value=_count(streak, "riddle"))
+        embed.add_field(name="Streak", value=count(streak, "riddle"))
         await interaction.followup.send(embed=embed, ephemeral=True)
 
 

@@ -231,6 +231,15 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
   - `/buy`: Purchase custom roles, priority passes, and livery unlocks.
 - **Dependencies**: `ShopModel`.
 
+### `riddle_shop_cog.py` (`RiddleShopCog`)
+- **Primary Responsibility**: Lets members spend riddle points on 5 Hours, 10 Hours, a 3x Multiplier or the Riddle Solver role. Separate from the Cookie shop in `shop_cog.py`.
+- **Commands**:
+  - `/riddle-shop-post`: Manager and above post the shop message, or update it after a price change.
+  - `/riddle-purchases`: Manager and above see purchases waiting for delivery.
+- **Delivery**: The role is given automatically. Other items are posted to the staff log, where Manager and above mark them delivered, or cancel and refund them.
+- **Permissions**: Needs View Channel, Send Messages, Embed Links and Read Message History in the shop channel, and Manage Roles with the bot's role above Riddle Solver.
+- **Dependencies**: `RiddleService`, `RiddlesModel`, `PilotsModel`, `services/staff_roles.py`, `assets/live_dispatch_center_config.json` (`riddles`).
+
 ### `gift_box.py` (`GiftBoxCog`)
 - **Primary Responsibility**: Mystery reward box drops awarded after flight milestones or special achievements.
 - **Dependencies**: `ShopModel`.

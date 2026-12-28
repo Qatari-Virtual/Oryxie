@@ -262,6 +262,7 @@ class MyBot(commands.Bot):
             "cogs.takeoff_window_monitor",
             "cogs.potw_lotw_message",
             "cogs.riddles_cog",
+            "cogs.riddle_shop_cog",
             "cogs.activity_check",
             "cogs.checkride_tracker",
             "cogs.christmas_operations",
