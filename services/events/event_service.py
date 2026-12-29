@@ -9,6 +9,7 @@ from typing import Dict, Iterable, Optional
 import discord
 
 from api.google_sheets_events import GoogleSheetsEventsClient
+from database.events_model import SCHEDULED_ANNOUNCEMENT
 from services.events.config import EventsConfig
 from services.events.formatting import (
     build_announcement_reminder,
@@ -39,6 +40,11 @@ from services.events.parser import (
     thread_title,
     utc_now,
     week_identifier,
+)
+from services.events.scheduled_announcements import (
+    CANCELLED,
+    CANCELLING,
+    SCHEDULED,
 )
 
 logger = logging.getLogger(__name__)
@@ -1465,10 +1471,7 @@ class EventsService:
         actor_id = getattr(actor, "id", None)
         if actor_id is None:
             return False
-        manager_role_ids = {
-            self.config.executive_role_id,
-            self.config.manager_role_id,
-        } - {0}
+        manager_role_ids = self.config.manager_role_ids
         actor_role_ids = {
             getattr(role, "id", None)
             for role in getattr(actor, "roles", ())
@@ -2048,6 +2051,8 @@ class EventsService:
     async def _send_announcement_reminder(
         self, claim: Dict, departure: datetime
     ) -> bool:
+        if await self._has_scheduled_announcement(claim):
+            return False
         thread, thread_result = await self._current_claim_thread(claim)
         if thread_result is not None:
             return False
@@ -2069,6 +2074,18 @@ class EventsService:
             ),
         )
         return True
+
+    async def _has_scheduled_announcement(self, claim: Dict) -> bool:
+        """Whether the bot posts the announcement itself, or already did."""
+        saved = await self.model.get_saved_item(
+            SCHEDULED_ANNOUNCEMENT, claim["week_id"], claim["event_id"]
+        )
+        if saved is None or saved.status in (CANCELLING, CANCELLED):
+            return False
+        return (
+            saved.status != SCHEDULED
+            or saved.data["written_by"] == int(claim["claimed_by"])
+        )
 
     async def active_schedule(self, week_id: str) -> tuple[Optional[Dict], list[Dict]]:
         publication = await self.model.get_week(week_id)

@@ -62,6 +62,7 @@ Manager role IDs are constants in that config module.
 | `EventClaimsCog` in `cogs/event_claims.py` | Provides `/claim_event` and `/cancel_event_claim`, including event/time selection and claim cancellation views. Enforces Staff-role claim access and owner-or-manager cancellation. |
 | `EventManagementCog` in `cogs/event_management.py` | Provides `/set_event_time`, `/force_send_events`, and `/event_status`. Time changes require a Coordinator, Executive, or Manager; force-send and status require Executive or Manager. |
 | `EventScheduleAnnouncementCog` in `cogs/event_schedule_announcement.py` | Provides `/schedule-event-announcement`, with which a lead writes, edits or cancels the announcement of their event. |
+| `EventAnnouncementPosterCog` in `cogs/event_announcement_poster.py` | Creates the Discord events of scheduled announcements, posts the announcements 24 hours before departure, and handles later changes. |
 | `EventCoordinatorActivityCog` in `cogs/event_activity_checks.py` | Runs the weekly Coordinator activity check, processes replies to the bot's direct messages, and recovers pending activity notifications. |
 
 `EventsService` in `services/events/event_service.py` coordinates weekly
@@ -78,6 +79,7 @@ responses, and timeout notifications.
 | `EventClaimsCog` | `EventsService`, `EventsModel` | Discord interactions and threads; publications, events, claims, sync queue |
 | `EventManagementCog` | `EventsService`, `EventsModel` | Discord interactions; publications, events, claims, sync queue, force-send audit |
 | `EventScheduleAnnouncementCog` | `ScheduledAnnouncementService` | Discord interactions; claims, events, saved items in `events_blank_schedule_reminders` |
+| `EventAnnouncementPosterCog` | `ScheduledAnnouncementService`, `EventsModel` | Discord scheduler, events channel and Discord events; claims, events, saved items in `events_blank_schedule_reminders` |
 | `EventCoordinatorActivityCog` | `CoordinatorActivityService`, `EventsModel` | Discord DMs and staff channel; publications, events, claims, activity checks |
 | `EventsService` | `EventsModel`, `GoogleSheetsEventsClient` | Discord channels/messages/threads; publication, event, claim, sync, and blank-reminder workflows |
 | `CoordinatorActivityService` | `EventsModel` | Discord members, DMs, staff channel; activity-check records plus weekly publication/event/claim data |

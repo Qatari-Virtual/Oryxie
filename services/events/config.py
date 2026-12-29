@@ -7,6 +7,8 @@ load_dotenv()
 
 CMO_ROLE_ID = 1576380018970337310
 MARKETING_MANAGER_ROLE_ID = 1502335189194506291
+# In the staff server and in the main server
+EXECUTIVE_ROLE_IDS = (1124056294920298559, 1090751678564810913)
 ACTIVITY_CHECK_CHANNEL_ID = 1576379580313378906
 ACTIVITY_CHECK_GUILD_ID = 1124054603739185333
 
@@ -60,6 +62,13 @@ class EventsConfig:
     activity_check_guild_id: int = 0
     cmo_role_id: int = CMO_ROLE_ID
     marketing_manager_role_id: int = MARKETING_MANAGER_ROLE_ID
+
+    @property
+    def manager_role_ids(self) -> frozenset[int]:
+        """Roles that can manage events: Manager and Executive, in either server."""
+        return frozenset(
+            {self.manager_role_id, self.executive_role_id, *EXECUTIVE_ROLE_IDS} - {0}
+        )
 
     def validate(self) -> None:
         missing = [

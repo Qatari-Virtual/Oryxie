@@ -248,10 +248,7 @@ class CoordinatorActivityService:
                 guild.id,
             )
             return []
-        excluded_role_ids = {
-            self.config.executive_role_id,
-            self.config.manager_role_id,
-        } - {0}
+        excluded_role_ids = self.config.manager_role_ids
         return [
             member
             for member in coordinator_role.members
@@ -818,11 +815,7 @@ class CoordinatorActivityService:
         return "Chief Marketing Officer"
 
     def _can_action_timeout(self, member) -> bool:
-        allowed = {
-            self.config.cmo_role_id,
-            self.config.executive_role_id,
-            self.config.manager_role_id,
-        } - {0}
+        allowed = {self.config.cmo_role_id, *self.config.manager_role_ids} - {0}
         return bool(
             allowed
             and getattr(member, "roles", None)

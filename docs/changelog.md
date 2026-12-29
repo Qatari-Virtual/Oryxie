@@ -4,6 +4,15 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-29 — Post Scheduled Event Announcements
+
+- `/schedule-event-announcement` is now switched on. As soon as a lead schedules an announcement, the bot creates the Discord event in the main server. 24 hours before departure, it posts the announcement in the events channel with a link to that event.
+- If the departure time changes, the posting time and the Discord event move along and the lead is told. If the lead cancels or the event leaves the sheet before the announcement is posted, the announcement and the Discord event are cancelled.
+- The "Announcement time!" message is only sent to leads who didn't schedule an announcement.
+- The Executive roles of the staff server and the main server now both work for the event commands, also if `EVENT_EXECUTIVE_ROLE_ID` isn't set.
+
+---
+
 ## 2026-12-29 — Riddle Shop Stock and POTW/LOTW IDs
 
 - The Riddle Shop now has weekly stock for everyone together: 5 × 5 Hours, 3 × 10 Hours and 2 × 3x Multiplier. The Riddle Solver role has no limit. A new riddle restocks the shop, and the bot edits the one shop message itself. No database changes are needed.
@@ -14,7 +23,7 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 ## 2026-12-29 — Schedule Event Announcements
 
 - Added `/schedule-event-announcement`. A lead writes the announcement of an event they claimed, checks a private preview, and schedules it for 24 hours before departure. Running it again lets them edit or cancel it.
-- The command says it isn't set up yet until `events.announcement_channel_id` is filled in `assets/live_dispatch_center_config.json`. The bot doesn't post the announcements yet.
+- The command says it isn't set up yet until `events.announcement_channel_id` is filled in `assets/live_dispatch_center_config.json`.
 
 ---
 

@@ -1898,7 +1898,7 @@ class EventsModel:
         return await self.db.fetch_all_or_raise(
             """
             SELECT c.week_id, c.event_id, c.event_name, c.event_date,
-                   c.selected_time, c.claimed_by
+                   c.selected_time, c.claimed_by, e.route
             FROM events_weekly_claims c
             JOIN events_weekly_events e
               ON e.week_id = c.week_id AND e.event_id = c.event_id

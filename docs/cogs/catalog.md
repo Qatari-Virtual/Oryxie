@@ -200,8 +200,15 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
 - **Primary Responsibility**: Lets the lead of a claimed event write its announcement and schedule it for 24 hours before departure.
 - **Commands**:
   - `/schedule-event-announcement`: Shows a dropdown if the lead has several events, then a form, a private preview and a public confirmation that pings only the lead. For a saved announcement it offers Edit and Cancel.
-- **Boundaries**: Only a member with an active claim can schedule, edit or cancel. The posting time always follows the departure time of the claim. If the claim passes to another lead, they write their own announcement. The bot doesn't post the announcements yet.
+- **Boundaries**: Only a member with an active claim can schedule, edit or cancel. The posting time always follows the departure time of the claim. If the claim passes to another lead, they write their own announcement.
 - **Dependencies**: `ScheduledAnnouncementService`, `EventsModel`, `assets/live_dispatch_center_config.json` (`events`).
+
+### `event_announcement_poster.py` (`EventAnnouncementPosterCog`)
+- **Primary Responsibility**: Creates the Discord event as soon as an announcement is saved with `/schedule-event-announcement`, and posts the announcement 24 hours before departure with a link to that event. Both are always made in the main server.
+- **Background Task**: Checks every minute what is due. Each step is saved, and the bot looks for what it already made, so a crash doesn't cause a second post or event. A failed announcement is tried again every 15 minutes until departure.
+- **Changes**: Edits also update the Discord event. If the departure moves, the posting time and the Discord event move along and the lead is told in the weekly thread. If the lead cancels, or the event leaves the sheet for 15 minutes, an unposted announcement and its Discord event are cancelled. After posting, the post and event stay, and the Event Coordinator and CMO are told in the staff channel.
+- **Permissions**: Needs View Channel, Send Messages, Read Message History and Mention @everyone in the events channel, and Create Events in the server.
+- **Dependencies**: `ScheduledAnnouncementService`, `EventsModel`, `EventsConfig`, `FlightData`, `assets/live_dispatch_center_config.json` (`events`).
 
 ### `potw_lotw_message.py` (`PotwLotwMessageCog`)
 - **Primary Responsibility**: Posts the weekly Landing of the Week (LOTW) or Picture of the Week (POTW) announcement.

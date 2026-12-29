@@ -1,17 +1,25 @@
 """Rules for the announcement that a lead writes for their event.
 
-It is posted 24 hours before departure. That time is always worked out from the
+The bot creates the Discord event as soon as the announcement is scheduled, and posts
+the announcement 24 hours before departure. That time is always worked out from the
 claim, so it moves along if the departure time changes.
+
+    scheduled -> posting -> posted -> finished
+        \-> cancelling -> cancelled
+
+"Cancelling" means that the Discord event still has to be cancelled.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from database.events_model import SCHEDULED_ANNOUNCEMENT, EventsModel, SavedItem
 from services.events.parser import event_departure_datetime
@@ -22,14 +30,21 @@ CONFIG_PATH = (
     / "live_dispatch_center_config.json"
 )
 POST_BEFORE = timedelta(hours=24)
+# A sheet refresh hides all events for a moment, and a lead may claim again. So an
+# event counts as gone only after this long.
+GONE_AFTER = timedelta(minutes=15)
+# After a crash, the bot goes on with a half-finished post when this has passed.
+POST_LOCK = timedelta(minutes=5)
 EVERYONE = "@everyone"
 # Discord allows 2,000 characters. The rest is for @everyone and the event link.
 MAX_TEXT_LENGTH = 1800
 
 SCHEDULED = "scheduled"
+CANCELLING = "cancelling"
 CANCELLED = "cancelled"
 POSTING = "posting"
 POSTED = "posted"
+FINISHED = "finished"
 
 
 def load_post_channel_id(path: Path = CONFIG_PATH) -> Optional[int]:
@@ -53,6 +68,28 @@ def text_to_edit(text: str) -> str:
     return text
 
 
+def without_everyone(text: str) -> str:
+    return text.replace(EVERYONE, "").strip()
+
+
+def route_airports(route: str) -> Tuple[str, ...]:
+    return tuple(re.findall(r"\b[A-Z]{4}\b", route.upper()))
+
+
+class Step(Enum):
+    """What the bot has to do for a saved announcement."""
+
+    NOTHING = "nothing"
+    UPDATE_DISCORD_EVENT = "update_discord_event"
+    CANCEL_DISCORD_EVENT = "cancel_discord_event"
+    POST = "post"
+    TELL_NEW_TIME = "tell_new_time"
+    MOVE_DISCORD_EVENT = "move_discord_event"
+    LEAD_GONE = "lead_gone"
+    TOO_LATE = "too_late"
+    FINISH = "finish"
+
+
 class Result(Enum):
     DONE = "done"
     NOT_LEAD = "not_lead"
@@ -72,6 +109,8 @@ class LedEvent:
     event_date: date
     departure: Optional[datetime]
     saved: Optional[SavedItem] = None
+    route: str = ""
+    leads: Tuple[int, ...] = ()
     # Whether a current lead wrote the saved announcement, not someone who cancelled.
     is_current: bool = False
 
@@ -89,7 +128,17 @@ class LedEvent:
 
     @property
     def is_posted(self) -> bool:
-        return self.saved is not None and self.saved.status in (POSTING, POSTED)
+        return self.saved is not None and self.saved.status in (
+            POSTING,
+            POSTED,
+            FINISHED,
+        )
+
+    @property
+    def discord_event_version(self) -> str:
+        """Changes when something changes that the Discord event shows."""
+        shown = json.dumps([self.name, str(self.departure), self.route, self.text])
+        return hashlib.sha256(shown.encode("utf-8")).hexdigest()[:16]
 
     @property
     def version(self) -> Optional[str]:
@@ -99,11 +148,12 @@ class LedEvent:
 class ScheduledAnnouncementService:
     def __init__(self, model: EventsModel):
         self.model = model
+        self._gone_since: Dict[str, datetime] = {}
 
     async def events_led_by(self, member_id: int, now: datetime) -> List[LedEvent]:
         """Claimed events that haven't departed yet, without their announcements."""
         events = [
-            _led_event(claim)
+            _led_event([claim])
             for claim in await self.model.upcoming_claims(now.date())
             if int(claim["claimed_by"]) == member_id
         ]
@@ -122,15 +172,12 @@ class ScheduledAnnouncementService:
             for claim in await self.model.upcoming_claims(now.date())
             if (claim["week_id"], claim["event_id"]) == (week_id, event_id)
         ]
-        leads = {int(claim["claimed_by"]) for claim in claims}
-        if member_id not in leads:
+        if member_id not in {int(claim["claimed_by"]) for claim in claims}:
             return None
         saved = await self.model.get_saved_item(
             SCHEDULED_ANNOUNCEMENT, week_id, event_id
         )
-        return _led_event(
-            claims[0], saved, saved is not None and saved.data["written_by"] in leads
-        )
+        return _led_event(claims, saved)
 
     async def schedule(
         self,
@@ -154,6 +201,7 @@ class ScheduledAnnouncementService:
         if event.departure is None:
             return Result.NO_TIME, event
         data = {
+            **_kept_discord_event(event.saved),
             "text": with_one_everyone(text),
             "written_by": member_id,
             "event_name": event.name,
@@ -192,9 +240,85 @@ class ScheduledAnnouncementService:
         if not event.is_scheduled:
             return Result.CHANGED
         saved = await self.model.change_saved_item(
-            event.saved, CANCELLED, event.saved.data, now
+            event.saved, cancelled_status(event.saved), event.saved.data, now
         )
         return Result.DONE if saved else Result.CHANGED
+
+    # ==================== POSTING ====================
+
+    async def saved_events(
+        self, now: datetime
+    ) -> List[Tuple[SavedItem, Optional[LedEvent]]]:
+        """Unfinished announcements, with their event if someone leads it."""
+        items = await self.model.find_saved_items(
+            SCHEDULED_ANNOUNCEMENT, (SCHEDULED, CANCELLING, POSTING, POSTED)
+        )
+        if not items:
+            return []
+        claims: Dict[Tuple[str, str], List[Dict]] = {}
+        for claim in await self.model.upcoming_claims(now.date()):
+            claims.setdefault((claim["week_id"], claim["event_id"]), []).append(claim)
+        saved_events = []
+        for item in items:
+            event_claims = claims.get((item.week_id, item.event_id))
+            saved_events.append(
+                (item, _led_event(event_claims, item) if event_claims else None)
+            )
+        return saved_events
+
+    def next_step(
+        self, item: SavedItem, event: Optional[LedEvent], now: datetime
+    ) -> Step:
+        told_departure = datetime.fromisoformat(item.data["departure"])
+        departure = event.departure if event else told_departure
+        is_posted = item.status == POSTED
+        if item.status == CANCELLING:
+            return Step.CANCEL_DISCORD_EVENT
+        if departure is not None and departure <= now:
+            return Step.FINISH if is_posted else Step.TOO_LATE
+
+        if event is not None and event.is_current:
+            self._gone_since.pop(item.key, None)
+        elif not item.data.get("lead_gone"):
+            gone_since = self._gone_since.setdefault(item.key, now)
+            return Step.LEAD_GONE if now - gone_since >= GONE_AFTER else Step.NOTHING
+
+        if event is None or departure is None:
+            return Step.NOTHING
+        if item.status == POSTING:
+            return Step.POST
+        if departure != told_departure:
+            return Step.MOVE_DISCORD_EVENT if is_posted else Step.TELL_NEW_TIME
+        if not is_posted and event.post_at <= now:
+            return Step.POST
+        if (
+            not is_posted
+            and item.data.get("discord_event_version") != event.discord_event_version
+        ):
+            return Step.UPDATE_DISCORD_EVENT
+        return Step.NOTHING
+
+    async def save(
+        self,
+        item: SavedItem,
+        status: str,
+        now: datetime,
+        *,
+        lock_for: Optional[timedelta] = None,
+        **changes,
+    ) -> Optional[SavedItem]:
+        """Save progress. Returns None if someone else changed the item first."""
+        return await self.model.change_saved_item(
+            item, status, {**item.data, **changes}, now, lock_for=lock_for
+        )
+
+    async def is_removed_from_sheet(self, item: SavedItem) -> bool:
+        return all(
+            event["event_id"] != item.event_id
+            for event in await self.model.get_week_events(item.week_id)
+        )
+
+    # ==================== HELPERS ====================
 
     async def _event_to_change(
         self,
@@ -216,9 +340,24 @@ class ScheduledAnnouncementService:
         return Result.DONE, event
 
 
+def cancelled_status(item: SavedItem) -> str:
+    return CANCELLING if item.data.get("discord_event_id") else CANCELLED
+
+
+def _kept_discord_event(saved: Optional[SavedItem]) -> Dict:
+    """What a new version of an announcement keeps, so its Discord event is reused."""
+    if saved is None or saved.status == CANCELLED:
+        return {}
+    keys = ("discord_event_id", "discord_event_version", "guild_id")
+    return {key: saved.data[key] for key in keys if key in saved.data}
+
+
 def _led_event(
-    claim: Dict, saved: Optional[SavedItem] = None, is_current: bool = False
+    claims: Sequence[Dict], saved: Optional[SavedItem] = None
 ) -> LedEvent:
+    """Combine all active claims of one event."""
+    claim = claims[0]
+    leads = tuple(int(claim["claimed_by"]) for claim in claims)
     event_date = claim["event_date"]
     if isinstance(event_date, datetime):
         event_date = event_date.date()
@@ -228,8 +367,10 @@ def _led_event(
         name=claim["event_name"],
         event_date=event_date,
         departure=event_departure_datetime(event_date, claim["selected_time"] or ""),
+        route=claim["route"] or "",
+        leads=leads,
         saved=saved,
-        is_current=is_current,
+        is_current=saved is not None and saved.data["written_by"] in leads,
     )
 
 

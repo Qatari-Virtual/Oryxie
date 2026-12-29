@@ -326,9 +326,9 @@ class EventScheduleAnnouncementCog(commands.Cog):
         `event` is the event as it was before saving.
         """
         if event.is_scheduled:
-            done = "Your changes are saved."
+            done = "Your changes are saved, and I'll update the Discord event."
         else:
-            done = "Your announcement is scheduled."
+            done = "Your announcement is scheduled. I'll create the Discord event now."
         await interaction.edit_original_response(
             content=(
                 f"{done} Run `/schedule-event-announcement` again to edit or "

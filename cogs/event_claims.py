@@ -30,11 +30,9 @@ def _has_role(member, role_id: int) -> bool:
 
 
 def _has_manager_role(member, config) -> bool:
-    allowed = {config.executive_role_id, config.manager_role_id} - {0}
-    return bool(
-        allowed
-        and getattr(member, "roles", None)
-        and any(role.id in allowed for role in member.roles)
+    return any(
+        role.id in config.manager_role_ids
+        for role in getattr(member, "roles", None) or ()
     )
 
 

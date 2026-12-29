@@ -24,11 +24,9 @@ logger = logging.getLogger(__name__)
 
 
 def _is_manager(member, config) -> bool:
-    allowed = {config.executive_role_id, config.manager_role_id} - {0}
-    return bool(
-        allowed
-        and getattr(member, "roles", None)
-        and any(role.id in allowed for role in member.roles)
+    return any(
+        role.id in config.manager_role_ids
+        for role in getattr(member, "roles", None) or ()
     )
 
 

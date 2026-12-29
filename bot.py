@@ -299,6 +299,7 @@ class MyBot(commands.Bot):
             "cogs.event_claims",
             "cogs.event_management",
             "cogs.event_schedule_announcement",
+            "cogs.event_announcement_poster",
             "cogs.featured_routes",
             "cogs.oryxgate_test_cog",
             "cogs.talk_cog",
