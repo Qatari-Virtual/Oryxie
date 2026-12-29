@@ -1,7 +1,7 @@
 """Small Discord helpers shared by the entertainment cogs. Not a cog itself."""
 
 from datetime import datetime, timezone
-from typing import AbstractSet
+from typing import AbstractSet, Optional
 
 import discord
 from discord.ext import commands
@@ -36,18 +36,22 @@ async def get_channel(bot: commands.Bot, channel_id: int) -> discord.abc.Message
 
 
 async def require_staff(
-    interaction: discord.Interaction, staff_roles: AbstractSet[str], minimum_role: str
+    interaction: discord.Interaction,
+    staff_roles: AbstractSet[str],
+    minimum_role: str,
+    refusal: Optional[str] = None,
 ) -> bool:
     """Check for a staff role, and explain privately if the member has none.
 
-    `staff_roles` comes from `services.staff_roles.roles_at_or_above`.
+    `staff_roles` comes from `services.staff_roles.roles_at_or_above`. `refusal`
+    replaces the usual explanation.
     """
     if isinstance(interaction.user, discord.Member) and any(
         role.name.casefold() in staff_roles for role in interaction.user.roles
     ):
         return True
     await interaction.response.send_message(
-        f"Only members with the {minimum_role} role or higher can use this.",
+        refusal or f"Only members with the {minimum_role} role or higher can use this.",
         ephemeral=True,
     )
     return False

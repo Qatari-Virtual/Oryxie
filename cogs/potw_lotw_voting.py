@@ -30,6 +30,7 @@ from services.potw_lotw_service import (
     StaffResult,
     StaffStatus,
     VoteStatus,
+    WithdrawStatus,
     rank_entries,
 )
 from services.staff_roles import roles_at_or_above
@@ -288,6 +289,36 @@ class RemoveView(discord.ui.View):
         )
 
 
+class WithdrawView(discord.ui.View):
+    """Private confirmation for a member who removes their own entry."""
+
+    def __init__(
+        self, cog: "PotwLotwVotingCog", entry_id: int, message: discord.Message
+    ):
+        super().__init__(timeout=CONFIRM_TIMEOUT_SECONDS)
+        self.cog = cog
+        self.entry_id = entry_id
+        self.message = message
+
+    @discord.ui.button(label="Remove and Delete Post", style=discord.ButtonStyle.danger)
+    async def confirm(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        await interaction.response.edit_message(content="Removing…", view=None)
+        problem = await self.cog.withdraw_own_entry(
+            interaction, self.entry_id, self.message
+        )
+        # Without a problem, this message is gone together with the post.
+        if problem:
+            await interaction.edit_original_response(content=problem)
+
+    @discord.ui.button(label="Keep It", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(
+            content="Nothing was removed.", view=None
+        )
+
+
 class DuplicateView(discord.ui.View):
     """Lets a member choose which of their two posts to keep. Only they can see it."""
 
@@ -297,12 +328,15 @@ class DuplicateView(discord.ui.View):
         category: str,
         previous: Dict[str, Any],
         prompt: discord.Message,
+        can_replace: bool,
     ):
         super().__init__(timeout=CONFIRM_TIMEOUT_SECONDS)
         self.cog = cog
         self.category = category
         self.previous = previous
         self.prompt = prompt
+        if not can_replace:
+            self.remove_item(self.delete_previous)
         self.delete_previous.label = f"Delete Previous {category.upper()} Post"
 
     @discord.ui.button(style=discord.ButtonStyle.danger)
@@ -349,6 +383,15 @@ class PickSelect(discord.ui.Select):
             self.round_id, [int(value) for value in self.values]
         )
         await interaction.edit_original_response(content=text)
+
+
+def _withdraw_problem(status: WithdrawStatus) -> str:
+    if status is WithdrawStatus.ALREADY_USED:
+        return (
+            "You already changed your entry once this week, so this one is final. "
+            "Please ask staff if there's a problem with it."
+        )
+    return "This entry can't be removed any more, because entries have closed."
 
 
 class PotwLotwVotingCog(commands.Cog):
@@ -563,6 +606,7 @@ class PotwLotwVotingCog(commands.Cog):
             return
         await interaction.response.defer()
         previous = None
+        can_replace = False
         try:
             result, problem = await self._enter_thread(thread, category)
             if problem is None:
@@ -573,17 +617,34 @@ class PotwLotwVotingCog(commands.Cog):
                 previous = await self.service.get_member_entry(
                     result.round["id"], thread.owner_id
                 )
+                if previous:
+                    status, _ = await self.service.check_withdraw(
+                        previous["id"], thread.owner_id, utc_now()
+                    )
+                    can_replace = status is WithdrawStatus.ALLOWED
         except Exception:
             logger.exception("Could not enter a photo post")
             problem = UNAVAILABLE_MESSAGE
         if previous is None:
             await interaction.followup.send(problem, ephemeral=True)
             return
+        if can_replace:
+            choices = (
+                "You can delete the earlier post and enter this one instead, or delete "
+                "this one. A deleted post can't be restored.\n"
+                "You can only change your entry once a week, so the new one is final."
+            )
+        else:
+            choices = (
+                "You already changed your entry this week, so your earlier post stays. "
+                "You can delete this one."
+            )
         await interaction.followup.send(
             f"{problem}\nYour earlier post: <#{previous['source_channel_id']}>\n\n"
-            "You can delete the earlier post and enter this one instead, or delete this "
-            "one. A deleted post can't be restored.",
-            view=DuplicateView(self, category, previous, interaction.message),
+            f"{choices}",
+            view=DuplicateView(
+                self, category, previous, interaction.message, can_replace
+            ),
             ephemeral=True,
         )
 
@@ -626,6 +687,8 @@ class PotwLotwVotingCog(commands.Cog):
             )
         if result.status is EntryStatus.REMOVED:
             return f"Staff removed this post from {kind}. You can make a new post."
+        if result.status is EntryStatus.WITHDRAWN:
+            return f"You removed this post from {kind}. Please make a new post."
         return f"{kind} isn't taking this post. Entries may have closed."
 
     async def replace_entry(
@@ -643,10 +706,14 @@ class PotwLotwVotingCog(commands.Cog):
                 return "This post is already entered, so I didn't change anything."
             if not has_entry_content(await thread.fetch_message(thread.id)):
                 return "I can't find a photo, video or link in this post."
-            if not await self.service.withdraw_entry(previous["id"], member_id):
+            status = await self.service.withdraw_entry(
+                previous["id"], member_id, utc_now()
+            )
+            if status is not WithdrawStatus.ALLOWED:
                 return (
                     "Your earlier entry can't be replaced any more. It was already "
-                    "removed, or entries have closed."
+                    "removed, you already changed your entry this week, or entries "
+                    "have closed."
                 )
             result, problem = await self._enter_thread(thread, category)
             if problem is None:
@@ -700,12 +767,79 @@ class PotwLotwVotingCog(commands.Cog):
     async def ask_to_remove(
         self, interaction: discord.Interaction, entry_id: int
     ) -> None:
-        if await self._require_staff(interaction):
+        in_photo_post = self._is_photo_post(interaction.channel)
+        if in_photo_post and interaction.channel.owner_id == interaction.user.id:
+            await self._ask_to_withdraw(interaction, entry_id)
+            return
+        refusal = (
+            "This isn't your post, so you can't remove it." if in_photo_post else None
+        )
+        if await self._require_staff(interaction, refusal):
             await interaction.response.send_message(
                 "Remove this entry? You can't undo this.",
                 view=RemoveView(self, entry_id, interaction.message),
                 ephemeral=True,
             )
+
+    async def _ask_to_withdraw(
+        self, interaction: discord.Interaction, entry_id: int
+    ) -> None:
+        """Tell a member what removing their own entry means, before they confirm."""
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            status, photo_round = await self.service.check_withdraw(
+                entry_id, interaction.user.id, utc_now()
+            )
+        except Exception:
+            logger.exception("Could not check photo entry %s", entry_id)
+            await interaction.followup.send(UNAVAILABLE_MESSAGE, ephemeral=True)
+            return
+        if status is WithdrawStatus.ALLOWED:
+            text = (
+                f"Remove your {photo_round['category'].upper()} entry?\n"
+                "• Your post is deleted, and that can't be undone.\n"
+                "• You can only do this **once** this week.\n"
+                "• After that you can enter **one more** post, before "
+                f"{timestamp(photo_round['submissions_close_at'])}. That one is final."
+            )
+        elif status is WithdrawStatus.ALREADY_WITHDRAWN:
+            text = "Your entry is already removed. Do you want to delete this post too?"
+        else:
+            await interaction.followup.send(_withdraw_problem(status), ephemeral=True)
+            return
+        await interaction.followup.send(
+            text,
+            view=WithdrawView(self, entry_id, interaction.message),
+            ephemeral=True,
+        )
+
+    async def withdraw_own_entry(
+        self, interaction: discord.Interaction, entry_id: int, message: discord.Message
+    ) -> Optional[str]:
+        """Remove a member's own entry and delete the post.
+
+        Returns what went wrong, or None if the post is gone.
+        """
+        try:
+            status = await self.service.withdraw_entry(
+                entry_id, interaction.user.id, utc_now()
+            )
+        except Exception:
+            logger.exception("Could not withdraw photo entry %s", entry_id)
+            return UNAVAILABLE_MESSAGE
+        if status not in (WithdrawStatus.ALLOWED, WithdrawStatus.ALREADY_WITHDRAWN):
+            return _withdraw_problem(status)
+        if await self._delete_post(interaction.channel.id, interaction.user.id):
+            return None
+        try:
+            await message.edit(
+                content=f"🗑️ Entry removed by {interaction.user.mention}.",
+                view=None,
+                allowed_mentions=NO_PINGS,
+            )
+        except discord.HTTPException:
+            logger.exception("Could not show that entry %s was removed", entry_id)
+        return "Your entry is removed, but I couldn't delete the post. Please ask staff."
 
     async def remove_entry(
         self, interaction: discord.Interaction, entry_id: int, message: discord.Message
@@ -970,9 +1104,11 @@ class PotwLotwVotingCog(commands.Cog):
 
     # ==================== STAFF VOTING ====================
 
-    async def _require_staff(self, interaction: discord.Interaction) -> bool:
+    async def _require_staff(
+        self, interaction: discord.Interaction, refusal: Optional[str] = None
+    ) -> bool:
         return await require_staff(
-            interaction, self.staff_roles, self.config.minimum_staff_role
+            interaction, self.staff_roles, self.config.minimum_staff_role, refusal
         )
 
     def _can_vote(self, member: discord.abc.User) -> bool:
