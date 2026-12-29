@@ -12,6 +12,7 @@ import discord
 from discord.ext import commands, tasks
 
 from cogs.cog_helpers import get_channel, timestamp, utc_now
+from cogs.event_announcement_image import find_image
 from database.events_model import SavedItem
 from services.events.parser import join_leads
 from services.events.scheduled_announcements import (
@@ -137,7 +138,7 @@ class EventAnnouncementPosterCog(commands.Cog):
         """
         status = POSTING if post else item.status
         try:
-            channel = await self._get_post_channel()
+            channel = await self._get_post_channel(has_image=bool(event.image))
         except PostingProblem as problem:
             await self._report_problem(item, event, str(problem), now)
             raise
@@ -161,7 +162,7 @@ class EventAnnouncementPosterCog(commands.Cog):
                 return
             if locked is None:
                 raise RuntimeError("The announcement was changed while posting it.")
-            message = await self._send_once(channel, locked, event, discord_event.id)
+            message = await self._send_once(channel, locked, discord_event.id)
         except discord.Forbidden as error:
             problem = f"Discord refused it: {error.text or error}"
             if locked is not None:
@@ -176,8 +177,15 @@ class EventAnnouncementPosterCog(commands.Cog):
             departure=event.departure.isoformat(),
         )
         logger.info("Posted event announcement %s.", item.key)
+        if event.image and not message.attachments:
+            await self._tell_leads(
+                item,
+                event.leads,
+                f"I posted the announcement of **{event.name}** without its image, "
+                "because the message with the image was deleted.",
+            )
 
-    async def _get_post_channel(self) -> discord.TextChannel:
+    async def _get_post_channel(self, *, has_image: bool) -> discord.TextChannel:
         try:
             channel = await get_channel(self.bot, self.post_channel_id)
         except (discord.NotFound, discord.Forbidden) as error:
@@ -196,6 +204,8 @@ class EventAnnouncementPosterCog(commands.Cog):
             "Mention @everyone": in_channel.mention_everyone,
             "Create Events": channel.guild.me.guild_permissions.create_events,
         }
+        if has_image:
+            needed["Attach Files"] = in_channel.attach_files
         missing = [name for name, is_allowed in needed.items() if not is_allowed]
         if missing:
             raise PostingProblem(
@@ -210,7 +220,7 @@ class EventAnnouncementPosterCog(commands.Cog):
         """The up-to-date Discord event. Created only if there is none."""
         details = {
             "name": event.name[:MAX_EVENT_NAME],
-            "description": without_everyone(event.text)[:MAX_EVENT_DESCRIPTION],
+            "description": without_everyone(event.written)[:MAX_EVENT_DESCRIPTION],
             "start_time": event.departure,
             "end_time": event.departure + self._flight_time(event.route),
             "location": self._location(event.route),
@@ -288,7 +298,6 @@ class EventAnnouncementPosterCog(commands.Cog):
         self,
         channel: discord.TextChannel,
         item: SavedItem,
-        event: LedEvent,
         discord_event_id: int,
     ) -> discord.Message:
         url = _event_url(channel.guild.id, discord_event_id)
@@ -302,12 +311,21 @@ class EventAnnouncementPosterCog(commands.Cog):
                 return message
         return await channel.send(
             f"{item.data['text']}\n\n{url}",
+            file=await self._get_image_file(item),
             allowed_mentions=discord.AllowedMentions(
-                everyone=True,
-                roles=False,
-                users=[discord.Object(lead) for lead in event.leads],
+                everyone=True, roles=False, users=True
             ),
         )
+
+    async def _get_image_file(self, item: SavedItem) -> Optional[discord.File]:
+        """A deleted image doesn't stop the announcement."""
+        image = await find_image(self.bot, item.data.get("image"))
+        if image is None:
+            return None
+        try:
+            return await image.file.to_file()
+        except (discord.NotFound, discord.Forbidden):
+            return None
 
     # ==================== CHANGES ====================
 

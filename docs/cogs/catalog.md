@@ -199,7 +199,7 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
 ### `event_schedule_announcement.py` (`EventScheduleAnnouncementCog`)
 - **Primary Responsibility**: Lets the lead of a claimed event write its announcement and schedule it for 24 hours before departure.
 - **Commands**:
-  - `/schedule-event-announcement`: Shows a dropdown if the lead has several events, then a form, a private preview and a public confirmation that pings only the lead. For a saved announcement it offers Edit and Cancel.
+  - `/schedule-event-announcement`: Shows a dropdown if the lead has several events, then a form for the text and an optional image, a private preview with a member list for each unclear @name, and a public confirmation that pings only the lead. For a saved announcement it offers Edit and Cancel.
 - **Boundaries**: Only a member with an active claim can schedule, edit or cancel. The posting time always follows the departure time of the claim. The hosts of an event share one announcement, which stays as long as one of them leads the event. If someone else takes over completely, they write their own.
 - **Dependencies**: `ScheduledAnnouncementService`, `EventsModel`, `assets/live_dispatch_center_config.json` (`events`).
 

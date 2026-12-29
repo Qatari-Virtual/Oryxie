@@ -4,6 +4,15 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-29 — Mentions and Images in Event Announcements
+
+- `@name` in the form of `/schedule-event-announcement` becomes a real mention, because Discord doesn't offer mentions in forms. If the bot isn't sure who a name is, the preview has a member list to choose from. People who are mentioned get a ping, roles don't.
+- The form has an optional image. The bot keeps it in the weekly thread until it posts the announcement, because Discord soon deletes files from forms. With an image, the bot also needs **Attach Files** in the events channel.
+- A missing @everyone now goes under the heading instead of above it. `@ everyone` counts as @everyone, so it isn't added twice.
+- `discord.py` 2.7 or newer is needed for the image field.
+
+---
+
 ## 2026-12-29 — Scheduling Tip After a Claim
 
 - Someone who claims an event that already has a departure time now also gets the scheduling tip in the weekly thread. Before, it only came after `/set_event_time`.

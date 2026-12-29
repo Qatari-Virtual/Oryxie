@@ -63,7 +63,7 @@ Manager role IDs are constants in that config module.
 | `EventManagementCog` in `cogs/event_management.py` | Provides `/set_event_time`, `/force_send_events`, and `/event_status`. Time changes require a Coordinator, Executive, or Manager; force-send and status require Executive or Manager. |
 | `EventHostsCog` in `cogs/event_hosts.py` | Provides `/set-event-hosts`, with which the CMO chooses how many people can host an event. |
 | `EventExtraRequestsCog` in `cogs/event_extra_requests.py` | Posts requests to lead more than 2 events in the weekly thread, with buttons for the CMO. |
-| `EventScheduleAnnouncementCog` in `cogs/event_schedule_announcement.py` | Provides `/schedule-event-announcement`, with which a lead writes, edits or cancels the announcement of their event. |
+| `EventScheduleAnnouncementCog` in `cogs/event_schedule_announcement.py` | Provides `/schedule-event-announcement`, with which a lead writes, edits or cancels the announcement of their event. `cogs/event_announcement_image.py` keeps its optional image in the weekly thread. |
 | `EventAnnouncementPosterCog` in `cogs/event_announcement_poster.py` | Creates the Discord events of scheduled announcements, posts the announcements 24 hours before departure, and handles later changes. |
 | `EventCoordinatorActivityCog` in `cogs/event_activity_checks.py` | Runs the weekly Coordinator activity check, processes replies to the bot's direct messages, and recovers pending activity notifications. |
 

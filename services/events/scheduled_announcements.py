@@ -36,8 +36,14 @@ GONE_AFTER = timedelta(minutes=15)
 # After a crash, the bot goes on with a half-finished post when this has passed.
 POST_LOCK = timedelta(minutes=5)
 EVERYONE = "@everyone"
-# Discord allows 2,000 characters. The rest is for @everyone and the event link.
+# Also finds "@ everyone" and "@Everyone", which don't ping anyone.
+_EVERYONE = re.compile(r"@ ?everyone\b", re.IGNORECASE)
+# An @ that starts a name. Not in an email address, a link or a finished mention.
+_NAME_START = re.compile(r"(?<![\w<@./])@(?=\S)")
+# Discord allows 2,000 characters. The rest is for @everyone, mentions, which can be
+# longer than the name in the form, and the event link.
 MAX_TEXT_LENGTH = 1800
+MAX_POST_TEXT_LENGTH = 1900
 
 SCHEDULED = "scheduled"
 CANCELLING = "cancelling"
@@ -54,22 +60,109 @@ def load_post_channel_id(path: Path = CONFIG_PATH) -> Optional[int]:
 
 
 def with_one_everyone(text: str) -> str:
-    """The announcement with exactly one @everyone, added at the top if missing."""
-    before, found, after = text.strip().partition(EVERYONE)
-    if not found:
-        return f"{EVERYONE}\n\n{before}"
-    return f"{before}{EVERYONE}{after.replace(EVERYONE, '')}".strip()
+    """The announcement with exactly one @everyone.
 
-
-def text_to_edit(text: str) -> str:
-    """The saved text for the form, without an added @everyone if it doesn't fit."""
-    if len(text) > MAX_TEXT_LENGTH:
-        return text.removeprefix(EVERYONE).lstrip()
-    return text
+    It stays where the lead wrote it. If it's missing, it goes under the heading, or
+    at the top if the text is a single line.
+    """
+    text = text.strip()
+    found = _EVERYONE.search(text)
+    if found:
+        after = re.sub(rf" ?{_EVERYONE.pattern}", "", text[found.end() :], flags=re.I)
+        return f"{text[: found.start()]}{EVERYONE}{after}".strip()
+    heading, _, rest = text.partition("\n")
+    if not rest:
+        return f"{EVERYONE}\n\n{text}"
+    return f"{heading}\n{EVERYONE}\n{rest}"
 
 
 def without_everyone(text: str) -> str:
-    return text.replace(EVERYONE, "").strip()
+    text = re.sub(rf"{_EVERYONE.pattern} ?", "", text, flags=re.IGNORECASE)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+@dataclass(frozen=True)
+class Mentionable:
+    """A member, or a role if there is no username."""
+
+    mention: str
+    names: Tuple[str, ...]
+    username: str = ""
+
+
+def with_mentions(
+    text: str, people: Sequence[Mentionable], chosen: Dict[str, str]
+) -> Tuple[str, List[str]]:
+    """Turn each @name into a mention, because a form can't do that itself.
+
+    `chosen` has the mentions for names that the lead chose a person for. Also returns
+    the names that fit nobody, or more than one person. They stay text.
+    """
+    names = _Names(
+        [
+            *people,
+            *(Mentionable(mention, (name,), name) for name, mention in chosen.items()),
+        ]
+    )
+    pieces, done = [], 0
+    unknown: Dict[str, str] = {}
+    for at in _NAME_START.finditer(text):
+        rest = text[at.end() :]
+        if at.start() < done or re.match(r"(everyone|here)\b", rest, re.IGNORECASE):
+            continue
+        mention, length = names.find(rest)
+        if mention:
+            pieces += [text[done : at.start()], mention]
+            done = at.end() + length
+        elif length:
+            unknown.setdefault(rest[:length].casefold(), rest[:length])
+    return "".join(pieces) + text[done:], list(unknown.values())
+
+
+class _Names:
+    """Finds people by name. Prepared once, because a server has many members."""
+
+    def __init__(self, people: Sequence[Mentionable]):
+        self._names_by_letter: Dict[str, List[Tuple[str, int, Mentionable]]] = {}
+        for person in people:
+            for name in filter(None, {person.username, *person.names}):
+                folded = name.casefold()
+                self._names_by_letter.setdefault(folded[0], []).append(
+                    (folded, len(name), person)
+                )
+        self._words: Dict[str, List[Mentionable]] = {}
+        for person in people:
+            if person.username:
+                words = re.findall(r"\w+", " ".join(person.names).casefold())
+                for word in set(words):
+                    self._words.setdefault(word, []).append(person)
+
+    def find(self, rest: str) -> Tuple[Optional[str], int]:
+        """Who the text after an @ starts with, and the length of that name."""
+        folded = rest.casefold()
+        best: List[Mentionable] = []
+        length = 0
+        for name, name_length, person in self._names_by_letter.get(folded[0], ()):
+            if (
+                name_length >= length
+                and folded.startswith(name)
+                and rest[:name_length].casefold() == name
+                and not re.match(r"\w", rest[name_length:])
+            ):
+                if name_length > length:
+                    best, length = [], name_length
+                if person not in best:
+                    best.append(person)
+        if not best:
+            # Many members have more in their name, for example "Hamza | QRV123".
+            word = re.match(r"[\w.]*", rest).group().rstrip(".")
+            length = len(word)
+            best = self._words.get(word.casefold(), [])
+        if len(best) > 1:
+            # Only a username belongs to a single person.
+            name = rest[:length].casefold()
+            best = [person for person in best if person.username.casefold() == name]
+        return (best[0].mention if len(best) == 1 else None), length
 
 
 def route_airports(route: str) -> Tuple[str, ...]:
@@ -124,6 +217,23 @@ class LedEvent:
         return self.saved.data["text"] if self.saved and self.is_current else ""
 
     @property
+    def written(self) -> str:
+        """The text as the lead wrote it, so with @names instead of mentions."""
+        if not self.text:
+            return ""
+        return self.saved.data.get("written", self.text)
+
+    @property
+    def chosen(self) -> Dict[str, str]:
+        """The mentions for the names that a lead chose a person for."""
+        return self.saved.data.get("chosen", {}) if self.text else {}
+
+    @property
+    def image(self) -> Optional[Dict[str, int]]:
+        """The channel and message where the bot keeps the image, if there is one."""
+        return self.saved.data.get("image") if self.saved and self.is_current else None
+
+    @property
     def is_scheduled(self) -> bool:
         return self.is_current and self.saved.status == SCHEDULED
 
@@ -138,7 +248,7 @@ class LedEvent:
     @property
     def discord_event_version(self) -> str:
         """Changes when something changes that the Discord event shows."""
-        shown = json.dumps([self.name, str(self.departure), self.route, self.text])
+        shown = json.dumps([self.name, str(self.departure), self.route, self.written])
         return hashlib.sha256(shown.encode("utf-8")).hexdigest()[:16]
 
     @property
@@ -188,11 +298,16 @@ class ScheduledAnnouncementService:
         text: str,
         seen_version: Optional[str],
         now: datetime,
+        *,
+        written: Optional[str] = None,
+        chosen: Optional[Dict[str, str]] = None,
+        image: Optional[Dict[str, int]] = None,
     ) -> tuple[Result, Optional[LedEvent]]:
-        """Save a new or edited announcement.
+        """Save a new or edited announcement. Returns the event as it was before.
 
         `seen_version` is the version the member was looking at, so they can't
-        overwrite a change they haven't seen.
+        overwrite a change they haven't seen. `written` is the text before its names
+        became mentions, and `chosen` who the lead chose for them.
         """
         result, event = await self._event_to_change(
             member_id, week_id, event_id, seen_version, now
@@ -204,6 +319,9 @@ class ScheduledAnnouncementService:
         data = {
             **_kept_discord_event(event.saved),
             "text": with_one_everyone(text),
+            "written": text if written is None else written,
+            "chosen": chosen or {},
+            "image": image,
             "written_by": member_id,
             "hosts": list(event.leads),
             "event_name": event.name,
