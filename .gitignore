@@ -22,6 +22,7 @@ google-service-account.json
 *.sqlite
 *.sqlite3
 *.db
+data/
 
 # IDEs
 .vscode/

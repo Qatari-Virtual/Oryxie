@@ -5,10 +5,12 @@ from discord.ext import commands
 from discord import app_commands
 from discord.ui import View, Button, Modal, TextInput
 import asyncio
-import random
 import datetime
-import re
+import json
 import os
+from pathlib import Path
+import random
+import re
 
 # --- CONFIGURATION ---
 TRAINING_CHANNEL_ID = int(os.getenv("TRAINING_CHANNEL_ID"))
@@ -19,29 +21,99 @@ IFATC_ROLE_ID = int(os.getenv("IFATC_ROLE_ID"))
 BRAND_LOGO_URL = "https://cdn.discordapp.com/attachments/1214282648009056317/1214283143037845534/IMG_7370.PNG?ex=6899920d&is=6898408d&hm=78467d8776c850ac0181a7a8d1ec02613d1bdbc0a1f4a3e612b8bd7edd073424&"  # replace with real logo URL
 BRAND_COLOR_RGB = (100, 0, 49)  # maroon #640031
 
-# --- TEST DATA ---
-ALL_QUESTIONS = [
-    {"id": 1, "text": "Match the following:", "options": {'A': 'A->1, B->4, C->3, D->2', 'B': 'A->2, B->4, C->3, D->1', 'C': 'A->3, B->4, C->1, D->2', 'D': 'A->3, B->1, C->4, D->2'}, "correct": "D", "timeout": 300, "image": "https://cdn.discordapp.com/attachments/1150347101205696562/1505539376292171796/unnamed_1.png?ex=6a0afe4e&is=6a09acce&hm=d345ded0c03e3a576b9c98061e52233179021fb18dcaaa325c444a414f9715c9"},
-    {"id": 2, "text": "What are the maximum **preferred speeds** during taxi according to the User Guide?", "options": {'A': 'Straight line -> 15 knots, Turns -> 15 knots', 'B': 'Straight line -> 35 knots, Turns -> 5 knots', 'C': 'Straight line -> 25 knots, Turns -> 10 knots', 'D': 'Straight line -> 25 knots, Turns -> 5 knots'}, "correct": "C", "timeout": 180, "image": None},
-    {"id": 3, "text": "You are Qatari 005CR, you are departing west from OTHH to OERK from runway 34R, what will be your take off announcement?", "options": {'A': 'Qatari 005CR, taking off runway 34R, departing east', 'B': 'Qatari 005CR, taking off runway 34L, departing west', 'C': 'Qatari 005CR, taking off runway 34R, Remaining in pattern', 'D': 'Qatari 005CR, taking off runway 34R, departing west'}, "correct": "D", "timeout": 180, "image": None},
-    {"id": 4, "text": "If an airport's elevation is 1,500 feet, what would typically be the pattern work altitude for jet aircraft and propeller aircraft (props) in MSL?", "options": {'A': 'Jet: 2,500 ft | Prop: 2,000 ft', 'B': 'Jet: 2,000 ft | Prop: 1,500 ft', 'C': 'Jet: 3,000 ft | Prop: 2,500 ft', 'D': 'Jet: 2,000 ft | Prop: 2,000 ft'}, "correct": "C", "timeout": 300, "image": None},
-    {"id": 5, "text": "You are flying eastbound (heading between 000° and 179°) under IFR rules. According to standard semicircular rules for cruising altitudes, which of the following is the correct flight level?", "options": {'A': 'FL320', 'B': 'FL335', 'C': 'FL330', 'D': 'FL340'}, "correct": "C", "timeout": 180, "image": None},
-    {"id": 6, "text": "Match the aircrafts with the correct Cruise speeds:", "options": {'A': 'A->1, B->2, C->3, D->3', 'B': 'A->3, B->1, C->2, D->1', 'C': 'A->3, B->1, C->1, D->2', 'D': 'A->2, B->3, C->1, D->1'}, "correct": "C", "timeout": 300, "image": "https://cdn.discordapp.com/attachments/1150347101205696562/1505538668511887441/unnamed.png?ex=6a0afda6&is=6a09ac26&hm=a7c71d6be19f02fa7798b8af4e960479330fb9e5a50ba3d5e0d0f2dd1bcaa3ba"},
-    {"id": 7, "text": "You are approaching OERK runway 33R as shown in the figure and ATC is not present there. What will be the order of your UNICOM announcements according to the figure?", "options": {'A': 'Inbound -> right base -> Right downwind -> final', 'B': 'Inbound -> left base -> left downwind -> final', 'C': 'Inbound -> right Downwind -> Right base -> final', 'D': 'right downwind -> right base -> Inbound -> final'}, "correct": "C", "timeout": 300, "image": "https://cdn.discordapp.com/attachments/1150347101205696562/1505536879888437269/unnamed.jpg?ex=6a0afbfb&is=6a09aa7b&hm=9428822a95f92cd49e958f4b1221435563bbac57ee62ac8516cec7b1cbd57552"},
-    {"id": 8, "text": "To ensure safe and realistic operation in Infinite Flight, at what ground speed should you typically disengage reverse thrust?", "options": {'A': '30 knots', 'B': '45 knots', 'C': '50 knots', 'D': '60 knots'}, "correct": "D", "timeout": 180, "image": None},
-    {"id": 9, "text": "Based on the diagram, choose the option that correctly identifies the numbered positions of the traffic pattern.", "options": {'A': '1-Downwind, 2-Base, 3-Upwind, 4-Final', 'B': '1-Upwind, 2-Downwind, 3-Crosswind, 5-Base', 'C': '1-Upwind, 2-Crosswind, 3-Downwind, 4-Base', 'D': '2-Final, 3-Base, 4-Downwind, 5-Crosswind'}, "correct": "C", "timeout": 300, "image": "https://cdn.discordapp.com/attachments/1150347101205696562/1505538984359624774/unnamed_1.jpg?ex=6a0afdf1&is=6a09ac71&hm=f07a30690d9ba0eea2e62fcdd1af1f655fe936938a6c9bc0ccb8c0d61a49526a"},
-    {"id": 10, "text": 'The "Check In" command should only be used for which of the following frequencies?', "options": {'A': 'Center, Approach', 'B': 'Approach, Tower', 'C': 'Tower, Departure', 'D': 'Center, Departure'}, "correct": "D", "timeout": 180, "image": None},
-    {"id": 11, "text": "When approaching an airport with an Approach frequency open, which one is the right procedure assuming flying IFR? (Without prior Center hand-off)", "options": {'A': 'When at or below 18000 ft and within 50 nm to destination, tune into approach...', 'B': 'When at or below 10000 ft and within 40 nm to destination, tune into approach...', 'C': 'When at or below 15000 ft and within 60 nm to destination, tune into approach...', 'D': 'When at or below 12000 ft and within 40 nm to destination, tune into approach...'}, "correct": "A", "timeout": 180, "image": None},
-    {"id": 12, "text": "You are approaching OTHH to land. Active frequencies are Tower and Ground, but no active Approach. What will be your first request to Tower?", "options": {'A': 'Inbound on the Visual runway', 'B': 'Requesting Transition', 'C': 'Inbound on the ILS runway', 'D': 'Inbound for landing'}, "correct": "D", "timeout": 180, "image": None},
-    {"id": 13, "text": "You are approaching OTHH. Approach clears you for the ILS and hands you to Tower. What is your initial call?", "options": {'A': 'Inbound on the Visual runway', 'B': 'Requesting Transition', 'C': 'Inbound on the ILS runway', 'D': 'Inbound for landing'}, "correct": "C", "timeout": 180, "image": None},
-    {"id": 14, "text": "What is the standard minimum horizontal and vertical separation between two aircraft under IFR control?", "options": {'A': '3nm and 1000ft', 'B': '5nm and 2000ft', 'C': '3nm and 500ft', 'D': '10nm and 1000ft'}, "correct": "A", "timeout": 180, "image": None},
-    {"id": 15, "text": 'What is the correct procedure after receiving the instruction "Taxi to runway, contact Tower when ready"?', "options": {'A': 'Stop at the hold short line, request frequency change, then call Tower.', 'B': 'When at the runway, switch to Tower frequency and request takeoff.', 'C': 'Enter the runway, then request takeoff.', 'D': 'None of these.'}, "correct": "B", "timeout": 180, "image": None},
-    {"id": 16, "text": "Which command is the right one to use when exiting a runway on UNICOM?", "options": {'A': 'Clear of all runways', 'B': 'Request frequency change', 'C': 'Request taxi to park', 'D': 'Announce taxi to parking'}, "correct": "A", "timeout": 180, "image": None},
-    {"id": 17, "text": "When ready for pushback at a busy airport, which procedure is most advised?", "options": {'A': 'Request pushback without checking.', 'B': "Pushback even if an aircraft is blocking the taxiway.", 'C': 'Check surroundings, if clear, request pushback.', 'D': 'Request pushback immediately and let ATC handle it.'}, "correct": "C", "timeout": 180, "image": None},
-    {"id": 18, "text": "If you are arriving at OTHH from the west and the wind is 100 at 12 knots, which runway should you plan to land on?", "options": {'A': '34R', 'B': '16L', 'C': 'I will divert', 'D': 'We can land on anyone'}, "correct": "B", "timeout": 180, "image": None},
-    {"id": 19, "text": "How many concourses does Hamad Intl' have?", "options": {'A': '4 concourses', 'B': '5 concourses', 'C': '3 concourses', 'D': '6 concourses'}, "correct": "B", "timeout": 180, "image": None},
-    {"id": 20, "text": "What is the ceiling of the Airbus A321 aircraft?", "options": {'A': '40,000ft', 'B': '41,000ft', 'C': '42,000ft', 'D': '39,000ft'}, "correct": "D", "timeout": 180, "image": None}
-]
+BASE_DIR = Path(__file__).resolve().parent.parent
+QUESTIONS_PATH = BASE_DIR / "assets" / "written_test_questions.json"
+HISTORY_PATH = BASE_DIR / "data" / "written_test_history.json"
+TEST_QUESTION_COUNT = 20
+QUESTIONS_PER_CATEGORY = 10  # 10 aircraft + 10 unicom_atc = 20 per test
+PASS_SCORE = 16
+
+
+def _load_questions() -> list[dict]:
+    with open(QUESTIONS_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+ALL_QUESTIONS = _load_questions()
+
+
+def _load_history() -> dict:
+    if not HISTORY_PATH.exists():
+        return {}
+    try:
+        with open(HISTORY_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_history(history: dict) -> None:
+    try:
+        HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(HISTORY_PATH, "w", encoding="utf-8") as f:
+            json.dump(history, f, indent=2)
+    except Exception as exc:
+        print(f"Warning: could not persist written test history: {exc}")
+
+
+def _pick_category_questions(pool: list[dict], seen_ids: set[str], last_ids: set[str], count: int) -> list[dict]:
+    """Pick `count` questions prioritizing unseen IDs, then non-recent IDs on wrap-around."""
+    unseen = [q for q in pool if q["id"] not in seen_ids]
+    if len(unseen) >= count:
+        return random.sample(unseen, k=count)
+
+    # Fewer than `count` unseen left: take all remaining unseen first, then refill from non-last_ids
+    chosen = list(unseen)
+    chosen_ids = {q["id"] for q in chosen}
+    need = count - len(chosen)
+
+    non_recent = [q for q in pool if q["id"] not in last_ids and q["id"] not in chosen_ids]
+    if len(non_recent) >= need:
+        chosen.extend(random.sample(non_recent, k=need))
+        return chosen
+
+    chosen.extend(non_recent)
+    chosen_ids.update(q["id"] for q in non_recent)
+    remaining = [q for q in pool if q["id"] not in chosen_ids]
+    chosen.extend(random.sample(remaining, k=min(count - len(chosen), len(remaining))))
+    return chosen
+
+
+def select_questions_for_user(user_id: int) -> list[dict]:
+    """
+    Pick 20 balanced questions (10 aircraft + 10 UNICOM/ATC) across Sets A, B, and C
+    without repeating previously seen questions until the 60-question bank is exhausted.
+    """
+    history = _load_history()
+    uid = str(user_id)
+    entry = history.get(uid, {})
+    seen_ids = set(entry.get("seen_ids", []))
+    last_ids = set(entry.get("last_ids", []))
+
+    aircraft_pool = [q for q in ALL_QUESTIONS if q.get("category") == "aircraft"]
+    unicom_pool = [q for q in ALL_QUESTIONS if q.get("category") == "unicom_atc"]
+
+    # If either pool has fewer than 10 unseen left, start a fresh cycle excluding last_ids
+    aircraft_unseen_count = sum(1 for q in aircraft_pool if q["id"] not in seen_ids)
+    unicom_unseen_count = sum(1 for q in unicom_pool if q["id"] not in seen_ids)
+    if aircraft_unseen_count < QUESTIONS_PER_CATEGORY or unicom_unseen_count < QUESTIONS_PER_CATEGORY:
+        seen_ids = set(last_ids)
+
+    picked = (
+        _pick_category_questions(aircraft_pool, seen_ids, last_ids, QUESTIONS_PER_CATEGORY)
+        + _pick_category_questions(unicom_pool, seen_ids, last_ids, QUESTIONS_PER_CATEGORY)
+    )
+    random.shuffle(picked)
+
+    new_ids = [q["id"] for q in picked]
+    updated_seen = list(seen_ids.union(new_ids))
+    history[uid] = {
+        "seen_ids": updated_seen,
+        "last_ids": new_ids,
+    }
+    _save_history(history)
+    return picked
 
 # --- SELF-CONTAINED UI CLASSES ---
 
@@ -348,11 +420,16 @@ class TrainingCogV2(commands.Cog, name="Training V2"):
     async def run_test_session(self, interaction: discord.Interaction):
         user = interaction.user; channel = interaction.channel
         try:
-            self.active_tests[user.id] = {"score": 0, "wrong_answers": [], "messages": []}
+            questions = select_questions_for_user(user.id)
+            self.active_tests[user.id] = {
+                "score": 0,
+                "total_questions": len(questions),
+                "wrong_answers": [],
+                "messages": [],
+            }
             written_test_role = interaction.guild.get_role(WRITTEN_TEST_ROLE_ID)
             if written_test_role and written_test_role not in user.roles:
                 await user.add_roles(written_test_role)
-            questions = random.sample(population=ALL_QUESTIONS, k=len(ALL_QUESTIONS))
             start_msg = await interaction.followup.send(f"The test for {user.mention} is starting!", ephemeral=False)
             self.active_tests[user.id]["messages"].append(start_msg)
             for i, q_data in enumerate(questions):
@@ -397,12 +474,13 @@ class TrainingCogV2(commands.Cog, name="Training V2"):
         user = interaction.user
         channel = interaction.channel
         
-        passed = test_data["score"] >= 16
+        passed = test_data["score"] >= PASS_SCORE
+        total_questions = test_data.get("total_questions", TEST_QUESTION_COUNT)
         recruiter_ping = f"<@&{RECRUITER_ROLE_ID}>"
         
         embed = discord.Embed(title="Written Test Results", color=discord.Color.green() if passed else discord.Color.red())
         embed.add_field(name="Examinee", value=user.mention, inline=False)
-        embed.add_field(name="Score", value=f"{test_data['score']}/{len(ALL_QUESTIONS)}", inline=True)
+        embed.add_field(name="Score", value=f"{test_data['score']}/{total_questions}", inline=True)
         embed.add_field(name="Status", value="PASSED" if passed else "FAILED", inline=True)
        
         
