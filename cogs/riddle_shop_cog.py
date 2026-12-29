@@ -1,17 +1,18 @@
 """Riddle Shop: spend riddle points on flight hours, a multiplier or a role.
 
 Separate from the Cookie shop in `cogs/shop_cog.py`. Prices come from the bot's
-settings, and balance checks and refunds live in `services/riddle_service.py`.
+settings, and balance checks, stock and refunds live in `services/riddle_service.py`.
 """
 
 import asyncio
 import logging
 import re
+from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from cogs.cog_helpers import (
     EMBED_COLOR,
@@ -31,6 +32,7 @@ SHOP_FOOTER = "Riddle Shop"
 SHOP_HISTORY_LIMIT = 100
 MENU_TIMEOUT_SECONDS = 180
 PENDING_LIMIT = 5
+RETRY_DELAY = timedelta(minutes=5)
 
 # Item key in the settings: (name, description)
 ITEMS = {
@@ -54,6 +56,10 @@ def item_name(item_key: str) -> str:
     return ITEMS.get(item_key, (item_key, ""))[0]
 
 
+def _stock_text(left: int) -> str:
+    return f"{left} left" if left else "sold out"
+
+
 def _is_shop_message(message: discord.Message) -> bool:
     return any(embed.footer.text == SHOP_FOOTER for embed in message.embeds)
 
@@ -69,9 +75,7 @@ class ShopView(discord.ui.View):
         label="Buy", style=discord.ButtonStyle.success, custom_id="riddle_shop:buy"
     )
     async def buy(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_message(
-            "What would you like to buy?", view=ItemView(self.cog), ephemeral=True
-        )
+        await self.cog.show_items(interaction)
 
     @discord.ui.button(
         label="My Points",
@@ -95,14 +99,15 @@ class ShopView(discord.ui.View):
 
 
 class ItemSelect(discord.ui.Select):
-    def __init__(self, cog: "RiddleShopCog"):
+    def __init__(self, cog: "RiddleShopCog", stock: Dict[str, int]):
         super().__init__(
             placeholder="Choose an item",
             options=[
                 discord.SelectOption(
                     label=item_name(key),
                     value=key,
-                    description=count(price, "point"),
+                    description=count(price, "point")
+                    + (f", {_stock_text(stock[key])}" if key in stock else ""),
                 )
                 for key, price in cog.config.shop_prices.items()
             ],
@@ -114,9 +119,9 @@ class ItemSelect(discord.ui.Select):
 
 
 class ItemView(discord.ui.View):
-    def __init__(self, cog: "RiddleShopCog"):
+    def __init__(self, cog: "RiddleShopCog", stock: Dict[str, int]):
         super().__init__(timeout=MENU_TIMEOUT_SECONDS)
-        self.add_item(ItemSelect(cog))
+        self.add_item(ItemSelect(cog, stock))
 
 
 class ConfirmView(discord.ui.View):
@@ -217,16 +222,88 @@ class RiddleShopCog(commands.Cog):
         self.staff_roles = roles_at_or_above(self.config.minimum_staff_role)
         # Stops one purchase being delivered and refunded at the same time.
         self._purchase_lock = asyncio.Lock()
+        # The public shop message, and what it shows now.
+        self._shop_message: Optional[discord.Message] = None
+        self._searched_shop_message = False
+        self._shown_shop: Optional[Dict[str, Any]] = None
+        self._shop_message_lock = asyncio.Lock()
+        self._retry_at: Optional[datetime] = None
 
     async def cog_load(self):
         # Keeps the buttons on existing messages working after a restart.
         self.bot.add_view(ShopView(self))
         self.bot.add_dynamic_items(PurchaseButton)
+        self.keep_shop_updated.start()
 
     async def cog_unload(self):
+        self.keep_shop_updated.cancel()
         self.bot.remove_dynamic_items(PurchaseButton)
 
+    # ==================== SHOP MESSAGE ====================
+
+    @tasks.loop(minutes=1)
+    async def keep_shop_updated(self):
+        """Show sales, refunds and new stock by editing the one shop message."""
+        now = utc_now()
+        if self._retry_at and now < self._retry_at:
+            return
+        try:
+            await self._update_shop_message()
+            self._retry_at = None
+        except Exception:
+            self._retry_at = now + RETRY_DELAY
+            logger.exception("Could not update the Riddle Shop message")
+
+    @keep_shop_updated.before_loop
+    async def before_keep_shop_updated(self):
+        await self.bot.wait_until_ready()
+
+    async def _find_shop_message(self) -> Optional[discord.Message]:
+        channel = await get_channel(self.bot, self.config.shop_channel_id)
+        async for message in channel.history(limit=SHOP_HISTORY_LIMIT):
+            if message.author.id == self.bot.user.id and _is_shop_message(message):
+                return message
+        return None
+
+    async def _update_shop_message(self) -> Optional[discord.Message]:
+        """Edit the shop message if something changed. Returns None if there is none."""
+        async with self._shop_message_lock:
+            if self._shop_message is None and not self._searched_shop_message:
+                self._shop_message = await self._find_shop_message()
+                self._searched_shop_message = True
+            if self._shop_message is None:
+                return None
+            embed = await self._shop_embed()
+            if embed.to_dict() != self._shown_shop:
+                try:
+                    await self._shop_message.edit(embed=embed, view=ShopView(self))
+                except discord.NotFound:
+                    # Staff deleted it, and can post it again with the command.
+                    self._shop_message = self._shown_shop = None
+                    return None
+                self._shown_shop = embed.to_dict()
+            return self._shop_message
+
     # ==================== MEMBERS ====================
+
+    async def show_items(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            stock = await self.service.stock_left()
+        except Exception:
+            logger.exception("Could not load the Riddle Shop stock")
+            await interaction.followup.send(UNAVAILABLE_MESSAGE, ephemeral=True)
+            return
+        await interaction.followup.send(
+            "What would you like to buy?", view=ItemView(self, stock), ephemeral=True
+        )
+
+    def _sold_out_message(self) -> str:
+        restock = self.service.next_restock(utc_now())
+        return (
+            "Sold out. New stock comes with the next riddle, planned for "
+            f"{timestamp(restock)}."
+        )
 
     async def show_balance(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -274,6 +351,8 @@ class RiddleShopCog(commands.Cog):
                 "This item needs a pilot account, and I couldn't find yours. "
                 "Please contact staff."
             )
+        if (await self.service.stock_left()).get(item_key) == 0:
+            return self._sold_out_message()
         missing = self.config.shop_prices[item_key] - balance
         if missing > 0:
             return f"You need {count(missing, 'more point')} for this."
@@ -313,6 +392,8 @@ class RiddleShopCog(commands.Cog):
             )
         if result.status is PurchaseStatus.ALREADY_OWNED:
             return "You already bought this role."
+        if result.status is PurchaseStatus.SOLD_OUT:
+            return f"{self._sold_out_message()} Your points were not used."
         if result.status is not PurchaseStatus.PURCHASED:
             return "This item is no longer sold."
 
@@ -461,21 +542,35 @@ class RiddleShopCog(commands.Cog):
             interaction, self.staff_roles, self.config.minimum_staff_role
         )
 
-    def _shop_embed(self) -> discord.Embed:
+    async def _shop_embed(self) -> discord.Embed:
+        stock = await self.service.stock_left()
+        restock = timestamp(self.service.next_restock(utc_now()))
         embed = discord.Embed(
             title="🛍️ Riddle Shop",
-            description="Solve the weekly riddle to earn points, then spend them here.",
+            description=(
+                "Solve the weekly riddle to earn points, then spend them here.\n"
+                f"Every new riddle restocks the shop. Next one: {restock}"
+            ),
             color=EMBED_COLOR,
         )
         for key, price in self.config.shop_prices.items():
             description = ITEMS.get(key, ("", ""))[1]
+            left = f" · {_stock_text(stock[key])}" if key in stock else ""
             embed.add_field(
                 name=item_name(key),
-                value=f"**{count(price, 'point')}**\n{description}",
+                value=f"**{count(price, 'point')}**{left}\n{description}",
                 inline=False,
             )
         embed.set_footer(text=SHOP_FOOTER)
         return embed
+
+    async def _post_shop_message(self) -> discord.Message:
+        async with self._shop_message_lock:
+            channel = await get_channel(self.bot, self.config.shop_channel_id)
+            embed = await self._shop_embed()
+            self._shop_message = await channel.send(embed=embed, view=ShopView(self))
+            self._shown_shop = embed.to_dict()
+            return self._shop_message
 
     @app_commands.command(
         name="riddle-shop-post",
@@ -487,16 +582,14 @@ class RiddleShopCog(commands.Cog):
             return
         await interaction.response.defer(ephemeral=True)
         try:
-            channel = await get_channel(self.bot, self.config.shop_channel_id)
-            async for message in channel.history(limit=SHOP_HISTORY_LIMIT):
-                if message.author.id == self.bot.user.id and _is_shop_message(message):
-                    await message.edit(embed=self._shop_embed(), view=ShopView(self))
-                    text = f"Updated the Riddle Shop: {message.jump_url}"
-                    break
+            # Look and edit again, even if the bot thinks nothing changed.
+            self._shop_message = self._shown_shop = None
+            self._searched_shop_message = False
+            message = await self._update_shop_message()
+            if message:
+                text = f"Updated the Riddle Shop: {message.jump_url}"
             else:
-                message = await channel.send(
-                    embed=self._shop_embed(), view=ShopView(self)
-                )
+                message = await self._post_shop_message()
                 text = f"Posted the Riddle Shop: {message.jump_url}"
         except Exception:
             logger.exception("Could not post the Riddle Shop")

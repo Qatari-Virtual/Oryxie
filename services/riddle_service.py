@@ -49,6 +49,8 @@ class RiddleConfig:
     streak_bonus_percent_per_riddle: int
     streak_bonus_max_percent: int
     shop_prices: Dict[str, int]
+    # For all members together. Items that aren't listed never sell out.
+    shop_weekly_stock: Dict[str, int]
 
     @classmethod
     def load(cls, path: Path = CONFIG_PATH) -> "RiddleConfig":
@@ -92,6 +94,7 @@ class PurchaseStatus(Enum):
     UNKNOWN_ITEM = "unknown_item"
     ALREADY_OWNED = "already_owned"
     NOT_ENOUGH_POINTS = "not_enough_points"
+    SOLD_OUT = "sold_out"
 
 
 @dataclass(frozen=True)
@@ -375,6 +378,19 @@ class RiddleService:
 
     # ==================== SHOP ====================
 
+    async def stock_left(self) -> Dict[str, int]:
+        """What is left of each limited item. Every new riddle restocks the shop."""
+        riddle = await self.model.get_latest_posted_riddle()
+        sold = await self.model.count_sold_since(riddle["posted_at"] if riddle else None)
+        return {
+            item_key: max(stock - sold.get(item_key, 0), 0)
+            for item_key, stock in self.config.shop_weekly_stock.items()
+        }
+
+    def next_restock(self, now: datetime) -> datetime:
+        """When the next riddle, and with it new stock, is planned."""
+        return self._post_schedule.next(utc_naive(now))
+
     async def purchase(
         self, discord_id: int, item_key: str, now: datetime
     ) -> PurchaseResult:
@@ -388,6 +404,8 @@ class RiddleService:
                 discord_id, item_key
             ):
                 return PurchaseResult(PurchaseStatus.ALREADY_OWNED, cost=cost)
+            if (await self.stock_left()).get(item_key) == 0:
+                return PurchaseResult(PurchaseStatus.SOLD_OUT, cost=cost)
 
             purchase_id = await self.model.create_purchase(
                 discord_id, item_key, cost, utc_naive(now)

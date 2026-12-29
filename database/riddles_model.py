@@ -421,6 +421,18 @@ class RiddlesModel:
         )
         return row is not None
 
+    async def count_sold_since(self, since: Optional[datetime]) -> Dict[str, int]:
+        """How many of each item were sold since a time, without refunded ones."""
+        rows = await self.db.fetch_all_or_raise(
+            """
+            SELECT item_key, COUNT(*) AS sold FROM riddle_shop_purchases
+            WHERE (%s IS NULL OR created_at >= %s) AND status <> %s
+            GROUP BY item_key
+            """,
+            (since, since, self.PURCHASE_CANCELLED),
+        )
+        return {row["item_key"]: int(row["sold"]) for row in rows}
+
     async def fulfill_purchase(self, purchase_id: int, staff_id: int) -> bool:
         """Mark a pending purchase as delivered. Returns False if not pending."""
         changed = await self.db.execute_or_raise(

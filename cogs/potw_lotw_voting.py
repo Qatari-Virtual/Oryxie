@@ -19,8 +19,6 @@ from discord.ext import commands, tasks
 
 from cogs.cog_helpers import count, get_channel, require_staff, timestamp, utc_now
 from cogs.potw_lotw_message import (
-    SUBMISSIONS_CHANNEL_NAME,
-    find_submissions_channel,
     ordinal,
 )
 from services.potw_lotw_service import (
@@ -48,7 +46,6 @@ SELECT_LIMIT = 25
 CONFIRM_TIMEOUT_SECONDS = 180
 THREAD_ARCHIVE_MINUTES = 4320
 STAFF_INTRO = "📋 **Staff check**"
-ENTERTAINMENT_ROLE_NAME = "Entertainment"
 PUBLIC_INTRO = "Time To Vote!"
 WINNER_INTRO = "🏆 **Winner!**"
 # Used if the winner role is missing. Otherwise the role itself is shown.
@@ -480,8 +477,7 @@ class PotwLotwVotingCog(commands.Cog):
     def _is_photo_post(self, channel: Any) -> bool:
         return (
             isinstance(channel, discord.Thread)
-            and channel.parent is not None
-            and channel.parent.name == SUBMISSIONS_CHANNEL_NAME
+            and channel.parent_id == self.config.submissions_channel_id
         )
 
     @commands.Cog.listener()
@@ -529,10 +525,11 @@ class PotwLotwVotingCog(commands.Cog):
         """Ask on posts that were made while the bot was offline."""
         if not any(row["status"] == self.model.ROUND_COLLECTING for row in rounds):
             return
-        forum = find_submissions_channel(self.bot.get_all_channels())
+        forum = self.bot.get_channel(self.config.submissions_channel_id)
         if not isinstance(forum, discord.ForumChannel):
             logger.warning(
-                "There is no forum channel named %s", SUBMISSIONS_CHANNEL_NAME
+                "The submissions channel %s is not a forum the bot can see",
+                self.config.submissions_channel_id,
             )
             return
         threads = list(forum.threads)
@@ -1134,15 +1131,15 @@ class PotwLotwVotingCog(commands.Cog):
     async def _post_public_intro(
         self, channel: discord.abc.Messageable, category: str, finalist_count: int
     ) -> int:
-        role = discord.utils.get(channel.guild.roles, name=ENTERTAINMENT_ROLE_NAME)
+        role_id = self.config.entertainment_role_id
         message = await channel.send(
             public_announcement(
                 category,
                 finalist_count,
-                role.mention if role else f"@{ENTERTAINMENT_ROLE_NAME}",
+                f"<@&{role_id}>",
             ),
             allowed_mentions=discord.AllowedMentions(
-                everyone=False, users=False, roles=[role] if role else False
+                everyone=False, users=False, roles=[discord.Object(role_id)]
             ),
         )
         return message.id

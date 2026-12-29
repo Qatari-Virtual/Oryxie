@@ -3,7 +3,6 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable
 
 import discord
 from discord import app_commands
@@ -40,13 +39,6 @@ def ordinal(number: int) -> str:
 
 def week_heading(month: int, week_number: int) -> str:
     return f"{ordinal(week_number)} Week of {calendar.month_name[month]}"
-
-
-def find_submissions_channel(
-    channels: Iterable[discord.abc.GuildChannel],
-) -> discord.abc.GuildChannel | None:
-    """The submissions channel is a forum, so `guild.text_channels` lacks it."""
-    return discord.utils.get(channels, name=SUBMISSIONS_CHANNEL_NAME)
 
 
 def month_week_options(year: int, month: int) -> list[discord.SelectOption]:
@@ -106,20 +98,24 @@ def announcement_content(
 
 @dataclass(frozen=True)
 class AnnouncementMentions:
-    """The channel and role named in an announcement, or plain names if missing."""
+    """The channel and role named in an announcement."""
 
     submissions: str
     entertainment: str
-    entertainment_role: discord.Role | None
+    entertainment_role: discord.Object | None
 
     @classmethod
-    def from_guild(cls, guild: discord.Guild | None) -> "AnnouncementMentions":
-        channel = find_submissions_channel(guild.channels) if guild else None
-        role = discord.utils.get(guild.roles, name="Entertainment") if guild else None
+    def from_settings(
+        cls, photo_service: PotwLotwService | None
+    ) -> "AnnouncementMentions":
+        """Plain names if the settings could not be loaded."""
+        if photo_service is None:
+            return cls(f"#{SUBMISSIONS_CHANNEL_NAME}", "@Entertainment", None)
+        config = photo_service.config
         return cls(
-            channel.mention if channel else f"#{SUBMISSIONS_CHANNEL_NAME}",
-            role.mention if role else "@Entertainment",
-            role,
+            f"<#{config.submissions_channel_id}>",
+            f"<@&{config.entertainment_role_id}>",
+            discord.Object(config.entertainment_role_id),
         )
 
 
@@ -437,7 +433,7 @@ class PotwLotwMessageCog(commands.Cog):
             message_type=message_type.value,
             topic=topic,
             calendar_options=calendar_week_options(now),
-            mentions=AnnouncementMentions.from_guild(interaction.guild),
+            mentions=AnnouncementMentions.from_settings(self.bot.potw_lotw_service),
         )
         image_path = IMAGE_FILES[message_type.value]
 
