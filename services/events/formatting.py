@@ -41,6 +41,11 @@ def clean_claimant_name(value) -> Optional[str]:
     return clean_name or None
 
 
+def lead_name(value) -> Optional[str]:
+    """A name as it is written in the Lead text, where commas separate the hosts."""
+    return clean_claimant_name(str(value or "").replace(",", " "))
+
+
 def hidden_text_marker(marker_input: str) -> str:
     digest = hashlib.sha256(marker_input.encode("ascii")).digest()[:8]
     return "\u2063" + "".join(

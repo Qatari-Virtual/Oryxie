@@ -22,6 +22,7 @@ from services.events.formatting import (
     event_from_record as _event_from_record,
     event_record_date as _event_record_date,
     hidden_message_marker as _hidden_message_marker,
+    lead_name,
     hidden_text_marker as _hidden_text_marker,
     announcement_event_lead as _announcement_event_lead,
     is_announcement_reminder,
@@ -1612,10 +1613,7 @@ class EventsService:
                         name = claimant_name
                     else:
                         name = await self._find_claimant_name(claim)
-                    # The names are separated by commas.
-                    names[member_id] = _clean_claimant_name(
-                        (name or "").replace(",", " ")
-                    ) or ""
+                    names[member_id] = lead_name(name) or ""
                 nameless_hosts = [
                     claim["claimed_by"]
                     for claim in hosts

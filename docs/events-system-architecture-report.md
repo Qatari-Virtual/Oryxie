@@ -111,7 +111,7 @@ table and selected column names using `INFORMATION_SCHEMA` reads; it contains no
 | `events_weekly_claim_sync` | Current code expects one durable synchronization record per week/event with `status` and `last_error`, as well as `week_id` and `event_id`. Claim, cancellation, and time-change database transactions insert or re-pend this record. The recovery worker selects pending records and marks successful work complete. No retry count, lease, revision, or per-destination progress is modeled here. | Written by `EventsModel` claim/time/cancellation methods; read and updated by `EventsService.reconcile_claim_synchronization()`. It relates to the event, publication, and claims by week/event. The model uses `ON DUPLICATE KEY UPDATE`, so the manually managed table needs a suitable unique key for `(week_id, event_id)`; current startup validation checks required columns, not that index. |
 | `events_force_send_audit` | Records the week, initiating user, action, and timestamp for force-send/republish operations. | Written by `EventsModel.add_force_send_audit()` from the authorized force-send flow. It is an audit record keyed by week, not the publication itself. |
 | `events_coordinator_activity_checks` | One activity-check record per Coordinator/week, including whether there was an opportunity, active claim count, DM state and message ID/time, response text/time, staff notification states/message IDs, timeout state/time, and errors. The model writes production activity rows with `is_test = 0` and excludes test-marked historical rows from production processing. | `CoordinatorActivityService` and `EventCoordinatorActivityCog`. It draws the week's publication, event, and claim history from the other tables. |
-| `events_blank_schedule_reminders` | Also holds the saved items of `EventsModel` (keys starting with `A`, `H` or `L`, with JSON in `last_error`): scheduled announcements, host limits and extra-event requests. Otherwise: One durable check/reminder record per upcoming week, including status, check lease token/expiry, sent message ID, and last error. It prevents duplicate weekly reminders and distinguishes “not needed,” retryable checks, and uncertain delivery. | `EventsService.send_blank_schedule_reminder_if_due()` and `EventsAnnouncementCog`. It is keyed by week identifier, independent of claim rows. |
+| `events_blank_schedule_reminders` | Also holds the saved items of `EventsModel` (keys starting with `A`, `H`, `L` or `R`, with JSON in `last_error`): scheduled announcements, host limits, extra-event requests and sent Thursday reminders. Otherwise: One durable check/reminder record per upcoming week, including status, check lease token/expiry, sent message ID, and last error. It prevents duplicate weekly reminders and distinguishes “not needed,” retryable checks, and uncertain delivery. | `EventsService.send_blank_schedule_reminder_if_due()` and `EventsAnnouncementCog`. It is keyed by week identifier, independent of claim rows. |
 
 ### Relationships in plain language
 
@@ -243,13 +243,20 @@ in `events_force_send_audit`.
 `/event_status` reports current schedule, claims, publication IDs, channel
 availability, last sheet retrieval time, and reminder counts.
 
-`EventCoordinatorActivityCog` runs on Monday at 00:00 UTC for the previous
+`EventCoordinatorActivityCog` runs on Monday at 11:00 UTC for the previous
 week. `CoordinatorActivityService` checks whether each eligible Coordinator had
-an opportunity to claim an event and counts their active claims. It sends a
-direct message when an opportunity existed but the active-claim count is zero,
-accepts replies to that specific DM, and posts staff-channel status. The CMO
-and Marketing Manager roles are mentioned on response/timeout notices; the
-initial status embed does not ping them.
+an opportunity to claim an event, which means that a host spot was free. It counts
+their active claims and the events where the sheet lists them as lead. It sends a
+direct message when an opportunity existed but that count is zero, accepts the form
+behind its button, a reply or a normal DM within 7 days, and posts staff-channel
+status. The CMO and Marketing Manager roles are mentioned on response/timeout
+notices; the initial status embed does not ping them. The texts are in
+`services/events/activity_messages.py`.
+
+After the check, one weekly report is posted in the staff channel. The bot finds it
+again by its footer, so a restart doesn't post it twice. On Thursday from 11:00 UTC,
+`remind_idle_coordinators` sends a DM to Coordinators without an event while events
+are still free. It is saved before sending, so nobody gets it twice.
 
 ## 5. Synchronization and recovery
 

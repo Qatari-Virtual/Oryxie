@@ -19,6 +19,7 @@ class EventsSchemaValidationError(RuntimeError):
 SCHEDULED_ANNOUNCEMENT = "A"
 HOST_LIMIT = "H"
 EXTRA_EVENT_REQUEST = "L"
+COORDINATOR_REMINDER = "R"
 _HOST_LIMIT_SET = "set"
 # The most people who can host one event. active_claim is the host's spot, 1 to 5.
 MAX_HOSTS = 5
@@ -29,7 +30,12 @@ MAX_OWN_EVENTS = 2
 # MySQL error codes
 _DUPLICATE_ENTRY = 1062
 _DEADLOCK = 1213
-_SAVED_ITEM_KINDS = (SCHEDULED_ANNOUNCEMENT, HOST_LIMIT, EXTRA_EVENT_REQUEST)
+_SAVED_ITEM_KINDS = (
+    SCHEDULED_ANNOUNCEMENT,
+    HOST_LIMIT,
+    EXTRA_EVENT_REQUEST,
+    COORDINATOR_REMINDER,
+)
 
 
 @dataclass(frozen=True)
@@ -924,7 +930,7 @@ class EventsModel:
         )
         events = await self.db.fetch_all_or_raise(
             """
-            SELECT event_id, event_date, event_time
+            SELECT event_id, event_name, event_date, event_time, event_lead
             FROM events_weekly_events
             WHERE week_id = %s AND is_active = 1
             ORDER BY event_date, event_id
@@ -945,6 +951,13 @@ class EventsModel:
             "publication": publication,
             "events": events,
             "claims": claims,
+            "host_limits": {
+                item.event_id: item.data
+                for item in await self.find_saved_items(
+                    HOST_LIMIT, (_HOST_LIMIT_SET,)
+                )
+                if item.week_id == week_id
+            },
         }
 
     async def create_activity_check(
@@ -1152,6 +1165,45 @@ class EventsModel:
               AND is_test = 0 AND dm_delivery_status = 'sent'
             """,
             (str(coordinator_id), str(dm_message_id)),
+        )
+
+    async def earlier_activity_checks(self, week_id: str) -> List[Dict]:
+        """Results of the checks in the year before this week, the newest first."""
+        return await self.db.fetch_all_or_raise(
+            """
+            SELECT coordinator_id, active_claim_count, had_opportunity
+            FROM events_coordinator_activity_checks
+            WHERE is_test = 0 AND week_id < %s AND week_id >= %s
+            ORDER BY week_id DESC
+            """,
+            (week_id, f"{int(week_id[:4]) - 1}{week_id[4:]}"),
+        )
+
+    async def save_coordinator_reminder(
+        self, week_id: str, week_start: date, member_id: int
+    ) -> bool:
+        """Returns False if they already got the reminder of this week."""
+        return (
+            await self.create_saved_item(
+                COORDINATOR_REMINDER, week_id, week_start, "", "sent", {}, member_id
+            )
+            is not None
+        )
+
+    async def find_unanswered_activity_check(
+        self, coordinator_id: int, sent_after: datetime
+    ) -> Optional[Dict]:
+        """The latest activity check they haven't answered yet."""
+        return await self.db.fetch_one_or_raise(
+            """
+            SELECT *
+            FROM events_coordinator_activity_checks
+            WHERE coordinator_id = %s AND is_test = 0
+              AND dm_delivery_status = 'sent' AND dm_sent_at > %s
+              AND response_text IS NULL
+            ORDER BY dm_sent_at DESC LIMIT 1
+            """,
+            (str(coordinator_id), _db_datetime(sent_after)),
         )
 
     async def record_activity_response(
@@ -1491,7 +1543,13 @@ class EventsModel:
         }
 
     async def set_host_limit(
-        self, week_id: str, week_start: date, event_id: str, hosts: int, set_by: int
+        self,
+        week_id: str,
+        week_start: date,
+        event_id: str,
+        hosts: int,
+        set_by: int,
+        now: datetime,
     ) -> bool:
         """Save how many people can host an event.
 
@@ -1506,7 +1564,7 @@ class EventsModel:
             event_id,
             None,
             _HOST_LIMIT_SET,
-            {"hosts": hosts, "set_by": set_by},
+            {"hosts": hosts, "set_by": set_by, "set_at": now.isoformat()},
             uuid.uuid4().hex,
         )
         await self.db.execute_or_raise(

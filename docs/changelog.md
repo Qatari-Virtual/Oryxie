@@ -4,6 +4,33 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-29 — Members Can Remove Their Own POTW/LOTW Entry
+
+- **Remove Entry** on a forum post now also works for the member who made the post. After a private confirmation, the bot removes the entry and deletes the post.
+- Members can do this once per competition per week, until entries close, and then enter one more post. **Delete Previous Post** counts as that one time. A removal by staff doesn't.
+- Discord can't hide a button from other members, so they get a private message that it isn't their post.
+
+---
+
+## 2026-12-29 — Activity Check Report, Form and Reminder
+
+- Every Monday the bot posts one report in the staff channel: who hosted how many events, streaks, and events without a host.
+- The message to a Coordinator who didn't host shows the events that are still free, and has a **Send My Reason** button that opens a form. Answering with a normal message still works, as long as the check is the last thing the bot sent them.
+- On Thursday from 11:00 UTC, Coordinators without an event get a reminder if events are still free. Everyone gets it at most once a week.
+- Staff no longer get a separate "DM Sent" message, because "Waiting for their reply" says the same.
+- An answer after the 7 days is saved, and the Coordinator is told to contact the CMO.
+
+---
+
+## 2026-12-29 — Coordinator Activity Check Fixes
+
+- A Coordinator who is listed as lead in the Google Sheet now counts as active, also without a claim in the bot. Before, they still got the "you did not host" message.
+- A normal direct message now counts as an answer, not only a Discord reply to the bot's message. The bot thanks them for it.
+- The check knows that an event can have several hosts: a free second spot counts as a chance to claim.
+- The check runs once on Monday instead of every minute. It is still tried again if it fails.
+
+---
+
 ## 2026-12-29 — Asking to Lead More Events
 
 - Everyone can now claim 2 events a week by themself. Before, only Event Coordinators had this limit. Anyone who already leads more keeps them.

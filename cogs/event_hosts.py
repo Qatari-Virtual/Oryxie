@@ -167,7 +167,7 @@ class EventHostsCog(commands.Cog):
                 event_id, EventHosts()
             )
             saved = await self.model.set_host_limit(
-                week_id, week_start, event_id, count, interaction.user.id
+                week_id, week_start, event_id, count, interaction.user.id, utc_now()
             )
             hosts = (await self.service.event_hosts(week_id)).get(
                 event_id, EventHosts()
