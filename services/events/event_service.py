@@ -1049,6 +1049,7 @@ class EventsService:
             if await self.model.mark_claim_notified(
                 claim_id, embed_message.id, time_request_message_id
             ):
+                await self._send_tip_after_claim(claim_id)
                 return ClaimNotificationResult.DELIVERED
 
             if await self.model.mark_claim_notification_failed(
@@ -2185,8 +2186,17 @@ class EventsService:
             for claim in claims
         )
 
-    async def send_schedule_tip(self, claim_id: int) -> bool:
-        """After the time was set, tell the hosts how to schedule the announcement.
+    async def _send_tip_after_claim(self, claim_id: int) -> None:
+        """If the event has a time already, its new host can schedule right away."""
+        try:
+            await self.send_schedule_tip(claim_id, only_this_host=True)
+        except Exception:
+            logger.exception("Could not send the schedule tip for claim %s.", claim_id)
+
+    async def send_schedule_tip(
+        self, claim_id: int, *, only_this_host: bool = False
+    ) -> bool:
+        """Tell the hosts of an event with a time how to schedule the announcement.
 
         Returns False if there is nothing left to schedule. Raises if it can't be sent.
         """
@@ -2212,7 +2222,10 @@ class EventsService:
         thread, problem = await self._current_claim_thread(claim)
         if problem is not None:
             raise RuntimeError(f"The weekly event thread is unavailable: {problem}.")
-        host_ids = [int(host["claimed_by"]) for host in hosts]
+        host_ids = [
+            int(host["claimed_by"])
+            for host in ([claim] if only_this_host else hosts)
+        ]
         await thread.send(
             build_schedule_tip(host_ids, is_late=departure - now < _ANNOUNCE_BEFORE),
             allowed_mentions=discord.AllowedMentions(

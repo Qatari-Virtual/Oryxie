@@ -4,6 +4,13 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-29 — Scheduling Tip After a Claim
+
+- Someone who claims an event that already has a departure time now also gets the scheduling tip in the weekly thread. Before, it only came after `/set_event_time`.
+- `/schedule-event-announcement` now says that the bot creates the Discord event.
+
+---
+
 ## 2026-12-29 — Riddle Shop Tells Buyers What Staff Did
 
 - When staff press **Mark Delivered** or **Cancel and Refund**, the buyer gets a direct message. A refund shows how many points they got back.

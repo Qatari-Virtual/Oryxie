@@ -193,7 +193,7 @@ class AnnouncementForm(discord.ui.Modal, title="Event announcement"):
     announcement = discord.ui.TextInput(
         label=f"Announcement (up to {MAX_TEXT_LENGTH:,} characters)",
         style=discord.TextStyle.paragraph,
-        placeholder="The bot adds @everyone, and the link to the Discord event.",
+        placeholder="The bot adds the event link, and @everyone if you leave it out.",
         max_length=MAX_TEXT_LENGTH,
     )
 
@@ -311,7 +311,8 @@ class EventScheduleAnnouncementCog(commands.Cog):
             view = SavedView(self, event)
         else:
             content = (
-                f"Write the announcement for **{event.name}**.\n{_post_time(event)}"
+                f"Write the announcement for **{event.name}**.\n{_post_time(event)}\n\n"
+                "Don't worry about the Discord event, I'll create it for you."
             )
             view = WriteView(self, event)
         await interaction.edit_original_response(
