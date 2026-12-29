@@ -200,7 +200,32 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
 - **Primary Responsibility**: Posts the weekly Landing of the Week (LOTW) or Picture of the Week (POTW) announcement.
 - **Commands**:
   - `/potw-lotw-message`: Manager and Executive roles choose the announcement type, enter a topic, and optionally override the destination channel.
-- **Boundaries**: Defaults to channel `1405962701242634270`, offers calendar weeks for the current month, previews the announcement with its image, and posts only after confirmation.
+- **Boundaries**: Defaults to the public channel of the chosen category, offers the weeks of the current month (plus next month's first week in the last 7 days), previews the announcement with its image, and posts only after confirmation. The post also starts the weekly round used by `PotwLotwVotingCog`.
+
+### `potw_lotw_voting.py` (`PotwLotwVotingCog`)
+- **Primary Responsibility**: Collects POTW/LOTW entries from the submissions forum, runs staff voting for the Top 3, then runs public voting and announces the winner. `PotwLotwTopicsCog` or `/potw-lotw-message` starts each weekly round.
+- **Buttons**: Members choose POTW or LOTW on their own forum post. If they already have an entry in that category, they can delete the earlier post and enter this one instead, or delete this one. Staff vote for up to 3 entries in a thread. Manager and above can remove an entry, and pick the finalists if there is still a tie after 2 hours. In the public channel, each member has one vote per category and can move it or take it back. A single entry wins without voting.
+- **Winner**: The post gives the x3 code and the time of the next topic. The bot moves the Champion Spotter (POTW) or Smooth Operator (LOTW) role from the previous holders to the winner. It also adds 5 hours to the winner's transfer hours (`pilots.transhours`). If the winner isn't linked to exactly one active pilot, it sends them a DM to open a ticket for the CMO, and asks staff in the thread to add them by hand.
+- **Background Task**: Checks every minute what is due, based on the saved rounds. Every 30 minutes, and at startup, it looks for forum posts it missed.
+- **Permissions**: Needs View Channel, Send Messages in Threads, Attach Files and Read Message History in the submissions forum and both staff channels, plus Manage Threads in the submissions forum to delete posts for members, and Send Messages, Create Public Threads and permission to mention the staff role in the staff channels. In both public channels it needs View Channel, Send Messages, Attach Files, Read Message History and permission to mention the Entertainment role. It needs Manage Roles, with its own role above both winner roles.
+- **Dependencies**: `PotwLotwService`, `PotwLotwModel`, `services/staff_roles.py`, `assets/live_dispatch_center_config.json` (`potw_lotw`).
+
+### `potw_lotw_topics.py` (`PotwLotwTopicsCog`)
+- **Primary Responsibility**: Announces POTW and LOTW every Monday at 1200Z with the topics staff plan in a Google Sheet. Uses the same announcement and weekly round as `/potw-lotw-message`.
+- **Sheet**: One tab per month, named like `March 2027`. A heading row has `Week starting`, `POTW topic`, `LOTW topic` and `Announced`, followed by a row for each Monday. A week belongs to the month of its Monday. The bot ticks `Announced`, but the saved rounds decide what was already announced.
+- **Background Task**: On Sunday at 1200Z it pings the CMO and Marketing Manager in the topic reminder channel if a topic is missing, and once more on Monday if it is still missing. A topic added late is still announced until Thursday 1200Z. If an error lasts 30 minutes, it reports that in the same channel and keeps retrying.
+- **Permissions**: The bot's Google service account must be an Editor of the sheet. In both public channels it needs View Channel, Send Messages, Attach Files, Read Message History and permission to mention the Entertainment role. In the reminder channel it needs View Channel, Send Messages, Read Message History and permission to mention both roles.
+- **Dependencies**: `PhotoTopicsService`, `PotwLotwService`, `GoogleSheetsTopicsClient`, `EVENTS_GOOGLE_SERVICE_ACCOUNT_FILE`, `assets/live_dispatch_center_config.json` (`potw_lotw`).
+
+### `riddles_cog.py` (`RiddlesCog`)
+- **Primary Responsibility**: Runs the weekly entertainment riddle: posts it on Sunday 1800Z, takes private answers, and announces the results on Saturday 1800Z.
+- **Commands**:
+  - `/riddle-add`: Manager and above add a riddle to the queue.
+  - `/riddle-queue`: Manager and above see queued riddles, their answers and expected posting times.
+  - `/riddle-points`: Members see their own points and streak.
+- **Background Task**: Checks every minute what is due, based on the saved riddles. A late riddle is still posted for up to 24 hours. An empty queue alerts the staff log channel.
+- **Permissions**: Needs View Channel, Send Messages, Embed Links and Read Message History in the riddle channel. History is used to avoid duplicate posts after a restart.
+- **Dependencies**: `RiddleService`, `RiddlesModel`, `PilotsModel`, `services/staff_roles.py`, `assets/live_dispatch_center_config.json` (`riddles`).
 
 ### `hajj_operations.py` (`HajjOperationsCog`)
 - **Primary Responsibility**: Seasonal operations handling charter flights into Jeddah (OEJN) and Medina (OEMA).
@@ -220,6 +245,17 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
   - `/shop`: Interactive store view.
   - `/buy`: Purchase custom roles, priority passes, and livery unlocks.
 - **Dependencies**: `ShopModel`.
+
+### `riddle_shop_cog.py` (`RiddleShopCog`)
+- **Primary Responsibility**: Lets members spend riddle points on 5 Hours, 10 Hours, a 3x Multiplier or the Riddle Solver role. Separate from the Cookie shop in `shop_cog.py`.
+- **Commands**:
+  - `/riddle-shop-post`: Manager and above post the shop message once. After that, the bot keeps it up to date.
+  - `/riddle-purchases`: Manager and above see purchases waiting for delivery.
+- **Stock**: `shop_weekly_stock` limits how many of an item all members together can buy. Every newly posted riddle restocks the shop, and refunded items go back in stock. The stock is counted from the saved purchases.
+- **Background Task**: Checks every minute whether the stock changed, and edits the one shop message.
+- **Delivery**: The role is given automatically. Other items are posted to the staff log, where Manager and above mark them delivered, or cancel and refund them.
+- **Permissions**: Needs View Channel, Send Messages, Embed Links and Read Message History in the shop channel, and Manage Roles with the bot's role above Riddle Solver.
+- **Dependencies**: `RiddleService`, `RiddlesModel`, `PilotsModel`, `services/staff_roles.py`, `assets/live_dispatch_center_config.json` (`riddles`).
 
 ### `gift_box.py` (`GiftBoxCog`)
 - **Primary Responsibility**: Mystery reward box drops awarded after flight milestones or special achievements.

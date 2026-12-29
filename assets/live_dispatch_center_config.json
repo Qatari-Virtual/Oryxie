@@ -1,4 +1,53 @@
 {
   "fleet_pirep_channel_id": 1578097344463896636,
-  "assignment_log_channel_id": 1555245850312187924
+  "assignment_log_channel_id": 1555245850312187924,
+  "riddles": {
+    "riddle_channel_id": 1197457780102139934,
+    "shop_channel_id": 1586860602314326057,
+    "staff_log_channel_id": 1586861395839033354,
+    "solver_role_id": 1586861504412647464,
+    "minimum_staff_role": "Manager",
+    "post_schedule_utc": { "weekday": "sunday", "time": "18:00" },
+    "results_schedule_utc": { "weekday": "saturday", "time": "18:00" },
+    "wrong_answer_cooldown_minutes": 60,
+    "max_answers_per_riddle": 3,
+    "placement_points": [100, 70, 40, 10],
+    "participation_points": 5,
+    "streak_bonus_percent_per_riddle": 10,
+    "streak_bonus_max_percent": 50,
+    "shop_prices": {
+      "hours_5": 275,
+      "hours_10": 500,
+      "multiplier_3x": 750,
+      "riddle_solver_role": 1000
+    },
+    "shop_weekly_stock": {
+      "hours_5": 5,
+      "hours_10": 3,
+      "multiplier_3x": 2
+    }
+  },
+  "potw_lotw": {
+    "submissions_channel_id": 1405962701242634270,
+    "staff_potw_channel_id": 1201803068887552040,
+    "staff_lotw_channel_id": 1207937294858981416,
+    "public_potw_channel_id": 1197457653799059536,
+    "public_lotw_channel_id": 1207938859292434473,
+    "staff_ping_role_id": 1124059944568762498,
+    "entertainment_role_id": 1197453165256261721,
+    "winner_potw_role_id": 1200004560056504330,
+    "winner_lotw_role_id": 1208443943897800716,
+    "winner_multiplier_code": "300000",
+    "winner_hours": 5,
+    "minimum_staff_role": "Manager",
+    "submissions_close_utc": { "weekday": "saturday", "time": "06:00" },
+    "public_voting_close_utc": { "weekday": "sunday", "time": "10:00" },
+    "finalist_count": 3,
+    "first_check_minutes": 30,
+    "recheck_minutes": 15,
+    "manual_pick_after_minutes": 120,
+    "topics_sheet_id": "1iUG1IKzJQFeMW9R0tc8DZ-Iy-RSmPaYjeVdu2KH7dV0",
+    "topic_reminder_channel_id": 1587074320289763328,
+    "announce_utc": { "weekday": "monday", "time": "12:00" }
+  }
 }

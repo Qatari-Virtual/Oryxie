@@ -614,7 +614,7 @@ class EventsModel:
 
     async def get_week_events(self, week_id: str, active_only: bool = True) -> List[Dict]:
         active_filter = "AND is_active = 1" if active_only else ""
-        return await self.db.fetch_all(
+        return await self.db.fetch_all_or_raise(
             f"""
             SELECT * FROM events_weekly_events
             WHERE week_id = %s {active_filter}
@@ -1691,7 +1691,8 @@ class EventsModel:
         )
 
     async def active_week_claims(self, week_id: str) -> List[Dict]:
-        return await self.db.fetch_all(
+        # Without the claims, the announcement would lose every lead, so raise.
+        return await self.db.fetch_all_or_raise(
             """
             SELECT c.*, e.event_name AS current_event_name,
                    e.event_date AS current_event_date,
@@ -1704,6 +1705,24 @@ class EventsModel:
               AND c.active_claim = 1
             """,
             (week_id,),
+        )
+
+    async def claims_departing_between(self, first: date, last: date) -> List[Dict]:
+        """Active claims with a departure time whose event is on one of these dates."""
+        return await self.db.fetch_all_or_raise(
+            """
+            SELECT c.*
+            FROM events_weekly_claims c
+            JOIN events_weekly_events e
+              ON e.week_id = c.week_id AND e.event_id = c.event_id
+            WHERE e.is_active = 1
+              AND c.claim_status = 'claimed'
+              AND c.active_claim = 1
+              AND c.selected_time IS NOT NULL
+              AND c.event_date BETWEEN %s AND %s
+            ORDER BY c.event_date, c.id
+            """,
+            (first, last),
         )
 
     async def update_claim_schedule(
