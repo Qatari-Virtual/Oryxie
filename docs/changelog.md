@@ -4,6 +4,15 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-29 — Asking to Lead More Events
+
+- Everyone can now claim 2 events a week by themself. Before, only Event Coordinators had this limit. Anyone who already leads more keeps them.
+- Event Coordinators and Event Leaders with 2 events get an **Ask the CMO** button in `/claim_event`. The request is posted in the weekly event thread, where only the CMO can approve or deny it. An approval counts for that one event.
+- A request ends by itself if someone else takes the last spot, the event departs or it is removed from the schedule. The person can also cancel it.
+- `/claim_event` now says exactly why an event can't be claimed.
+
+---
+
 ## 2026-12-29 — Several Hosts per Event
 
 - Added `/set-event-hosts`. The CMO chooses how many people can host an event, from 1 to 5. Every event starts with 1. If that opens a spot, the bot says so in the weekly thread without a ping.

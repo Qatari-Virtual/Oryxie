@@ -62,6 +62,7 @@ Manager role IDs are constants in that config module.
 | `EventClaimsCog` in `cogs/event_claims.py` | Provides `/claim_event` and `/cancel_event_claim`, including event/time selection and claim cancellation views. Enforces Staff-role claim access. Executives, Managers and the CMO can cancel any claim. |
 | `EventManagementCog` in `cogs/event_management.py` | Provides `/set_event_time`, `/force_send_events`, and `/event_status`. Time changes require a Coordinator, Executive, or Manager; force-send and status require Executive or Manager. |
 | `EventHostsCog` in `cogs/event_hosts.py` | Provides `/set-event-hosts`, with which the CMO chooses how many people can host an event. |
+| `EventExtraRequestsCog` in `cogs/event_extra_requests.py` | Posts requests to lead more than 2 events in the weekly thread, with buttons for the CMO. |
 | `EventScheduleAnnouncementCog` in `cogs/event_schedule_announcement.py` | Provides `/schedule-event-announcement`, with which a lead writes, edits or cancels the announcement of their event. |
 | `EventAnnouncementPosterCog` in `cogs/event_announcement_poster.py` | Creates the Discord events of scheduled announcements, posts the announcements 24 hours before departure, and handles later changes. |
 | `EventCoordinatorActivityCog` in `cogs/event_activity_checks.py` | Runs the weekly Coordinator activity check, processes replies to the bot's direct messages, and recovers pending activity notifications. |
@@ -80,6 +81,7 @@ responses, and timeout notifications.
 | `EventClaimsCog` | `EventsService`, `EventsModel` | Discord interactions and threads; publications, events, claims, sync queue |
 | `EventManagementCog` | `EventsService`, `EventsModel` | Discord interactions; publications, events, claims, sync queue, force-send audit |
 | `EventHostsCog` | `EventsService`, `EventsModel` | Discord interactions and the weekly thread; events, claims, saved items in `events_blank_schedule_reminders` |
+| `EventExtraRequestsCog` | `ExtraEventService`, `EventsService`, `EventsModel` | Discord interactions and the weekly thread; events, claims, saved items in `events_blank_schedule_reminders` |
 | `EventScheduleAnnouncementCog` | `ScheduledAnnouncementService` | Discord interactions; claims, events, saved items in `events_blank_schedule_reminders` |
 | `EventAnnouncementPosterCog` | `ScheduledAnnouncementService`, `EventsModel` | Discord scheduler, events channel and Discord events; claims, events, saved items in `events_blank_schedule_reminders` |
 | `EventCoordinatorActivityCog` | `CoordinatorActivityService`, `EventsModel` | Discord DMs and staff channel; publications, events, claims, activity checks |
@@ -196,6 +198,14 @@ An event has 1 host spot unless the CMO chose another number with
 `events_blank_schedule_reminders` and checked inside the claim query, so there are
 never more hosts than spots. The Lead text lists every host, separated by commas.
 
+Everyone can claim 2 events a week by themself. These claims use
+`coordinator_claim_slot` 1 and 2, and its unique key stops a third claim, also with
+clicks at the same moment. Event Coordinators and Event Leaders can ask the CMO for
+one more event through `EventExtraRequestsCog`. The request is an `L` item in
+`events_blank_schedule_reminders`. An approval saves the answer and a claim in slot 3
+or higher in one transaction, so it can't be used twice and doesn't take up one of the
+2 normal slots.
+
 Claim notifications are posted in the weekly thread. They mention the CMO role,
 Marketing Manager role, and claimant, in that order, and include a burgundy claim
 embed. If the event has no valid time, a separate request asks for one. The
@@ -237,8 +247,7 @@ availability, last sheet retrieval time, and reminder counts.
 week. `CoordinatorActivityService` checks whether each eligible Coordinator had
 an opportunity to claim an event and counts their active claims. It sends a
 direct message when an opportunity existed but the active-claim count is zero,
-accepts replies to that specific DM, and posts staff-channel status. The claim
-insert also enforces a maximum of two Coordinator claims for a week. The CMO
+accepts replies to that specific DM, and posts staff-channel status. The CMO
 and Marketing Manager roles are mentioned on response/timeout notices; the
 initial status embed does not ping them.
 

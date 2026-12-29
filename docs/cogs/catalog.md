@@ -209,6 +209,13 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
 - **Messages**: If the change opens a spot, one message without a ping goes to the weekly event thread.
 - **Dependencies**: `EventsService`, `EventsModel`, `EventHosts`.
 
+### `event_extra_requests.py` (`EventExtraRequestsCog`)
+- **Primary Responsibility**: Lets Event Coordinators and Event Leaders ask the CMO to lead one more event than the 2 a week that everyone can claim.
+- **Triggers**: The **Ask the CMO** button that `/claim_event` shows after a refused claim, and a loop every minute.
+- **Buttons**: **Approve** and **Deny** (CMO only), **Cancel request** (only the person who asked). They keep working after a restart.
+- **Behavior**: The request and its answer are posted in the weekly event thread. The claim and the approval are saved together, so one approval gives one event. The loop finishes what a crash stopped and closes requests that can't be approved anymore.
+- **Dependencies**: `ExtraEventService`, `EventsService`, `EventsModel`.
+
 ### `event_announcement_poster.py` (`EventAnnouncementPosterCog`)
 - **Primary Responsibility**: Creates the Discord event as soon as an announcement is saved with `/schedule-event-announcement`, and posts the announcement 24 hours before departure with a link to that event. Both are always made in the main server.
 - **Background Task**: Checks every minute what is due. Each step is saved, and the bot looks for what it already made, so a crash doesn't cause a second post or event. A failed announcement is tried again every 15 minutes until departure.

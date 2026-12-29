@@ -33,7 +33,6 @@ from services.events.parser import (
     build_announcement,
     display_event_time,
     event_departure_datetime,
-    event_time_options,
     join_leads,
     keep_event_ids,
     monday_of_week,
@@ -41,6 +40,7 @@ from services.events.parser import (
     normalize_zulu_time,
     parse_sheet_tabs,
     thread_title,
+    time_for_claim,
     utc_now,
     week_identifier,
 )
@@ -1917,11 +1917,9 @@ class EventsService:
             event = events_by_id.get(claim["event_id"])
             if event is None:
                 continue
-            available_times = event_time_options(event.event_time)
-            selected_time = claim.get("selected_time")
-            # An empty time cell doesn't remove the time of the claim.
-            if available_times and selected_time not in available_times:
-                selected_time = available_times[0]
+            selected_time = time_for_claim(
+                event.event_time, claim.get("selected_time")
+            )
             await self.model.update_claim_schedule(
                 claim["id"],
                 event.name,

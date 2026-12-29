@@ -22,6 +22,10 @@ EXTRA_EVENT_REQUEST = "L"
 _HOST_LIMIT_SET = "set"
 # The most people who can host one event. active_claim is the host's spot, 1 to 5.
 MAX_HOSTS = 5
+# The most events someone can claim in a week by themself. Those use claim slot 1 or 2,
+# and events that the CMO approved use the slots after them. The column is called
+# coordinator_claim_slot because only Coordinators had a limit before.
+MAX_OWN_EVENTS = 2
 # MySQL error codes
 _DUPLICATE_ENTRY = 1062
 _DEADLOCK = 1213
@@ -302,6 +306,10 @@ class EventsModel:
                 f"Saved item {key} belongs to another event or member."
             )
         return item
+
+    async def get_saved_item_by_key(self, key: str) -> Optional[SavedItem]:
+        """The item a button belongs to. Buttons only have room for the key."""
+        return await self._read_saved_item(key)
 
     async def find_saved_items(
         self, kind: str, statuses: Iterable[str]
@@ -1235,10 +1243,15 @@ class EventsModel:
         claimed_at: datetime,
         reminder_at: Optional[datetime],
         *,
-        is_coordinator: bool = False,
+        request: Optional[SavedItem] = None,
+        answered_request: Optional[SavedItem] = None,
     ) -> bool:
-        """Take a free host spot. The host limit is checked in the query itself."""
-        for _ in range(MAX_HOSTS):
+        """Take a free host spot. The query itself checks the limits.
+
+        For an event above the member's own limit, pass their open `request` and how
+        it is saved once approved. Both are saved together or not at all.
+        """
+        for _ in range(MAX_HOSTS + MAX_OWN_EVENTS):
             try:
                 return await self._claim_free_spot(
                     week_id,
@@ -1247,10 +1260,12 @@ class EventsModel:
                     selected_time,
                     claimed_at,
                     reminder_at,
-                    is_coordinator,
+                    request,
+                    answered_request,
                 )
             except (aiomysql.IntegrityError, aiomysql.OperationalError) as exc:
-                # Someone took the same spot at the same moment. Try the next one.
+                # Someone took the same spot at the same moment, or the member claimed
+                # two events at once. Try the next one.
                 if getattr(exc, "args", [None])[0] not in (
                     _DUPLICATE_ENTRY,
                     _DEADLOCK,
@@ -1266,9 +1281,30 @@ class EventsModel:
         selected_time: Optional[str],
         claimed_at: datetime,
         reminder_at: Optional[datetime],
-        is_coordinator: bool,
+        request: Optional[SavedItem],
+        answered_request: Optional[SavedItem],
     ) -> bool:
         reminder_status = "pending" if reminder_at is not None else "not_scheduled"
+        save_answer = []
+        if request is not None:
+            save_answer.append(
+                (
+                    """
+                    UPDATE events_blank_schedule_reminders
+                    SET status = %s, last_error = %s, lease_token = %s
+                    WHERE week_id = %s AND status = %s AND lease_token = %s
+                    """,
+                    (
+                        answered_request.status,
+                        _saved_item_json(answered_request),
+                        answered_request.version,
+                        request.key,
+                        request.status,
+                        request.version,
+                    ),
+                    True,
+                )
+            )
         row_counts = await self.db.execute_transaction_or_raise(
             [
                 (
@@ -1296,17 +1332,23 @@ class EventsModel:
                              AND host.active_claim = spot.number
                        )
                    ),
-                   CASE WHEN %s = 1 THEN
-                       CASE WHEN NOT EXISTS (
-                           SELECT 1
-                           FROM events_weekly_claims coordinator_claim
-                           WHERE coordinator_claim.week_id = e.week_id
-                             AND coordinator_claim.claimed_by = %s
-                             AND coordinator_claim.claim_status = 'claimed'
-                             AND coordinator_claim.active_claim >= 1
-                             AND coordinator_claim.coordinator_claim_slot = 1
-                       ) THEN 1 ELSE 2 END
-                     ELSE NULL END
+                   CASE WHEN %s = 1 THEN (
+                       SELECT GREATEST(
+                           COALESCE(MAX(own.coordinator_claim_slot), 0), %s
+                       ) + 1
+                       FROM events_weekly_claims own
+                       WHERE own.week_id = e.week_id
+                         AND own.claimed_by = %s
+                         AND own.active_claim >= 1
+                   )
+                   WHEN NOT EXISTS (
+                       SELECT 1
+                       FROM events_weekly_claims own
+                       WHERE own.week_id = e.week_id
+                         AND own.claimed_by = %s
+                         AND own.active_claim >= 1
+                         AND own.coordinator_claim_slot = 1
+                   ) THEN 1 ELSE 2 END
             FROM events_weekly_events e
             JOIN events_weekly_publications p ON p.week_id = e.week_id
             WHERE e.week_id = %s
@@ -1337,14 +1379,24 @@ class EventsModel:
                     AND JSON_EXTRACT(saved.last_error, '$.event_id') = %s
               ), 1)
               AND (
-                  %s = 0 OR (
+                  (%s = 0 AND (
                       SELECT COUNT(*)
-                      FROM events_weekly_claims coordinator_claim
-                      WHERE coordinator_claim.week_id = e.week_id
-                        AND coordinator_claim.claimed_by = %s
-                        AND coordinator_claim.claim_status = 'claimed'
-                        AND coordinator_claim.active_claim >= 1
-                  ) < 2
+                      FROM events_weekly_claims own
+                      WHERE own.week_id = e.week_id
+                        AND own.claimed_by = %s
+                        AND own.active_claim >= 1
+                        AND (
+                            own.coordinator_claim_slot IS NULL
+                            OR own.coordinator_claim_slot <= %s
+                        )
+                  ) < %s)
+                  OR EXISTS (
+                      SELECT 1
+                      FROM events_blank_schedule_reminders request
+                      WHERE request.week_id = %s
+                        AND request.status = %s
+                        AND request.lease_token = %s
+                  )
               )
             """,
                     (
@@ -1353,17 +1405,25 @@ class EventsModel:
                         _db_datetime(claimed_at),
                         _db_datetime(reminder_at) if reminder_at else None,
                         reminder_status,
-                        int(is_coordinator),
+                        int(request is not None),
+                        MAX_OWN_EVENTS,
+                        str(claimed_by),
                         str(claimed_by),
                         week_id,
                         event_id,
                         str(claimed_by),
                         _saved_item_key(HOST_LIMIT, week_id, event_id, None),
                         event_id,
-                        int(is_coordinator),
+                        int(request is not None),
                         str(claimed_by),
+                        MAX_OWN_EVENTS,
+                        MAX_OWN_EVENTS,
+                        request.key if request else None,
+                        request.status if request else None,
+                        request.version if request else None,
                     ),
                 ),
+                *save_answer,
                 (
                     """
                     INSERT INTO events_weekly_claim_sync (
@@ -1383,7 +1443,10 @@ class EventsModel:
                 ),
             ]
         )
-        return row_counts[0] == 1
+        return row_counts[0] == 1 or (
+            answered_request is not None
+            and await self._saved_item_has_version(answered_request)
+        )
 
     async def get_claim(
         self, week_id: str, event_id: str, claimed_by: int

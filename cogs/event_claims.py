@@ -11,7 +11,9 @@ from services.events.parser import (
     is_event_past,
     utc_now,
     week_identifier,
+    week_start_of,
 )
+from services.events.extra_events import ClaimProblem, ExtraEventService
 from services.events.hosts import EventHosts
 from services.events.event_service import (
     ClaimNotificationResult,
@@ -199,6 +201,29 @@ class EventTimeSelectView(discord.ui.View):
         self.event = event
         self.time_options = time_options
         self.add_item(EventTimeSelect(self))
+
+
+class AskCmoView(discord.ui.View):
+    """Shown to someone who can only lead this event if the CMO approves it."""
+
+    def __init__(
+        self, cog: "EventClaimsCog", week_id: str, event: dict, selected_time: str | None
+    ):
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.week_id = week_id
+        self.event = event
+        self.selected_time = selected_time
+
+    @discord.ui.button(label="Ask the CMO", style=discord.ButtonStyle.primary)
+    async def ask_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        await interaction.response.defer()
+        self.stop()
+        await self.cog.ask_cmo(
+            interaction, self.week_id, self.event, self.selected_time
+        )
 
 
 class ClaimCancelSelect(discord.ui.Select):
@@ -389,6 +414,7 @@ class EventClaimsCog(commands.Cog):
         self.service = bot.events_service
         self.model = bot.events_model
         self.config = self.service.config
+        self.extra_events = ExtraEventService(self.model)
 
     @app_commands.command(
         name="claim_event",
@@ -522,9 +548,6 @@ class EventClaimsCog(commands.Cog):
             )
             return
         reminder_at = reminder_time_for(event_date, selected_time)
-        is_coordinator = _has_role(
-            interaction.user, self.config.coordinator_role_id
-        )
         try:
             claimed = await self.model.claim_event(
                 week_id,
@@ -533,7 +556,6 @@ class EventClaimsCog(commands.Cog):
                 selected_time,
                 now,
                 reminder_at,
-                is_coordinator=is_coordinator,
             )
         except Exception:
             logger.exception("Could not save an event claim.")
@@ -543,17 +565,8 @@ class EventClaimsCog(commands.Cog):
             )
             return
         if not claimed:
-            message = (
-                "You already claimed that event, or it has no free spot anymore."
-            )
-            if is_coordinator:
-                message += (
-                    " You may also have reached the maximum of 2 Coordinator "
-                    "claims for this week."
-                )
-            await interaction.followup.send(
-                message,
-                ephemeral=True,
+            await self._explain_refused_claim(
+                interaction, week_id, event, selected_time, now
             )
             return
 
@@ -635,6 +648,97 @@ class EventClaimsCog(commands.Cog):
                 "please notify a manager."
             )
         await interaction.followup.send(confirmation, ephemeral=True)
+
+    async def _explain_refused_claim(
+        self,
+        interaction: discord.Interaction,
+        week_id: str,
+        event: dict,
+        selected_time: str | None,
+        now: datetime,
+    ) -> None:
+        try:
+            check = await self.extra_events.check_claim(
+                interaction.user.id, week_id, event["event_id"], now
+            )
+        except Exception:
+            logger.exception("Could not check why an event claim was refused.")
+            await interaction.followup.send(
+                "That event couldn't be claimed. Please try again later.",
+                ephemeral=True,
+            )
+            return
+        if check.problem is not ClaimProblem.LIMIT:
+            await interaction.followup.send(
+                _refused_claim_text(check.problem), ephemeral=True
+            )
+            return
+        text = f"You already lead {_count_events(check.led_events)} this week."
+        name = f"**{event['event_name']}**"
+        if not self._can_ask_for_more(interaction.user):
+            await interaction.followup.send(
+                f"{text} That's the most you can claim. To lead {name} instead, "
+                "cancel one with `/cancel_event_claim` first.",
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(
+            f"{text} You can only lead {name} too if the CMO approves it.",
+            view=AskCmoView(self, week_id, event, selected_time),
+            ephemeral=True,
+        )
+
+    async def ask_cmo(
+        self,
+        interaction: discord.Interaction,
+        week_id: str,
+        event: dict,
+        selected_time: str | None,
+    ) -> None:
+        """Ask the CMO, unless something changed since the button was shown."""
+        now = utc_now()
+        requests = self.bot.get_cog("EventExtraRequestsCog")
+        if requests is None or not self._can_ask_for_more(interaction.user):
+            text = "You can't ask the CMO right now. Please try again later."
+        else:
+            try:
+                check = await self.extra_events.check_claim(
+                    interaction.user.id, week_id, event["event_id"], now
+                )
+                if check.problem is ClaimProblem.LIMIT:
+                    text = await requests.ask(
+                        interaction,
+                        week_id,
+                        week_start_of(week_id),
+                        check.event,
+                        selected_time,
+                        check.led_events,
+                    )
+                else:
+                    text = _refused_claim_text(check.problem)
+            except Exception:
+                logger.exception("Could not save a request for an extra event.")
+                text = "Your request could not be saved. Please try again later."
+        await interaction.edit_original_response(content=text, view=None)
+
+    def _can_ask_for_more(self, member) -> bool:
+        return any(
+            _has_role(member, role_id) for role_id in self.config.extra_event_role_ids
+        )
+
+
+def _count_events(names: tuple[str, ...]) -> str:
+    return f"{len(names)} events ({', '.join(names)})"
+
+
+def _refused_claim_text(problem: ClaimProblem | None) -> str:
+    return {
+        ClaimProblem.ALREADY_HOST: "You already claimed that event.",
+        ClaimProblem.FULL: "That event has no free spot anymore.",
+        ClaimProblem.DEPARTED: "That event has already departed.",
+        ClaimProblem.REMOVED: "That event isn't in this week's schedule anymore.",
+    }.get(problem, "You can claim that event now. Please use `/claim_event` again.")
+
 
 async def setup(bot):
     await bot.add_cog(EventClaimsCog(bot))

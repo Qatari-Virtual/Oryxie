@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from database.events_model import SCHEDULED_ANNOUNCEMENT, EventsModel, SavedItem
-from services.events.parser import event_departure_datetime
+from services.events.parser import event_departure_datetime, week_start_of
 
 CONFIG_PATH = (
     Path(__file__).resolve().parent.parent.parent
@@ -214,7 +214,7 @@ class ScheduledAnnouncementService:
             saved = await self.model.create_saved_item(
                 SCHEDULED_ANNOUNCEMENT,
                 week_id,
-                _week_start(week_id),
+                week_start_of(week_id),
                 event_id,
                 SCHEDULED,
                 data,
@@ -390,8 +390,3 @@ def _led_event(
         saved=saved,
         is_current=saved is not None and not set(leads).isdisjoint(saved.data["hosts"]),
     )
-
-
-def _week_start(week_id: str) -> date:
-    year, week = week_id.split("-W")
-    return date.fromisocalendar(int(year), int(week), 1)

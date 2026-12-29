@@ -123,6 +123,23 @@ def event_time_options(value: str) -> tuple[str, ...]:
     return (matches[0],)
 
 
+def week_start_of(week_id: str) -> date:
+    """The Monday of a week ID like 2026-W53."""
+    year, week = week_id.split("-W")
+    return date.fromisocalendar(int(year), int(week), 1)
+
+
+def time_for_claim(event_time: str, selected_time: Optional[str]) -> Optional[str]:
+    """The chosen time, or the event's first one if the sheet doesn't offer it anymore.
+
+    An empty time cell doesn't remove the chosen time.
+    """
+    available_times = event_time_options(event_time)
+    if available_times and selected_time not in available_times:
+        return available_times[0]
+    return selected_time
+
+
 def normalize_zulu_time(value: str) -> Optional[str]:
     match = re.fullmatch(
         r"\s*([01]\d|2[0-3]):?([0-5]\d)\s*[zZ]\s*",
