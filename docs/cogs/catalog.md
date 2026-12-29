@@ -280,7 +280,7 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
   - `/riddle-purchases`: Manager and above see purchases waiting for delivery.
 - **Stock**: `shop_weekly_stock` limits how many of an item all members together can buy. Every newly posted riddle restocks the shop, and refunded items go back in stock. The stock is counted from the saved purchases.
 - **Background Task**: Checks every minute whether the stock changed, and edits the one shop message.
-- **Delivery**: The role is given automatically. Other items are posted to the staff log, where Manager and above mark them delivered, or cancel and refund them.
+- **Delivery**: The role is given automatically. Other items are posted to the staff log, where Manager and above mark them delivered, or cancel and refund them. The buyer gets a direct message about it.
 - **Permissions**: Needs View Channel, Send Messages, Embed Links and Read Message History in the shop channel, and Manage Roles with the bot's role above Riddle Solver.
 - **Dependencies**: `RiddleService`, `RiddlesModel`, `PilotsModel`, `services/staff_roles.py`, `assets/live_dispatch_center_config.json` (`riddles`).
 

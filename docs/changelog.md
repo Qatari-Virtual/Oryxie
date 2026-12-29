@@ -4,6 +4,13 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-29 — Riddle Shop Tells Buyers What Staff Did
+
+- When staff press **Mark Delivered** or **Cancel and Refund**, the buyer gets a direct message. A refund shows how many points they got back.
+- If the message can't be sent, the purchase message tells staff.
+
+---
+
 ## 2026-12-29 — Unclaimed Event Ping and Scheduling Tip
 
 - If nobody has claimed an event 30 hours before it starts, the bot pings the Event Coordinator and Event Leader roles once in the weekly thread. Events without a time count as 18:00Z.

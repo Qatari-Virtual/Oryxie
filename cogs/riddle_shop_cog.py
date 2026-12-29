@@ -494,9 +494,15 @@ class RiddleShopCog(commands.Cog):
             async with self._purchase_lock:
                 problem = await self._change_purchase(interaction, action, purchase_id)
             purchase = await self.model.get_purchase(purchase_id)
+            embed = await self._purchase_embed(purchase)
+            if problem is None and not await self._tell_buyer(purchase):
+                embed.add_field(
+                    name="Member not told",
+                    value="⚠️ I couldn't send them a DM. Please tell them yourself.",
+                    inline=False,
+                )
             await interaction.edit_original_response(
-                embed=await self._purchase_embed(purchase),
-                view=purchase_view(purchase),
+                embed=embed, view=purchase_view(purchase)
             )
         except Exception:
             logger.exception("Could not %s purchase %s", action, purchase_id)
@@ -506,6 +512,34 @@ class RiddleShopCog(commands.Cog):
             )
         if problem:
             await interaction.followup.send(problem, ephemeral=True)
+
+    async def _tell_buyer(self, purchase: Dict[str, Any]) -> bool:
+        """DM the member what staff did. Returns False if that wasn't possible."""
+        name = f"**{item_name(purchase['item_key'])}**"
+        if purchase["status"] == RiddlesModel.PURCHASE_CANCELLED:
+            title = "↩️ Purchase Refunded"
+            text = (
+                f"Staff refunded your {name}. You got "
+                f"**{count(purchase['cost'], 'point')}** back."
+            )
+        else:
+            title = "✅ Purchase Delivered"
+            text = f"Staff delivered your {name}. Enjoy!"
+        embed = discord.Embed(title=title, description=text, color=EMBED_COLOR)
+        embed.set_footer(text=f"{SHOP_FOOTER} • Purchase #{purchase['id']}")
+        member_id = int(purchase["discord_id"])
+        try:
+            user = self.bot.get_user(member_id) or await self.bot.fetch_user(member_id)
+            await user.send(embed=embed)
+            return True
+        except discord.HTTPException as error:
+            logger.warning(
+                "Could not tell member %s about purchase %s: %s",
+                member_id,
+                purchase["id"],
+                error,
+            )
+            return False
 
     async def _change_purchase(
         self, interaction: discord.Interaction, action: str, purchase_id: int
