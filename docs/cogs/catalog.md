@@ -30,7 +30,7 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
 ### `remove_assignment_cog.py` (`RemoveAssignmentCog`)
 - **Primary Responsibility**: Cancellation and release of active flight assignments by pilots or staff.
 - **Commands**:
-  - `/remove-assignment`: Unassigns the pilot from their current reservation and returns the airframe to the open pool.
+  - `/remove-assignment`: Unassigns the pilot from their current reservation and returns the airframe to the open pool. The public confirmation goes to the booking channel, through `cogs/assignment_log.py`.
 - **Dependencies**: `FleetService`, `RoutesModel`.
 
 ### `flight_generator_pdf.py` (`FlightGeneratorPDF`)

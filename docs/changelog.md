@@ -4,6 +4,13 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-29 — Fleet Confirmations Go to the Booking Channel
+
+- When an assignment is removed, with the Dispatch Center button or `/remove-assignment`, the public confirmation now goes to the booking channel (`assignment_log_channel_id`), like bookings already did. Before, it was posted where the button was pressed.
+- If the bot can't post in the booking channel, it no longer posts next to the panel instead. The pilot still gets the private answer, and the problem is logged.
+
+---
+
 ## 2026-12-29 — Mentions and Images in Event Announcements
 
 - `@name` in the form of `/schedule-event-announcement` becomes a real mention, because Discord doesn't offer mentions in forms. If the bot isn't sure who a name is, the preview has a member list to choose from. People who are mentioned get a ping, roles don't.
