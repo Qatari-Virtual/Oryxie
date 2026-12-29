@@ -1,0 +1,902 @@
+[
+  {
+    "id": "A1",
+    "set": "A",
+    "category": "aircraft",
+    "text": "Using the QRV A320 Family guide, what cruise speed should you set in the A321?",
+    "options": {
+      "A": "Mach 0.72",
+      "B": "Mach 0.75",
+      "C": "Mach 0.78",
+      "D": "Mach 0.82"
+    },
+    "correct": "C",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A2",
+    "set": "A",
+    "category": "aircraft",
+    "text": "You are established on a LEFT-HAND downwind. Where should the runway be?",
+    "options": {
+      "A": "On your right side",
+      "B": "On your left side",
+      "C": "Directly ahead of you",
+      "D": "Directly behind you"
+    },
+    "correct": "B",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A3",
+    "set": "A",
+    "category": "aircraft",
+    "text": "IFATC is not present. How should you choose your departure runway?",
+    "options": {
+      "A": "Take the runway closest to your gate",
+      "B": "Take the longest runway, whatever the wind",
+      "C": "Take the runway that gives you a tailwind",
+      "D": "Check the wind and take the runway with a headwind"
+    },
+    "correct": "D",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A4",
+    "set": "A",
+    "category": "aircraft",
+    "text": "You are flying east in the A321. Which cruise level does the QRV A320 Family guide give for the 100%-81% band?",
+    "options": {
+      "A": "FL310",
+      "B": "FL320",
+      "C": "FL350",
+      "D": "FL370"
+    },
+    "correct": "A",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A5",
+    "set": "A",
+    "category": "aircraft",
+    "text": "Under QRV procedure, when must your beacon and NAV lights come on?",
+    "options": {
+      "A": "When you begin to taxi",
+      "B": "When you reach the hold short line",
+      "C": "When you start your first engine",
+      "D": "When all your engines are running"
+    },
+    "correct": "C",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A6",
+    "set": "A",
+    "category": "aircraft",
+    "text": "You are on final, about 2 NM from the threshold, and an aircraft is still on the runway. What should you do?",
+    "options": {
+      "A": "Go around and announce your intentions",
+      "B": "Continue, as you are already established on final",
+      "C": "Slow to minimum speed and land behind it",
+      "D": "Descend to 50 ft and decide from there"
+    },
+    "correct": "A",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A7",
+    "set": "A",
+    "category": "aircraft",
+    "text": "Using the QRV guide, at what speed do you select Flaps 1 on descent in the A321?",
+    "options": {
+      "A": "200 knots",
+      "B": "180 knots",
+      "C": "160 knots",
+      "D": "140 knots"
+    },
+    "correct": "A",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A8",
+    "set": "A",
+    "category": "aircraft",
+    "text": "Using the same guide, at what speed do you select Flaps 2 on descent in the A321?",
+    "options": {
+      "A": "200 knots",
+      "B": "160 knots",
+      "C": "140 knots",
+      "D": "180 knots"
+    },
+    "correct": "D",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A9",
+    "set": "A",
+    "category": "aircraft",
+    "text": "You are flying left-hand traffic for Runway 34. What is your approximate heading on downwind?",
+    "options": {
+      "A": "340°",
+      "B": "160°",
+      "C": "250°",
+      "D": "070°"
+    },
+    "correct": "B",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A10",
+    "set": "A",
+    "category": "aircraft",
+    "text": "While climbing below 10,000 ft MSL, what is your maximum airspeed?",
+    "options": {
+      "A": "210 knots",
+      "B": "250 knots",
+      "C": "280 knots",
+      "D": "300 knots"
+    },
+    "correct": "B",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A11",
+    "set": "A",
+    "category": "unicom_atc",
+    "text": "You are on the downwind leg of a left-hand pattern for Runway 34R with no ATC. Which report is correct?",
+    "options": {
+      "A": "“Qatari 12VA is on final for Runway 34R.”",
+      "B": "“Qatari 12VA is on right downwind for Runway 34R.”",
+      "C": "“Qatari 12VA is on left downwind for Runway 34R.”",
+      "D": "“Qatari 12VA is on left base for Runway 34R.”"
+    },
+    "correct": "C",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A12",
+    "set": "A",
+    "category": "unicom_atc",
+    "text": "You are flying a flight plan (IFR) and Tower hands you to Departure. What does sending “Check In” do?",
+    "options": {
+      "A": "Asks the controller for a landing clearance",
+      "B": "Asks the controller for VFR Flight Following",
+      "C": "Sends the controller a new flight plan",
+      "D": "Reports you on frequency to continue your flight"
+    },
+    "correct": "D",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A13",
+    "set": "A",
+    "category": "unicom_atc",
+    "text": "With no ATC, you are departing Runway 34R and will leave the airport area to the north. What do you announce?",
+    "options": {
+      "A": "“Qatari 12VA is taking off Runway 34R, departing north.”",
+      "B": "“Qatari 12VA is taking off Runway 34R, remaining in the pattern.”",
+      "C": "“Qatari 12VA is taxiing to Runway 34R.”",
+      "D": "“Qatari 12VA is now departing to the north.”"
+    },
+    "correct": "A",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A14",
+    "set": "A",
+    "category": "unicom_atc",
+    "text": "Expert Server, Tower active. You are holding short, the runway looks empty and you have no clearance. What should you do?",
+    "options": {
+      "A": "Line up and wait on the empty runway",
+      "B": "Hold short until Tower clears you to enter",
+      "C": "Announce on UNICOM and then enter",
+      "D": "Take off and report once airborne"
+    },
+    "correct": "B",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A15",
+    "set": "A",
+    "category": "unicom_atc",
+    "text": "You are inbound with no ATC and plan left traffic for Runway 34R. Which is your first call?",
+    "options": {
+      "A": "“Qatari 12VA is on left base for Runway 34R, landing shortly.”",
+      "B": "“Qatari 12VA is taking off Runway 34R, remaining in the pattern.”",
+      "C": "“Qatari 12VA is inbound for landing. We will make left traffic for Runway 34R.”",
+      "D": "“Qatari 12VA is clear of Runway 34R.”"
+    },
+    "correct": "C",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A16",
+    "set": "A",
+    "category": "unicom_atc",
+    "text": "The ATIS says no pattern work, and you had planned circuits there. What should you do?",
+    "options": {
+      "A": "Request take-off remaining in the pattern anyway",
+      "B": "Request a normal departure, then fly circuits",
+      "C": "Switch to UNICOM and fly your circuits there",
+      "D": "Do not fly circuits there and change your plan"
+    },
+    "correct": "D",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A17",
+    "set": "A",
+    "category": "unicom_atc",
+    "text": "Tower cleared you to remain in the pattern, but you now want to leave to the south. What should you do?",
+    "options": {
+      "A": "Tell Tower your new intention before leaving the pattern",
+      "B": "Turn south at once, as Tower can see you on the map",
+      "C": "Switch to UNICOM and announce a southbound departure",
+      "D": "Fly one more circuit, then leave without a message"
+    },
+    "correct": "A",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A18",
+    "set": "A",
+    "category": "unicom_atc",
+    "text": "With no ATC, you are holding short and another pilot announces final for your runway. What should you do?",
+    "options": {
+      "A": "Announce take-off and depart before they arrive",
+      "B": "Line up on the runway and wait for them to land",
+      "C": "Stay behind the hold short line until they have landed and cleared",
+      "D": "Enter the runway and back-taxi quickly"
+    },
+    "correct": "C",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A19",
+    "set": "A",
+    "category": "unicom_atc",
+    "text": "Approach has cleared you for the ILS to Runway 34R and handed you to Tower. What do you send?",
+    "options": {
+      "A": "“Inbound for landing”",
+      "B": "“Inbound on the ILS, Runway 34R”",
+      "C": "“Request take-off, Runway 34R”",
+      "D": "“Request Flight Following”"
+    },
+    "correct": "B",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "A20",
+    "set": "A",
+    "category": "unicom_atc",
+    "text": "You are flying from OTHH to Mumbai, taking off from Runway 16L and leaving the airport area to the east. No ATC. What do you announce?",
+    "options": {
+      "A": "“Qatari 12VA is taking off Runway 16L, remaining in the pattern.”",
+      "B": "“Qatari 12VA is taking off for Mumbai.”",
+      "C": "“Qatari 12VA is taking off Runway 16L, departing south.”",
+      "D": "“Qatari 12VA is taking off Runway 16L, departing east.”"
+    },
+    "correct": "D",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B1",
+    "set": "B",
+    "category": "aircraft",
+    "text": "Using the QRV A320 Family guide, what is the A321’s ceiling?",
+    "options": {
+      "A": "FL350",
+      "B": "FL370",
+      "C": "FL390",
+      "D": "FL410"
+    },
+    "correct": "C",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B2",
+    "set": "B",
+    "category": "aircraft",
+    "text": "You are on short final when another aircraft enters your runway. What should you do?",
+    "options": {
+      "A": "Land and brake hard to stop before reaching it",
+      "B": "Go around and announce it",
+      "C": "Move sideways and land on the taxiway",
+      "D": "Float over it and touch down further along"
+    },
+    "correct": "B",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B3",
+    "set": "B",
+    "category": "aircraft",
+    "text": "Under QRV procedure, which lights should be on as you enter the runway for departure?",
+    "options": {
+      "A": "Beacon and NAV lights only",
+      "B": "Beacon and taxi lights only",
+      "C": "NAV lights only, until airborne",
+      "D": "Beacon, NAV, strobe and landing lights"
+    },
+    "correct": "D",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B4",
+    "set": "B",
+    "category": "aircraft",
+    "text": "Using the QRV guide, what climb rate applies in the A321 between 5,000 ft and 15,000 ft?",
+    "options": {
+      "A": "2,200 fpm",
+      "B": "2,500 fpm",
+      "C": "1,500 fpm",
+      "D": "1,000 fpm"
+    },
+    "correct": "A",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B5",
+    "set": "B",
+    "category": "aircraft",
+    "text": "On a RIGHT-HAND downwind, which side should the airport be on?",
+    "options": {
+      "A": "On your left side",
+      "B": "Directly ahead of you",
+      "C": "On your right side",
+      "D": "Directly behind you"
+    },
+    "correct": "C",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B6",
+    "set": "B",
+    "category": "aircraft",
+    "text": "During a touch and go, what should you NOT do after touchdown?",
+    "options": {
+      "A": "Use rudder to hold the centreline",
+      "B": "Set the flaps for take-off",
+      "C": "Set the spoilers to off",
+      "D": "Select reverse thrust"
+    },
+    "correct": "D",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B7",
+    "set": "B",
+    "category": "aircraft",
+    "text": "On the climb, at about what altitude do you turn your landing lights off?",
+    "options": {
+      "A": "1,000 ft",
+      "B": "10,000 ft",
+      "C": "18,000 ft",
+      "D": "Only once at cruise level"
+    },
+    "correct": "B",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B8",
+    "set": "B",
+    "category": "aircraft",
+    "text": "What are QRV’s maximum taxi speeds?",
+    "options": {
+      "A": "40 knots on straights and 20 knots in 90° turns",
+      "B": "30 knots on straights and 15 knots in 90° turns",
+      "C": "25 knots on straights and 10 knots in 90° turns",
+      "D": "35 knots on straights and 10 knots in 90° turns"
+    },
+    "correct": "C",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B9",
+    "set": "B",
+    "category": "aircraft",
+    "text": "You planned left traffic, but on downwind the runway is on your right. What does this mean?",
+    "options": {
+      "A": "This is normal for left traffic, so continue",
+      "B": "You are now established on base leg",
+      "C": "You are now established on final approach",
+      "D": "You are on the wrong side and must correct safely"
+    },
+    "correct": "D",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B10",
+    "set": "B",
+    "category": "aircraft",
+    "text": "On a long-haul flight you may be away from your device near top of descent. What do the QRV Pilot Guidelines warn against?",
+    "options": {
+      "A": "Tuning in to a Center frequency",
+      "B": "Cruising with the autopilot on",
+      "C": "Pre-arming VNAV for the descent",
+      "D": "Setting a cruise Mach number"
+    },
+    "correct": "C",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B11",
+    "set": "B",
+    "category": "unicom_atc",
+    "text": "You have announced take-off on UNICOM. What does that give you?",
+    "options": {
+      "A": "A clearance to take off",
+      "B": "Priority over aircraft that are landing",
+      "C": "No clearance and no priority",
+      "D": "Sole use of the runway for two minutes"
+    },
+    "correct": "C",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B12",
+    "set": "B",
+    "category": "unicom_atc",
+    "text": "You call inbound and Tower replies “enter right downwind Runway 34R”. What should you do?",
+    "options": {
+      "A": "Join downwind on that side, then turn right onto base and final",
+      "B": "Fly straight in to Runway 34R",
+      "C": "Join left downwind if it is closer to you",
+      "D": "Overfly the runway and land from the opposite end"
+    },
+    "correct": "A",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B13",
+    "set": "B",
+    "category": "unicom_atc",
+    "text": "With no ATC, you take off from Runway 16L and will leave the airport area to the west. What do you announce?",
+    "options": {
+      "A": "“Qatari 12VA is taking off Runway 16L, departing east.”",
+      "B": "“Qatari 12VA is taking off Runway 16L, departing west.”",
+      "C": "“Qatari 12VA is taking off Runway 16L, departing straight out.”",
+      "D": "“Qatari 12VA is taking off Runway 16L, remaining in the pattern.”"
+    },
+    "correct": "B",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B14",
+    "set": "B",
+    "category": "unicom_atc",
+    "text": "In a right-hand pattern for Runway 34R, you have turned onto the leg just before final. What do you report?",
+    "options": {
+      "A": "“Qatari 12VA is on left base for Runway 34R.”",
+      "B": "“Qatari 12VA is on right crosswind for Runway 34R.”",
+      "C": "“Qatari 12VA is on final for Runway 34R.”",
+      "D": "“Qatari 12VA is on right base for Runway 34R.”"
+    },
+    "correct": "D",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B15",
+    "set": "B",
+    "category": "unicom_atc",
+    "text": "ATC gives you a heading that differs from your flight plan. What should you do?",
+    "options": {
+      "A": "Fly the heading ATC gave you",
+      "B": "Keep following your flight plan",
+      "C": "Fly a heading halfway between them",
+      "D": "Wait until ATC repeats the heading"
+    },
+    "correct": "A",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B16",
+    "set": "B",
+    "category": "unicom_atc",
+    "text": "With no ATC, you need to cross a runway. What should you do?",
+    "options": {
+      "A": "Announce and cross at once, as others will wait",
+      "B": "Check both ways, announce, and cross only when clear",
+      "C": "Cross quickly without a message to avoid delay",
+      "D": "Stop halfway across and check for traffic"
+    },
+    "correct": "B",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B17",
+    "set": "B",
+    "category": "unicom_atc",
+    "text": "Tower is active with no approach service, and you are inbound for a touch and go. What do you send?",
+    "options": {
+      "A": "“Inbound for touch and go”",
+      "B": "“Inbound on the ILS”",
+      "C": "“Request take-off, remaining in the pattern”",
+      "D": "“Check In”"
+    },
+    "correct": "A",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B18",
+    "set": "B",
+    "category": "unicom_atc",
+    "text": "On a flight plan, you have sent “Check In” to Departure. What should you do next?",
+    "options": {
+      "A": "Also request VFR Flight Following",
+      "B": "Request a landing clearance",
+      "C": "Send “Check In” again every few minutes",
+      "D": "Await instructions and continue your flight as filed"
+    },
+    "correct": "D",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B19",
+    "set": "B",
+    "category": "unicom_atc",
+    "text": "With no ATC, you plan three touch and goes. What do you announce for your first take-off?",
+    "options": {
+      "A": "“Qatari 12VA is taking off Runway 34R, departing straight out.”",
+      "B": "“Qatari 12VA is taking off Runway 34R, remaining in the pattern.”",
+      "C": "“Qatari 12VA is taking off Runway 34R, departing east.”",
+      "D": "“Qatari 12VA is clear of Runway 34R.”"
+    },
+    "correct": "B",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "B20",
+    "set": "B",
+    "category": "unicom_atc",
+    "text": "With no ATC, you decide to go around from Runway 34R. Which message fits?",
+    "options": {
+      "A": "“Qatari 12VA going around Runway 34R.”",
+      "B": "“Qatari 12VA is clear of Runway 34R.”",
+      "C": "“Qatari 12VA is taking off Runway 34R, departing north.”",
+      "D": "“Qatari 12VA is on final for Runway 34R.”"
+    },
+    "correct": "A",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C1",
+    "set": "C",
+    "category": "aircraft",
+    "text": "Using the QRV A320 Family guide, what is the A321’s maximum take-off weight?",
+    "options": {
+      "A": "77.8 tonnes",
+      "B": "83.5 tonnes",
+      "C": "89.0 tonnes",
+      "D": "93.5 tonnes"
+    },
+    "correct": "D",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C2",
+    "set": "C",
+    "category": "aircraft",
+    "text": "You are flying west in the A321. Which cruise level does the QRV A320 Family guide give for the 100%-81% band?",
+    "options": {
+      "A": "FL310",
+      "B": "FL330",
+      "C": "FL320",
+      "D": "FL350"
+    },
+    "correct": "C",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C3",
+    "set": "C",
+    "category": "aircraft",
+    "text": "You are landing on Runway 09 using left traffic. On which side of the runway is the pattern?",
+    "options": {
+      "A": "South",
+      "B": "North",
+      "C": "East",
+      "D": "West"
+    },
+    "correct": "B",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C4",
+    "set": "C",
+    "category": "aircraft",
+    "text": "As you descend below 10,000 ft MSL, what do the QRV Pilot Guidelines tell you to turn on?",
+    "options": {
+      "A": "Landing lights and seat belt signs",
+      "B": "Taxi lights and beacon only",
+      "C": "Strobe lights only",
+      "D": "Nothing until you are cleared to land"
+    },
+    "correct": "A",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C5",
+    "set": "C",
+    "category": "aircraft",
+    "text": "Under the QRV Pilot Guidelines, what is the highest initial climb rate for a narrow-body aircraft?",
+    "options": {
+      "A": "1,800 fpm",
+      "B": "2,200 fpm",
+      "C": "2,800 fpm",
+      "D": "3,500 fpm"
+    },
+    "correct": "C",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C6",
+    "set": "C",
+    "category": "aircraft",
+    "text": "With no ATC, you are on downwind and catching up with a slower aircraft ahead. What should you do?",
+    "options": {
+      "A": "Overtake it on the inside of the pattern",
+      "B": "Overtake it by passing just above",
+      "C": "Turn base early to get in front of it",
+      "D": "Slow down or extend downwind to keep spacing"
+    },
+    "correct": "D",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C7",
+    "set": "C",
+    "category": "aircraft",
+    "text": "What is a “stop and go”?",
+    "options": {
+      "A": "A landing that ends with you leaving the runway",
+      "B": "A full stop, then a take-off from that position",
+      "C": "A touchdown and take-off without stopping",
+      "D": "A go-around flown after an approach"
+    },
+    "correct": "B",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C8",
+    "set": "C",
+    "category": "aircraft",
+    "text": "Using the QRV guide, at what speed do you select full flaps on descent in the A321?",
+    "options": {
+      "A": "140 knots",
+      "B": "160 knots",
+      "C": "180 knots",
+      "D": "200 knots"
+    },
+    "correct": "A",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C9",
+    "set": "C",
+    "category": "aircraft",
+    "text": "You have just begun a go-around. What should you do next?",
+    "options": {
+      "A": "Turn back to the runway at once",
+      "B": "Tune out of the frequency and continue",
+      "C": "Keep full flaps and gear down and level off low",
+      "D": "Climb safely, announce it and rejoin while watching traffic"
+    },
+    "correct": "D",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C10",
+    "set": "C",
+    "category": "aircraft",
+    "text": "Using the QRV guide, what climb rate applies in the A321 between 15,000 ft and 24,000 ft?",
+    "options": {
+      "A": "2,500 fpm",
+      "B": "2,200 fpm",
+      "C": "1,000 fpm",
+      "D": "1,500 fpm"
+    },
+    "correct": "D",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C11",
+    "set": "C",
+    "category": "unicom_atc",
+    "text": "You are at your gate with no ATC. When do you send your taxi announcement?",
+    "options": {
+      "A": "Before you start to move",
+      "B": "After you reach the runway",
+      "C": "Only if you can see other traffic",
+      "D": "After you have taken off"
+    },
+    "correct": "A",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C12",
+    "set": "C",
+    "category": "unicom_atc",
+    "text": "You are inbound with no radar controller active. When should you contact Tower?",
+    "options": {
+      "A": "Only once you are established on final",
+      "B": "About 100 NM out at cruise altitude",
+      "C": "After you have landed and vacated",
+      "D": "Within 25 NM and below 10,000 ft above the airport"
+    },
+    "correct": "D",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C13",
+    "set": "C",
+    "category": "unicom_atc",
+    "text": "You planned to join left downwind, but Tower says “enter right base Runway 34R”. What should you do?",
+    "options": {
+      "A": "Continue to left downwind as planned",
+      "B": "Follow Tower and join right base",
+      "C": "Switch to UNICOM and announce your own plan",
+      "D": "Ignore the pattern and fly straight in"
+    },
+    "correct": "B",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C14",
+    "set": "C",
+    "category": "unicom_atc",
+    "text": "What does the ATIS give you?",
+    "options": {
+      "A": "Your take-off and landing clearances",
+      "B": "A list of your virtual airline’s flights",
+      "C": "Airport information such as weather, runways and remarks",
+      "D": "Private messages from other pilots"
+    },
+    "correct": "C",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C15",
+    "set": "C",
+    "category": "unicom_atc",
+    "text": "What does “departing straight out” mean?",
+    "options": {
+      "A": "Continuing on the runway heading as you leave the area",
+      "B": "Turning directly towards your destination after take-off",
+      "C": "Climbing as steeply as possible above the airport",
+      "D": "Flying one circuit and then leaving the area"
+    },
+    "correct": "A",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C16",
+    "set": "C",
+    "category": "unicom_atc",
+    "text": "Tower tells you: “number 2, traffic to follow is on final”. What should you do?",
+    "options": {
+      "A": "Land first if your aircraft is faster",
+      "B": "Turn base immediately",
+      "C": "Follow that aircraft and keep your place",
+      "D": "Change to UNICOM and continue"
+    },
+    "correct": "C",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C17",
+    "set": "C",
+    "category": "unicom_atc",
+    "text": "With no ATC, after several circuits you make a final take-off from Runway 16L and will leave to the south. What do you announce?",
+    "options": {
+      "A": "“Qatari 12VA is taking off Runway 16L, remaining in the pattern.”",
+      "B": "“Qatari 12VA is taking off Runway 16L, departing south.”",
+      "C": "“Qatari 12VA is on left downwind for Runway 16L.”",
+      "D": "Nothing, as you announced your first take-off"
+    },
+    "correct": "B",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C18",
+    "set": "C",
+    "category": "unicom_atc",
+    "text": "You are arriving with no ATC and do not know which runway and pattern others are using. Which UNICOM option helps?",
+    "options": {
+      "A": "Request Traffic Advisories",
+      "B": "Clear of All Runways",
+      "C": "Hold Short",
+      "D": "Cross Runway"
+    },
+    "correct": "A",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C19",
+    "set": "C",
+    "category": "unicom_atc",
+    "text": "Your trainer or ATC gives an instruction you do not understand. What should you do?",
+    "options": {
+      "A": "Guess what was meant and carry on",
+      "B": "Stay safe and ask for it to be repeated or clarified",
+      "C": "Ignore it until it is sent again",
+      "D": "Leave the session without a message"
+    },
+    "correct": "B",
+    "timeout": 180,
+    "image": null
+  },
+  {
+    "id": "C20",
+    "set": "C",
+    "category": "unicom_atc",
+    "text": "With no ATC, you are 10 NM out and flying straight in to Runway 34R. What do you announce?",
+    "options": {
+      "A": "“Qatari 12VA is on left downwind for Runway 34R.”",
+      "B": "“Qatari 12VA is taking off Runway 34R, departing straight out.”",
+      "C": "“Qatari 12VA is inbound for a straight-in approach to Runway 34R.”",
+      "D": "“Qatari 12VA is on right base for Runway 34R.”"
+    },
+    "correct": "C",
+    "timeout": 180,
+    "image": null
+  }
+]
