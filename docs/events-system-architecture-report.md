@@ -240,6 +240,11 @@ thread, and disables role mentions. A deleted-message replacement is attempted
 only when Discord confirms the saved message is missing. Attempts are recorded
 in `events_force_send_audit`.
 
+Every minute, `ping_unclaimed_events` looks for events of the active week that start
+within 30 hours and have no host, and pings the Coordinator and Leader roles once in
+the weekly thread. The thread is the only record of it, so the bot looks there after a
+restart. `send_schedule_tip` runs after `/set_event_time` changed a time.
+
 `/event_status` reports current schedule, claims, publication IDs, channel
 availability, last sheet retrieval time, and reminder counts.
 

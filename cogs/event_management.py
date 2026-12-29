@@ -292,6 +292,20 @@ class EventManagementCog(commands.Cog):
                 claim_id,
             )
             report_updated = False
+        tip_status = ""
+        # Setting the same time again isn't news for the lead.
+        if existing_time != (normalized_time,):
+            try:
+                if await self.service.send_schedule_tip(claim_id):
+                    tip_status = " The lead was told how to schedule the announcement."
+            except Exception:
+                logger.exception(
+                    "Could not send the schedule tip for claim %s.", claim_id
+                )
+                tip_status = (
+                    " I couldn't post the scheduling tip in the weekly thread, so "
+                    "please tell the lead about `/schedule-event-announcement`."
+                )
         reminder_status = (
             "The one-hour reminder is scheduled."
             if reminder_at
@@ -308,7 +322,7 @@ class EventManagementCog(commands.Cog):
         )
         await interaction.followup.send(
             f"Saved departure time **{normalized_time}** for claim `{claim_id}`. "
-            f"{reminder_status}{report_status}",
+            f"{reminder_status}{tip_status}{report_status}",
             ephemeral=True,
         )
 

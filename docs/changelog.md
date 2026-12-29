@@ -4,6 +4,14 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-29 — Unclaimed Event Ping and Scheduling Tip
+
+- If nobody has claimed an event 30 hours before it starts, the bot pings the Event Coordinator and Event Leader roles once in the weekly thread. Events without a time count as 18:00Z.
+- There is no ping if the sheet lists a lead, or if a claim was cancelled in the last 30 hours, because the cancellation has its own message. After the weekly announcement, the bot waits an hour first.
+- When `/set_event_time` sets or changes a time, the bot tells the hosts in the weekly thread that they can use `/schedule-event-announcement`, unless an announcement is already scheduled.
+
+---
+
 ## 2026-12-29 — Members Can Remove Their Own POTW/LOTW Entry
 
 - **Remove Entry** on a forum post now also works for the member who made the post. After a private confirmation, the bot removes the entry and deletes the post.

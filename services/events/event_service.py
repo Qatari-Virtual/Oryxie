@@ -18,6 +18,8 @@ from services.events.formatting import (
     build_claim_notification_mentions,
     build_missing_time_request_parts,
     build_reminder_content,
+    build_schedule_tip,
+    build_unclaimed_event_ping,
     clean_claimant_name as _clean_claimant_name,
     event_from_record as _event_from_record,
     event_record_date as _event_record_date,
@@ -26,11 +28,13 @@ from services.events.formatting import (
     hidden_text_marker as _hidden_text_marker,
     announcement_event_lead as _announcement_event_lead,
     is_announcement_reminder,
+    is_unclaimed_event_ping,
     replace_announcement_event as _replace_announcement_event,
 )
 from services.events.parser import (
     Event,
     MissingMonthTabsError,
+    active_week_start,
     build_announcement,
     display_event_time,
     event_departure_datetime,
@@ -59,6 +63,12 @@ _DELETED_REPLACEMENT_IN_PROGRESS = (
 _THREAD_REFERENCE_PREFIX = "Weekly discussion: "
 # The week_id column of these reminders holds 10 characters, and "2026-W53" takes 8.
 _REMINDER_STAGE_KEYS = {"24h": "A", "12h": "B", "1h": "C"}
+_UNCLAIMED_PING_BEFORE = timedelta(hours=30)
+# For events without a departure time
+_ASSUMED_DEPARTURE = time(18, 0)
+# The weekly announcement pings the same roles, so give people time to claim first.
+_UNCLAIMED_PING_AFTER_PUBLISHING = timedelta(hours=1)
+_ANNOUNCE_BEFORE = timedelta(hours=24)
 
 
 class SavedAnnouncementLookupError(RuntimeError):
@@ -104,6 +114,8 @@ class EventsService:
         self._sent_saturday_reminders: set[str] = set()
         self._announcement_reminders_sent: set[tuple[int, date]] = set()
         self._announcement_reminder_retry_at: dict[int, datetime] = {}
+        self._unclaimed_events_done: set[tuple[str, str, date]] = set()
+        self._unclaimed_ping_retry_at: dict[tuple[str, str, date], datetime] = {}
 
     async def initialize(self) -> None:
         self.config.validate()
@@ -2074,6 +2086,137 @@ class EventsService:
             build_announcement_reminder(claim, departure),
             allowed_mentions=discord.AllowedMentions(
                 users=[discord.Object(id=int(claim["claimed_by"]))],
+                roles=False,
+                everyone=False,
+                replied_user=False,
+            ),
+        )
+        return True
+
+    async def ping_unclaimed_events(self) -> None:
+        """Ping staff once about each event without a host, 30 hours before it starts."""
+        now = utc_now()
+        # Events of other weeks can't be claimed.
+        week_id = week_identifier(active_week_start(now))
+        publication, events = await self.active_schedule(week_id)
+        if not events or now < (
+            _as_utc(publication["published_at"]) + _UNCLAIMED_PING_AFTER_PUBLISHING
+        ):
+            return
+        for event in events:
+            event_date = _event_record_date(event)
+            departure = event_departure_datetime(event_date, event["event_time"] or "")
+            starts_at = departure or datetime.combine(
+                event_date, _ASSUMED_DEPARTURE, tzinfo=timezone.utc
+            )
+            ping_at = starts_at - _UNCLAIMED_PING_BEFORE
+            key = (week_id, str(event["event_id"]), event_date)
+            retry_at = self._unclaimed_ping_retry_at.get(key)
+            if (
+                not ping_at <= now < starts_at
+                or key in self._unclaimed_events_done
+                or (retry_at is not None and now < retry_at)
+            ):
+                continue
+            try:
+                await self._ping_unclaimed_event(
+                    publication, event, departure, ping_at
+                )
+            except Exception:
+                logger.exception(
+                    "Could not ping staff about the unclaimed event %s; it will be "
+                    "retried in 15 minutes.",
+                    event["event_id"],
+                )
+                self._unclaimed_ping_retry_at[key] = now + timedelta(minutes=15)
+            else:
+                self._unclaimed_events_done.add(key)
+                self._unclaimed_ping_retry_at.pop(key, None)
+
+    async def _ping_unclaimed_event(
+        self,
+        publication: Dict,
+        event: Dict,
+        departure: Optional[datetime],
+        ping_at: datetime,
+    ) -> None:
+        """Post the ping, unless it isn't needed or was already posted."""
+        role_ids = [
+            role_id
+            for role_id in (self.config.coordinator_role_id, self.config.leader_role_id)
+            if role_id
+        ]
+        if not role_ids or await self._had_host_since(event, ping_at):
+            return
+        thread_id = publication["thread_id"]
+        thread = await self._fetch_thread(thread_id) if thread_id else None
+        if thread is None:
+            raise RuntimeError("The weekly event thread is unavailable.")
+        # The thread is the only record of it, so look there after a restart.
+        async for message in thread.history(limit=500):
+            if message.author.id == self.bot.user.id and is_unclaimed_event_ping(
+                message.content, event
+            ):
+                return
+        # Someone could have claimed it in the meantime.
+        if await self._had_host_since(event, ping_at):
+            return
+        await thread.send(
+            build_unclaimed_event_ping(role_ids, event, departure),
+            allowed_mentions=self._announcement_mentions(),
+        )
+
+    async def _had_host_since(self, event: Dict, ping_at: datetime) -> bool:
+        """Whether the event has a host, or lost one after the ping was due.
+
+        A cancelled claim has its own message, which already asks for a new host.
+        """
+        # After a cancelled claim, the old name stays until the sheet is updated.
+        if event["event_lead"] and not await self.model.is_claim_sync_pending(
+            event["week_id"], str(event["event_id"])
+        ):
+            return True
+        claims = await self.model.get_event_claims(
+            event["week_id"], str(event["event_id"])
+        )
+        return any(
+            self._claim_is_active(claim)
+            or (claim["cancelled_at"] and _as_utc(claim["cancelled_at"]) > ping_at)
+            for claim in claims
+        )
+
+    async def send_schedule_tip(self, claim_id: int) -> bool:
+        """After the time was set, tell the hosts how to schedule the announcement.
+
+        Returns False if there is nothing left to schedule. Raises if it can't be sent.
+        """
+        claim = await self.model.get_claim_by_id(claim_id)
+        if not self._claim_is_active(claim):
+            return False
+        departure = event_departure_datetime(
+            _event_record_date(claim), claim["selected_time"] or ""
+        )
+        now = utc_now()
+        if departure is None or departure <= now:
+            return False
+        hosts = [
+            host
+            for host in await self.model.get_event_claims(
+                claim["week_id"], str(claim["event_id"])
+            )
+            if self._claim_is_active(host)
+        ]
+        for host in hosts:
+            if await self._has_scheduled_announcement(host):
+                return False
+        thread, problem = await self._current_claim_thread(claim)
+        if problem is not None:
+            raise RuntimeError(f"The weekly event thread is unavailable: {problem}.")
+        host_ids = [int(host["claimed_by"]) for host in hosts]
+        await thread.send(
+            build_schedule_tip(host_ids, is_late=departure - now < _ANNOUNCE_BEFORE),
+            allowed_mentions=discord.AllowedMentions(
+                users=[discord.Object(id=host_id) for host_id in host_ids],
                 roles=False,
                 everyone=False,
                 replied_user=False,

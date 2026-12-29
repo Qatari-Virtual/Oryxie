@@ -1,6 +1,6 @@
 import hashlib
 from datetime import date, datetime, timedelta, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import discord
 
@@ -233,6 +233,61 @@ def build_announcement_reminder(claim: Dict, departure: datetime) -> str:
         f"Date: {event_record_date(claim).strftime('%d %B %Y')}\n"
         f"Departure: <t:{timestamp}:F>\n"
         f"-# Claim ID: {claim['id']}"
+    )
+
+
+UNCLAIMED_EVENT_HEADING = "⚠️ **Nobody has claimed this event yet!**"
+
+
+def _unclaimed_event_lines(event: Dict) -> List[str]:
+    """The lines that show which event an unclaimed event ping is about."""
+    lines = [
+        UNCLAIMED_EVENT_HEADING,
+        f"Event: **{' '.join(event['event_name'].split())[:200]}**",
+        f"Date: {event_record_date(event).strftime('%d %B %Y')}",
+    ]
+    if event["route"]:
+        lines.append(f"Route: {' '.join(event['route'].split())[:300]}")
+    return lines
+
+
+def build_unclaimed_event_ping(
+    role_ids: Iterable[int], event: Dict, departure: Optional[datetime]
+) -> str:
+    """Ask for a host shortly before the event. `departure` is None without a time."""
+    heading, *details = _unclaimed_event_lines(event)
+    if departure is None:
+        details.append("Departure: not set yet")
+    else:
+        timestamp = int(departure.timestamp())
+        details.append(f"Departure: <t:{timestamp}:F> (<t:{timestamp}:R>)")
+    return "\n".join(
+        [
+            " ".join(f"<@&{role_id}>" for role_id in role_ids),
+            "",
+            heading,
+            "",
+            *details,
+            "",
+            "Take it with `/claim_event`.",
+        ]
+    )
+
+
+def is_unclaimed_event_ping(content: str, event: Dict) -> bool:
+    """Whether a message is the ping of this event for its current date."""
+    lines = content.splitlines()
+    return all(line in lines for line in _unclaimed_event_lines(event))
+
+
+def build_schedule_tip(host_ids: Iterable[int], *, is_late: bool) -> str:
+    """Tell the lead how to schedule the announcement, after the time was set."""
+    when = "right after that" if is_late else "24 hours before departure"
+    return (
+        f"{' '.join(f'<@{host_id}>' for host_id in host_ids)} You can schedule your "
+        "announcement with `/schedule-event-announcement`.\n"
+        "The bot will then create the Discord event for you and automatically post "
+        f"the announcement {when}."
     )
 
 
