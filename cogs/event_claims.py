@@ -12,6 +12,7 @@ from services.events.parser import (
     utc_now,
     week_identifier,
 )
+from services.events.hosts import EventHosts
 from services.events.event_service import (
     ClaimNotificationResult,
     reminder_time_for,
@@ -29,9 +30,9 @@ def _has_role(member, role_id: int) -> bool:
     )
 
 
-def _has_manager_role(member, config) -> bool:
+def _can_cancel_any_claim(member, config) -> bool:
     return any(
-        role.id in config.manager_role_ids
+        role.id in config.cancel_any_claim_role_ids
         for role in getattr(member, "roles", None) or ()
     )
 
@@ -54,6 +55,7 @@ class EventSelect(discord.ui.Select):
                 label=event["event_name"][:100],
                 description=(
                     f"{_event_date(event['event_date']).strftime('%d %b')} "
+                    f"{parent.spots_text(event)}"
                     f"• {event.get('route') or 'Route not listed'}"
                 )[:100],
                 value=event["event_id"],
@@ -78,27 +80,22 @@ class EventSelectView(discord.ui.View):
         cog,
         week_id: str,
         events: list[dict],
-        claimed: set[str],
-        now: datetime | None = None,
+        event_hosts: dict[str, EventHosts],
     ):
+        """`events` are the ones the member can claim."""
         super().__init__(timeout=300)
         self.cog = cog
         self.week_id = week_id
-        now = now or utc_now()
-        self.events = [
-            event
-            for event in events
-            if event["event_id"] not in claimed
-            and not is_event_past(
-                _event_date(event["event_date"]),
-                event.get("event_time") or "",
-                now,
-            )
-        ]
+        self.events = events
+        self.event_hosts = event_hosts
         self.page = 0
         self._add_select()
         self.previous_button.disabled = True
         self.next_button.disabled = len(self.events) <= _PAGE_SIZE
+
+    def spots_text(self, event: dict) -> str:
+        hosts = self.event_hosts.get(event["event_id"], EventHosts())
+        return f"• {hosts.spots_text} " if hosts.limit > 1 else ""
 
     def _add_select(self):
         self.clear_items()
@@ -218,7 +215,7 @@ class ClaimCancelSelect(discord.ui.Select):
                     label=claim["event_name"][:100],
                     description=(
                         f"{_event_date(claim['event_date']).strftime('%d %b')} "
-                        f"claimed by {claim['claimed_by']}"
+                        f"claimed by {view_ref.claimant_name(claim)}"
                     )[:100],
                     value=str(claim["id"]),
                 )
@@ -232,12 +229,17 @@ class ClaimCancelSelect(discord.ui.Select):
 
 
 class ClaimCancelView(discord.ui.View):
-    def __init__(self, cog, claims: list[dict]):
+    def __init__(self, cog, claims: list[dict], guild: discord.Guild | None):
         super().__init__(timeout=300)
         self.cog = cog
+        self.guild = guild
         self.claims = claims
         self.page = 0
         self._refresh_items()
+
+    def claimant_name(self, claim: dict) -> str:
+        member = self.guild and self.guild.get_member(int(claim["claimed_by"]))
+        return member.display_name if member else str(claim["claimed_by"])
 
     def _refresh_items(self):
         self.clear_items()
@@ -268,7 +270,7 @@ class ClaimCancelView(discord.ui.View):
         await interaction.response.edit_message(view=self)
 
     async def cancel_claim(self, interaction: discord.Interaction, claim_id: int):
-        manager = _has_manager_role(interaction.user, self.cog.config)
+        manager = _can_cancel_any_claim(interaction.user, self.cog.config)
         claim = next(
             (item for item in self.claims if item["id"] == claim_id),
             None,
@@ -284,8 +286,8 @@ class ClaimCancelView(discord.ui.View):
             and str(claim.get("claimed_by")) != str(interaction.user.id)
         ):
             await interaction.response.send_message(
-                "You can only cancel your own claim unless you are an Executive "
-                "or Manager.",
+                "You can only cancel your own claim unless you are an Executive, "
+                "a Manager or the CMO.",
                 ephemeral=True,
             )
             return
@@ -425,7 +427,7 @@ class EventClaimsCog(commands.Cog):
             )
             return
         try:
-            claimed = await self.model.get_claimed_event_ids(week_id)
+            event_hosts = await self.service.event_hosts(week_id)
         except Exception:
             logger.exception("Could not check event claim availability.")
             await interaction.followup.send(
@@ -436,7 +438,8 @@ class EventClaimsCog(commands.Cog):
         available = [
             event
             for event in events
-            if event["event_id"] not in claimed
+            if (hosts := event_hosts.get(event["event_id"], EventHosts())).open_spots
+            and interaction.user.id not in hosts.member_ids
             and not is_event_past(
                 _event_date(event["event_date"]),
                 event.get("event_time") or "",
@@ -445,24 +448,24 @@ class EventClaimsCog(commands.Cog):
         ]
         if not available:
             await interaction.followup.send(
-                "There are no unclaimed upcoming events available in this week's schedule.",
+                "There are no upcoming events you can claim in this week's schedule.",
                 ephemeral=True,
             )
             return
         await interaction.followup.send(
             "Select an event to claim:",
-            view=EventSelectView(self, week_id, events, claimed, now),
+            view=EventSelectView(self, week_id, available, event_hosts),
             ephemeral=True,
         )
 
     @app_commands.command(
         name="cancel_event_claim",
         description=(
-            "Cancel your own claim; Executives and Managers may cancel any claim."
+            "Cancel your own claim; Executives, Managers and the CMO may cancel any claim."
         ),
     )
     async def cancel_event_claim(self, interaction: discord.Interaction):
-        manager = _has_manager_role(interaction.user, self.config)
+        manager = _can_cancel_any_claim(interaction.user, self.config)
         await interaction.response.defer(ephemeral=True, thinking=True)
         week_id = week_identifier(active_week_start(utc_now()))
         try:
@@ -485,7 +488,7 @@ class EventClaimsCog(commands.Cog):
             return
         await interaction.followup.send(
             "Select the event claim to cancel:",
-            view=ClaimCancelView(self, claims),
+            view=ClaimCancelView(self, claims, interaction.guild),
             ephemeral=True,
         )
 
@@ -540,7 +543,9 @@ class EventClaimsCog(commands.Cog):
             )
             return
         if not claimed:
-            message = "That event has already been claimed or is no longer available."
+            message = (
+                "You already claimed that event, or it has no free spot anymore."
+            )
             if is_coordinator:
                 message += (
                     " You may also have reached the maximum of 2 Coordinator "
@@ -571,7 +576,9 @@ class EventClaimsCog(commands.Cog):
             )
 
         try:
-            claim = await self.model.get_claim(week_id, event["event_id"])
+            claim = await self.model.get_claim(
+                week_id, event["event_id"], interaction.user.id
+            )
         except Exception:
             logger.exception("Could not retrieve the saved event claim.")
             await interaction.followup.send(

@@ -19,6 +19,12 @@ class EventsSchemaValidationError(RuntimeError):
 SCHEDULED_ANNOUNCEMENT = "A"
 HOST_LIMIT = "H"
 EXTRA_EVENT_REQUEST = "L"
+_HOST_LIMIT_SET = "set"
+# The most people who can host one event. active_claim is the host's spot, 1 to 5.
+MAX_HOSTS = 5
+# MySQL error codes
+_DUPLICATE_ENTRY = 1062
+_DEADLOCK = 1213
 _SAVED_ITEM_KINDS = (SCHEDULED_ANNOUNCEMENT, HOST_LIMIT, EXTRA_EVENT_REQUEST)
 
 
@@ -775,7 +781,7 @@ class EventsModel:
                 )
             WHERE c.week_id = %s
               AND e.is_active = 0
-              AND c.active_claim = 1
+              AND c.active_claim >= 1
             """,
             (week_id,),
         )
@@ -819,9 +825,14 @@ class EventsModel:
         lead: Optional[str],
         event_time: Optional[str],
         expected_event: Dict,
-        expected_claim: Optional[Dict],
+        expected_claims: List[Dict],
     ) -> bool:
-        expected_claim = expected_claim or {}
+        """Finish the update, but only if no claim changed in the meantime."""
+        hosts = ",".join(
+            f"{claim['id']}|{claim['claimed_by']}|{claim['selected_time'] or ''}"
+            for claim in expected_claims
+            if claim["active_claim"]
+        )
         changed = await self.db.execute_or_raise(
             """
             UPDATE events_weekly_claim_sync s
@@ -829,13 +840,6 @@ class EventsModel:
               ON e.week_id = s.week_id AND e.event_id = s.event_id
             JOIN events_weekly_publications p
               ON p.week_id = e.week_id AND p.status = 'published'
-            LEFT JOIN events_weekly_claims c
-              ON c.id = (
-                  SELECT MAX(latest.id)
-                  FROM events_weekly_claims latest
-                  WHERE latest.week_id = e.week_id
-                    AND latest.event_id = e.event_id
-              )
             SET e.event_lead = %s,
                 e.event_time = %s,
                 s.status = 'complete',
@@ -851,11 +855,25 @@ class EventsModel:
               AND e.aircraft <=> %s
               AND e.event_lead <=> %s
               AND e.event_time <=> %s
-              AND c.id <=> %s
-              AND c.claim_status <=> %s
-              AND c.active_claim <=> %s
-              AND c.claimed_by <=> %s
-              AND c.selected_time <=> %s
+              AND (
+                  SELECT MAX(latest.id)
+                  FROM events_weekly_claims latest
+                  WHERE latest.week_id = e.week_id
+                    AND latest.event_id = e.event_id
+              ) <=> %s
+              AND (
+                  SELECT GROUP_CONCAT(
+                      CONCAT(
+                          host.id, '|', host.claimed_by, '|',
+                          COALESCE(host.selected_time, '')
+                      )
+                      ORDER BY host.id
+                  )
+                  FROM events_weekly_claims host
+                  WHERE host.week_id = e.week_id
+                    AND host.event_id = e.event_id
+                    AND host.active_claim >= 1
+              ) <=> %s
             """,
             (
                 lead or None,
@@ -869,11 +887,8 @@ class EventsModel:
                 expected_event.get("aircraft"),
                 expected_event.get("event_lead"),
                 expected_event.get("event_time"),
-                expected_claim.get("id"),
-                expected_claim.get("claim_status"),
-                expected_claim.get("active_claim"),
-                expected_claim.get("claimed_by"),
-                expected_claim.get("selected_time"),
+                max((claim["id"] for claim in expected_claims), default=None),
+                hosts or None,
             ),
         )
         return changed > 0
@@ -1211,22 +1226,6 @@ class EventsModel:
         )
         return changed == 1
 
-    async def get_claimed_event_ids(self, week_id: str) -> set[str]:
-        rows = await self.db.fetch_all(
-            """
-            SELECT c.event_id
-            FROM events_weekly_claims c
-            JOIN events_weekly_events e
-              ON e.week_id = c.week_id AND e.event_id = c.event_id
-            WHERE c.week_id = %s
-              AND e.is_active = 1
-              AND c.claim_status = 'claimed'
-              AND c.active_claim = 1
-            """,
-            (week_id,),
-        )
-        return {str(row["event_id"]) for row in rows}
-
     async def claim_event(
         self,
         week_id: str,
@@ -1238,90 +1237,157 @@ class EventsModel:
         *,
         is_coordinator: bool = False,
     ) -> bool:
-        reminder_status = "pending" if reminder_at is not None else "not_scheduled"
-        try:
-            row_counts = await self.db.execute_transaction_or_raise(
-                [
-                    (
-                        """
-                INSERT INTO events_weekly_claims (
-                    week_id, event_id, event_name, event_date, claimed_by,
-                    selected_time, claimed_at, thread_id, reminder_at,
-                    reminder_status, claim_status, active_claim,
-                    coordinator_claim_slot
+        """Take a free host spot. The host limit is checked in the query itself."""
+        for _ in range(MAX_HOSTS):
+            try:
+                return await self._claim_free_spot(
+                    week_id,
+                    event_id,
+                    claimed_by,
+                    selected_time,
+                    claimed_at,
+                    reminder_at,
+                    is_coordinator,
                 )
-                SELECT e.week_id, e.event_id, e.event_name, e.event_date,
-                       %s, %s, %s, p.thread_id, %s, %s, 'claimed', 1,
-                       CASE WHEN %s = 1 THEN
-                           CASE WHEN NOT EXISTS (
-                               SELECT 1
-                               FROM events_weekly_claims coordinator_claim
-                               WHERE coordinator_claim.week_id = e.week_id
-                                 AND coordinator_claim.claimed_by = %s
-                                 AND coordinator_claim.claim_status = 'claimed'
-                                 AND coordinator_claim.active_claim = 1
-                                 AND coordinator_claim.coordinator_claim_slot = 1
-                           ) THEN 1 ELSE 2 END
-                         ELSE NULL END
-                FROM events_weekly_events e
-                JOIN events_weekly_publications p ON p.week_id = e.week_id
-                WHERE e.week_id = %s
-                  AND e.event_id = %s
-                  AND e.is_active = 1
-                  AND p.status = 'published'
-                  AND p.thread_id IS NOT NULL
-                  AND (
-                      %s = 0 OR (
-                          SELECT COUNT(*)
-                          FROM events_weekly_claims coordinator_claim
-                          WHERE coordinator_claim.week_id = e.week_id
-                            AND coordinator_claim.claimed_by = %s
-                            AND coordinator_claim.claim_status = 'claimed'
-                            AND coordinator_claim.active_claim = 1
-                      ) < 2
-                  )
-                """,
-                        (
-                            str(claimed_by),
-                            selected_time,
-                            _db_datetime(claimed_at),
-                            _db_datetime(reminder_at) if reminder_at else None,
-                            reminder_status,
-                            int(is_coordinator),
-                            str(claimed_by),
-                            week_id,
-                            event_id,
-                            int(is_coordinator),
-                            str(claimed_by),
-                        ),
-                    ),
-                    (
-                        """
-                        INSERT INTO events_weekly_claim_sync (
-                            week_id, event_id, status, last_error
-                        )
-                        SELECT week_id, event_id, 'pending', NULL
-                        FROM events_weekly_claims
-                        WHERE week_id = %s
-                          AND event_id = %s
-                          AND claim_status = 'claimed'
-                          AND active_claim = 1
-                        ON DUPLICATE KEY UPDATE
-                            status = 'pending', last_error = NULL
-                        """,
-                        (week_id, event_id),
-                        True,
-                    ),
-                ]
-            )
-            inserted = row_counts[0]
-            return inserted == 1
-        except aiomysql.IntegrityError as exc:
-            if getattr(exc, "args", [None])[0] == 1062:
-                return False
-            raise
+            except (aiomysql.IntegrityError, aiomysql.OperationalError) as exc:
+                # Someone took the same spot at the same moment. Try the next one.
+                if getattr(exc, "args", [None])[0] not in (
+                    _DUPLICATE_ENTRY,
+                    _DEADLOCK,
+                ):
+                    raise
+        return False
 
-    async def get_claim(self, week_id: str, event_id: str) -> Optional[Dict]:
+    async def _claim_free_spot(
+        self,
+        week_id: str,
+        event_id: str,
+        claimed_by: int,
+        selected_time: Optional[str],
+        claimed_at: datetime,
+        reminder_at: Optional[datetime],
+        is_coordinator: bool,
+    ) -> bool:
+        reminder_status = "pending" if reminder_at is not None else "not_scheduled"
+        row_counts = await self.db.execute_transaction_or_raise(
+            [
+                (
+                    """
+            INSERT INTO events_weekly_claims (
+                week_id, event_id, event_name, event_date, claimed_by,
+                selected_time, claimed_at, thread_id, reminder_at,
+                reminder_status, claim_status, active_claim,
+                coordinator_claim_slot
+            )
+            SELECT e.week_id, e.event_id, e.event_name, e.event_date,
+                   %s, %s, %s, p.thread_id, %s, %s, 'claimed',
+                   (
+                       SELECT MIN(spot.number)
+                       FROM (
+                           SELECT 1 AS number UNION ALL SELECT 2
+                           UNION ALL SELECT 3 UNION ALL SELECT 4
+                           UNION ALL SELECT 5
+                       ) spot
+                       WHERE NOT EXISTS (
+                           SELECT 1
+                           FROM events_weekly_claims host
+                           WHERE host.week_id = e.week_id
+                             AND host.event_id = e.event_id
+                             AND host.active_claim = spot.number
+                       )
+                   ),
+                   CASE WHEN %s = 1 THEN
+                       CASE WHEN NOT EXISTS (
+                           SELECT 1
+                           FROM events_weekly_claims coordinator_claim
+                           WHERE coordinator_claim.week_id = e.week_id
+                             AND coordinator_claim.claimed_by = %s
+                             AND coordinator_claim.claim_status = 'claimed'
+                             AND coordinator_claim.active_claim >= 1
+                             AND coordinator_claim.coordinator_claim_slot = 1
+                       ) THEN 1 ELSE 2 END
+                     ELSE NULL END
+            FROM events_weekly_events e
+            JOIN events_weekly_publications p ON p.week_id = e.week_id
+            WHERE e.week_id = %s
+              AND e.event_id = %s
+              AND e.is_active = 1
+              AND p.status = 'published'
+              AND p.thread_id IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM events_weekly_claims host
+                  WHERE host.week_id = e.week_id
+                    AND host.event_id = e.event_id
+                    AND host.claimed_by = %s
+                    AND host.active_claim >= 1
+              )
+              AND (
+                  SELECT COUNT(*)
+                  FROM events_weekly_claims host
+                  WHERE host.week_id = e.week_id
+                    AND host.event_id = e.event_id
+                    AND host.active_claim >= 1
+              ) < COALESCE((
+                  SELECT CAST(
+                      JSON_EXTRACT(saved.last_error, '$.data.hosts') AS UNSIGNED
+                  )
+                  FROM events_blank_schedule_reminders saved
+                  WHERE saved.week_id = %s
+                    AND JSON_EXTRACT(saved.last_error, '$.event_id') = %s
+              ), 1)
+              AND (
+                  %s = 0 OR (
+                      SELECT COUNT(*)
+                      FROM events_weekly_claims coordinator_claim
+                      WHERE coordinator_claim.week_id = e.week_id
+                        AND coordinator_claim.claimed_by = %s
+                        AND coordinator_claim.claim_status = 'claimed'
+                        AND coordinator_claim.active_claim >= 1
+                  ) < 2
+              )
+            """,
+                    (
+                        str(claimed_by),
+                        selected_time,
+                        _db_datetime(claimed_at),
+                        _db_datetime(reminder_at) if reminder_at else None,
+                        reminder_status,
+                        int(is_coordinator),
+                        str(claimed_by),
+                        week_id,
+                        event_id,
+                        str(claimed_by),
+                        _saved_item_key(HOST_LIMIT, week_id, event_id, None),
+                        event_id,
+                        int(is_coordinator),
+                        str(claimed_by),
+                    ),
+                ),
+                (
+                    """
+                    INSERT INTO events_weekly_claim_sync (
+                        week_id, event_id, status, last_error
+                    )
+                    SELECT week_id, event_id, 'pending', NULL
+                    FROM events_weekly_claims
+                    WHERE week_id = %s
+                      AND event_id = %s
+                      AND claim_status = 'claimed'
+                      AND active_claim >= 1
+                    ON DUPLICATE KEY UPDATE
+                        status = 'pending', last_error = NULL
+                    """,
+                    (week_id, event_id),
+                    True,
+                ),
+            ]
+        )
+        return row_counts[0] == 1
+
+    async def get_claim(
+        self, week_id: str, event_id: str, claimed_by: int
+    ) -> Optional[Dict]:
         return await self.db.fetch_one(
             """
             SELECT c.*, e.route, e.aircraft,
@@ -1334,25 +1400,84 @@ class EventsModel:
              AND e.event_id = c.event_id
              AND e.is_active = 1
             WHERE c.week_id = %s AND c.event_id = %s
-              AND c.claim_status = 'claimed' AND c.active_claim = 1
+              AND c.claimed_by = %s
+              AND c.claim_status = 'claimed' AND c.active_claim >= 1
             ORDER BY c.id DESC LIMIT 1
             """,
-            (week_id, event_id),
+            (week_id, event_id, str(claimed_by)),
         )
 
-    async def get_latest_claim(
-        self, week_id: str, event_id: str
-    ) -> Optional[Dict]:
-        return await self.db.fetch_one(
+    async def get_event_claims(self, week_id: str, event_id: str) -> List[Dict]:
+        """Every claim of an event, also cancelled ones, the oldest first."""
+        return await self.db.fetch_all_or_raise(
             """
             SELECT *
             FROM events_weekly_claims
             WHERE week_id = %s AND event_id = %s
-            ORDER BY id DESC
-            LIMIT 1
+            ORDER BY id
             """,
             (week_id, event_id),
         )
+
+    async def get_host_limits(self, week_id: str) -> Dict[str, int]:
+        """The number of hosts of each event where the CMO chose one."""
+        return {
+            item.event_id: item.data["hosts"]
+            for item in await self.find_saved_items(HOST_LIMIT, (_HOST_LIMIT_SET,))
+            if item.week_id == week_id
+        }
+
+    async def set_host_limit(
+        self, week_id: str, week_start: date, event_id: str, hosts: int, set_by: int
+    ) -> bool:
+        """Save how many people can host an event.
+
+        Returns False if more people already claimed it, or it isn't active anymore.
+        """
+        if not 1 <= hosts <= MAX_HOSTS:
+            raise ValueError(f"An event can't have {hosts} hosts.")
+        item = SavedItem(
+            _saved_item_key(HOST_LIMIT, week_id, event_id, None),
+            HOST_LIMIT,
+            week_id,
+            event_id,
+            None,
+            _HOST_LIMIT_SET,
+            {"hosts": hosts, "set_by": set_by},
+            uuid.uuid4().hex,
+        )
+        await self.db.execute_or_raise(
+            """
+            INSERT INTO events_blank_schedule_reminders (
+                week_id, week_start, status, lease_token, last_error
+            )
+            SELECT %s, %s, %s, %s, %s
+            FROM events_weekly_events e
+            WHERE e.week_id = %s AND e.event_id = %s AND e.is_active = 1
+              AND (
+                  SELECT COUNT(*)
+                  FROM events_weekly_claims host
+                  WHERE host.week_id = e.week_id
+                    AND host.event_id = e.event_id
+                    AND host.active_claim >= 1
+              ) <= %s
+            ON DUPLICATE KEY UPDATE
+                status = VALUES(status),
+                lease_token = VALUES(lease_token),
+                last_error = VALUES(last_error)
+            """,
+            (
+                item.key,
+                week_start,
+                item.status,
+                item.version,
+                _saved_item_json(item),
+                week_id,
+                event_id,
+                hosts,
+            ),
+        )
+        return await self._saved_item_has_version(item)
 
     async def get_week_claims(
         self, week_id: str, claimed_by: Optional[int] = None
@@ -1373,7 +1498,7 @@ class EventsModel:
              AND e.is_active = 1
             WHERE c.week_id = %s
               AND c.claim_status = 'claimed'
-              AND c.active_claim = 1
+              AND c.active_claim >= 1
               {owner_filter}
             ORDER BY c.event_date, c.event_name
             """,
@@ -1420,7 +1545,7 @@ class EventsModel:
             WHERE c.id = %s
               AND e.is_active = 1
               AND c.claim_status = 'claimed'
-              AND c.active_claim = 1
+              AND c.active_claim >= 1
               {owner_filter}
             """,
                   args,
@@ -1467,7 +1592,7 @@ class EventsModel:
             WHERE id = %s
               AND notification_status = 'sending'
               AND claim_status = 'claimed'
-              AND active_claim = 1
+              AND active_claim >= 1
             """,
             (
                 str(embed_message_id),
@@ -1497,7 +1622,7 @@ class EventsModel:
             WHERE id = %s
               AND notification_status = 'sending'
               AND claim_status = 'claimed'
-              AND active_claim = 1
+              AND active_claim >= 1
             """,
             (str(message_id), claim_id),
         )
@@ -1508,7 +1633,7 @@ class EventsModel:
             SELECT id FROM events_weekly_claims
             WHERE id = %s
               AND claim_status = 'claimed'
-              AND active_claim = 1
+              AND active_claim >= 1
             """,
             (claim_id,),
         )
@@ -1521,7 +1646,7 @@ class EventsModel:
             WHERE id = %s
               AND notification_status = 'sending'
               AND claim_status = 'claimed'
-              AND active_claim = 1
+              AND active_claim >= 1
             """,
             (claim_id,),
         )
@@ -1542,7 +1667,7 @@ class EventsModel:
               AND week_id = %s
               AND thread_id <=> %s
               AND (
-                  (claim_status = 'claimed' AND active_claim = 1)
+                  (claim_status = 'claimed' AND active_claim >= 1)
                   OR (
                       claim_status = 'cancelled'
                       AND cancellation_status IN ('pending', 'sending')
@@ -1562,7 +1687,7 @@ class EventsModel:
               ON e.week_id = c.week_id AND e.event_id = c.event_id
             WHERE c.notification_status = 'pending'
               AND c.claim_status = 'claimed'
-              AND c.active_claim = 1
+              AND c.active_claim >= 1
             ORDER BY c.claimed_at
             """
         )
@@ -1574,7 +1699,7 @@ class EventsModel:
             FROM events_weekly_claims
             WHERE notification_status = 'sent'
               AND claim_status = 'claimed'
-              AND active_claim = 1
+              AND active_claim >= 1
               AND event_date >= UTC_DATE()
             ORDER BY claimed_at
             """
@@ -1587,7 +1712,7 @@ class EventsModel:
             FROM events_weekly_claims
             WHERE notification_status = 'sending'
               AND claim_status = 'claimed'
-              AND active_claim = 1
+              AND active_claim >= 1
             ORDER BY claimed_at
             """
         )
@@ -1600,7 +1725,7 @@ class EventsModel:
             WHERE id = %s
               AND notification_status = 'sending'
               AND claim_status = 'claimed'
-              AND active_claim = 1
+              AND active_claim >= 1
             """,
             (claim_id,),
         )
@@ -1629,8 +1754,9 @@ class EventsModel:
         replace_existing: bool,
         expected_selected_time: Optional[str],
     ) -> bool:
+        """Set the time for every host of the event, because they fly together."""
         existing_time_guard = (
-            "" if replace_existing else "AND c.selected_time <=> %s"
+            "" if replace_existing else "AND chosen.selected_time <=> %s"
         )
         reminder_status = "pending" if reminder_at is not None else "not_scheduled"
         args = [
@@ -1645,26 +1771,30 @@ class EventsModel:
             (
                 f"""
             UPDATE events_weekly_claims c
+            JOIN events_weekly_claims chosen
+              ON chosen.week_id = c.week_id AND chosen.event_id = c.event_id
             JOIN events_weekly_events e
               ON e.week_id = c.week_id AND e.event_id = c.event_id
             SET c.selected_time = %s,
-                c.reminder_at = IF(c.reminder_status = 'sent', c.reminder_at, %s),
+                c.reminder_at = IF(
+                    c.reminder_status IN ('sent', 'sending'), c.reminder_at, %s
+                ),
                 c.reminder_status = IF(
-                    c.reminder_status = 'sent',
-                    'sent',
-                    %s
+                    c.reminder_status IN ('sent', 'sending'), c.reminder_status, %s
                 ),
                 c.reminder_attempts = IF(
-                    c.reminder_status = 'sent', c.reminder_attempts, 0
+                    c.reminder_status IN ('sent', 'sending'), c.reminder_attempts, 0
                 ),
                 c.reminder_error = IF(
-                    c.reminder_status = 'sent', c.reminder_error, NULL
+                    c.reminder_status IN ('sent', 'sending'), c.reminder_error, NULL
                 )
-            WHERE c.id = %s
+            WHERE chosen.id = %s
               AND e.is_active = 1
               AND c.claim_status = 'claimed'
-              AND c.active_claim = 1
-              AND c.reminder_status != 'sending'
+              AND c.active_claim >= 1
+              AND chosen.claim_status = 'claimed'
+              AND chosen.active_claim >= 1
+              AND chosen.reminder_status != 'sending'
               {existing_time_guard}
             """,
                 tuple(args),
@@ -1679,7 +1809,7 @@ class EventsModel:
                 WHERE c.id = %s
                   AND c.selected_time = %s
                   AND c.claim_status = 'claimed'
-                  AND c.active_claim = 1
+                  AND c.active_claim >= 1
                 ON DUPLICATE KEY UPDATE
                     status = 'pending', last_error = NULL
                 """,
@@ -1688,18 +1818,18 @@ class EventsModel:
         ]
         row_counts = await self.db.execute_transaction_or_raise(statements)
         changed = row_counts[0]
-        if changed != 1 and row_counts[1] == 0:
+        if changed == 0:
             row = await self.db.fetch_one_or_raise(
                 """
                 SELECT id
                 FROM events_weekly_claims
                 WHERE id = %s AND selected_time = %s
-                  AND claim_status = 'claimed' AND active_claim = 1
+                  AND claim_status = 'claimed' AND active_claim >= 1
                 """,
                 (claim_id, selected_time),
             )
             return row is not None
-        return changed == 1
+        return changed >= 1
 
     async def try_start_claim_notification(self, claim_id: int) -> bool:
         changed = await self.db.execute_or_raise(
@@ -1710,7 +1840,7 @@ class EventsModel:
             WHERE id = %s
               AND notification_status = 'pending'
               AND claim_status = 'claimed'
-              AND active_claim = 1
+              AND active_claim >= 1
             """,
             (claim_id,),
         )
@@ -1760,7 +1890,7 @@ class EventsModel:
             WHERE id = %s
               AND reminder_status IN ('pending', 'sending')
               AND claim_status = 'claimed'
-              AND active_claim = 1
+              AND active_claim >= 1
             """,
             (error[:4000], claim_id),
         )
@@ -1777,7 +1907,7 @@ class EventsModel:
             WHERE id = %s
               AND notification_status = 'sent'
               AND claim_status = 'claimed'
-              AND active_claim = 1
+              AND active_claim >= 1
               AND notification_message_id <=> %s
             """,
             (claim_id, expected_message_id),
@@ -1846,7 +1976,7 @@ class EventsModel:
             SET notification_status = 'pending'
             WHERE notification_status = 'sending'
               AND claim_status = 'claimed'
-              AND active_claim = 1
+              AND active_claim >= 1
             """
         )
         await self.db.execute_or_raise(
@@ -1870,7 +2000,8 @@ class EventsModel:
               ON e.week_id = c.week_id AND e.event_id = c.event_id
             WHERE c.week_id = %s AND e.is_active = 1
               AND c.claim_status = 'claimed'
-              AND c.active_claim = 1
+              AND c.active_claim >= 1
+            ORDER BY c.id
             """,
             (week_id,),
         )
@@ -1885,7 +2016,7 @@ class EventsModel:
               ON e.week_id = c.week_id AND e.event_id = c.event_id
             WHERE e.is_active = 1
               AND c.claim_status = 'claimed'
-              AND c.active_claim = 1
+              AND c.active_claim >= 1
               AND c.selected_time IS NOT NULL
               AND c.event_date BETWEEN %s AND %s
             ORDER BY c.event_date, c.id
@@ -1904,7 +2035,7 @@ class EventsModel:
               ON e.week_id = c.week_id AND e.event_id = c.event_id
             WHERE e.is_active = 1
               AND c.claim_status = 'claimed'
-              AND c.active_claim = 1
+              AND c.active_claim >= 1
               AND c.event_date >= %s
             ORDER BY c.event_date, c.id
             """,
@@ -1934,7 +2065,7 @@ class EventsModel:
                     reminder_status,
                     %s
                 )
-            WHERE id = %s AND claim_status = 'claimed' AND active_claim = 1
+            WHERE id = %s AND claim_status = 'claimed' AND active_claim >= 1
             """,
                     (
                         event_name,
@@ -1953,7 +2084,7 @@ class EventsModel:
                     SELECT week_id, event_id, 'pending', NULL
                     FROM events_weekly_claims
                     WHERE id = %s AND claim_status = 'claimed'
-                      AND active_claim = 1
+                      AND active_claim >= 1
                     ON DUPLICATE KEY UPDATE
                         status = 'pending', last_error = NULL
                     """,
@@ -1967,7 +2098,7 @@ class EventsModel:
             """
             SELECT * FROM events_weekly_claims
             WHERE reminder_status = 'pending' AND reminder_at <= %s
-              AND claim_status = 'claimed' AND active_claim = 1
+              AND claim_status = 'claimed' AND active_claim >= 1
             ORDER BY reminder_at
             """,
             (_db_datetime(now),),
@@ -1985,7 +2116,7 @@ class EventsModel:
               AND reminder_at <= %s
               AND reminder_attempts < 3
               AND claim_status = 'claimed'
-              AND active_claim = 1
+              AND active_claim >= 1
             """,
             (claim_id, _db_datetime(now)),
         )
@@ -2000,7 +2131,7 @@ class EventsModel:
             WHERE id = %s
               AND reminder_status = 'sending'
               AND claim_status = 'claimed'
-              AND active_claim = 1
+              AND active_claim >= 1
             """,
             (str(message_id), claim_id),
         )
@@ -2012,7 +2143,7 @@ class EventsModel:
             WHERE id = %s
               AND reminder_status = 'sending'
               AND claim_status = 'claimed'
-              AND active_claim = 1
+              AND active_claim >= 1
             """,
             (claim_id,),
         )
@@ -2037,7 +2168,7 @@ class EventsModel:
             WHERE reminder_status = 'sending'
               AND reminder_attempts < 3
               AND claim_status = 'claimed'
-              AND active_claim = 1
+              AND active_claim >= 1
             """
         )
         await self.db.execute_or_raise(
@@ -2047,7 +2178,7 @@ class EventsModel:
             WHERE reminder_status = 'sending'
               AND reminder_attempts >= 3
               AND claim_status = 'claimed'
-              AND active_claim = 1
+              AND active_claim >= 1
             """
         )
 
@@ -2089,7 +2220,7 @@ class EventsModel:
               ON e.week_id = c.week_id AND e.event_id = c.event_id
             WHERE c.week_id = %s AND e.is_active = 1
               AND c.claim_status = 'claimed'
-              AND c.active_claim = 1
+              AND c.active_claim >= 1
             """,
             (week_id,),
         )

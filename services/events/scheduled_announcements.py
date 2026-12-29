@@ -111,7 +111,8 @@ class LedEvent:
     saved: Optional[SavedItem] = None
     route: str = ""
     leads: Tuple[int, ...] = ()
-    # Whether a current lead wrote the saved announcement, not someone who cancelled.
+    # Whether a host who shares the saved announcement still leads the event. Not if
+    # they all cancelled and someone else claimed it.
     is_current: bool = False
 
     @property
@@ -204,6 +205,7 @@ class ScheduledAnnouncementService:
             **_kept_discord_event(event.saved),
             "text": with_one_everyone(text),
             "written_by": member_id,
+            "hosts": list(event.leads),
             "event_name": event.name,
             # The departure the lead was told, to notice later changes.
             "departure": event.departure.isoformat(),
@@ -298,6 +300,22 @@ class ScheduledAnnouncementService:
             return Step.UPDATE_DISCORD_EVENT
         return Step.NOTHING
 
+    async def with_current_hosts(
+        self, item: SavedItem, event: Optional[LedEvent], now: datetime
+    ) -> Optional[SavedItem]:
+        """Keep the hosts who share the announcement up to date.
+
+        So it stays as long as one of them leads the event, also if the person who
+        wrote it cancels. Returns None if someone else changed the item first.
+        """
+        if (
+            event is None
+            or not event.is_current
+            or set(event.leads) == set(item.data["hosts"])
+        ):
+            return item
+        return await self.save(item, item.status, now, hosts=list(event.leads))
+
     async def save(
         self,
         item: SavedItem,
@@ -370,7 +388,7 @@ def _led_event(
         route=claim["route"] or "",
         leads=leads,
         saved=saved,
-        is_current=saved is not None and saved.data["written_by"] in leads,
+        is_current=saved is not None and not set(leads).isdisjoint(saved.data["hosts"]),
     )
 
 

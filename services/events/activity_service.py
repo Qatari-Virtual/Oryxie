@@ -314,7 +314,7 @@ class CoordinatorActivityService:
                 for claim in claims
                 if str(claim.get("claimed_by")) == str(coordinator.id)
                 and claim.get("claim_status") == "claimed"
-                and claim.get("active_claim") == 1
+                and claim.get("active_claim")
             ]
             had_opportunity = any(
                 _event_had_claim_opportunity(

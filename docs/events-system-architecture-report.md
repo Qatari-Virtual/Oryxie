@@ -59,8 +59,9 @@ Manager role IDs are constants in that config module.
 | Cog | Main responsibilities |
 |---|---|
 | `EventsAnnouncementCog` in `cogs/events_announcement.py` | Publishes the weekly announcement on Sunday at 16:00 UTC; catches up a recent missed publication after startup; checks for a blank upcoming schedule on Saturday at 16:00 UTC; repairs threads; retries synchronization and pending notifications; delivers due event reminders. |
-| `EventClaimsCog` in `cogs/event_claims.py` | Provides `/claim_event` and `/cancel_event_claim`, including event/time selection and claim cancellation views. Enforces Staff-role claim access and owner-or-manager cancellation. |
+| `EventClaimsCog` in `cogs/event_claims.py` | Provides `/claim_event` and `/cancel_event_claim`, including event/time selection and claim cancellation views. Enforces Staff-role claim access. Executives, Managers and the CMO can cancel any claim. |
 | `EventManagementCog` in `cogs/event_management.py` | Provides `/set_event_time`, `/force_send_events`, and `/event_status`. Time changes require a Coordinator, Executive, or Manager; force-send and status require Executive or Manager. |
+| `EventHostsCog` in `cogs/event_hosts.py` | Provides `/set-event-hosts`, with which the CMO chooses how many people can host an event. |
 | `EventScheduleAnnouncementCog` in `cogs/event_schedule_announcement.py` | Provides `/schedule-event-announcement`, with which a lead writes, edits or cancels the announcement of their event. |
 | `EventAnnouncementPosterCog` in `cogs/event_announcement_poster.py` | Creates the Discord events of scheduled announcements, posts the announcements 24 hours before departure, and handles later changes. |
 | `EventCoordinatorActivityCog` in `cogs/event_activity_checks.py` | Runs the weekly Coordinator activity check, processes replies to the bot's direct messages, and recovers pending activity notifications. |
@@ -78,6 +79,7 @@ responses, and timeout notifications.
 | `EventsAnnouncementCog` | `EventsService` | Discord scheduler; publications, events, sync queue, blank-schedule reminder, claims/reminders during recovery |
 | `EventClaimsCog` | `EventsService`, `EventsModel` | Discord interactions and threads; publications, events, claims, sync queue |
 | `EventManagementCog` | `EventsService`, `EventsModel` | Discord interactions; publications, events, claims, sync queue, force-send audit |
+| `EventHostsCog` | `EventsService`, `EventsModel` | Discord interactions and the weekly thread; events, claims, saved items in `events_blank_schedule_reminders` |
 | `EventScheduleAnnouncementCog` | `ScheduledAnnouncementService` | Discord interactions; claims, events, saved items in `events_blank_schedule_reminders` |
 | `EventAnnouncementPosterCog` | `ScheduledAnnouncementService`, `EventsModel` | Discord scheduler, events channel and Discord events; claims, events, saved items in `events_blank_schedule_reminders` |
 | `EventCoordinatorActivityCog` | `CoordinatorActivityService`, `EventsModel` | Discord DMs and staff channel; publications, events, claims, activity checks |
@@ -103,8 +105,8 @@ table and selected column names using `INFORMATION_SCHEMA` reads; it contains no
 |---|---|---|
 | `events_weekly_publications` | One publication record per ISO week. The model stores week dates, channel/message/thread IDs, publication and thread statuses, publication time, Coordinator/Leader ping flags, last successful sheet snapshot time, event count, and an error field. It is the durable duplicate guard and the source of the saved announcement/thread IDs. | `EventsService`, announcement and management Cogs. Related to event and claim rows by `week_id`; force-send audit rows also record a `week_id`. |
 | `events_weekly_events` | The persisted snapshot of each event read from Google Sheets: event ID, worksheet row reference, name, date, route, aircraft, time, Lead, description, and whether the row is active. The event ID is a SHA-256 digest of the worksheet row reference. When a new snapshot is saved, existing rows for the week are first marked inactive, then current rows are inserted or updated. Claims join to this table by week and event. | `EventsService`, `EventsModel`, claim and activity-check workflows. Related to a publication by `week_id`; claims refer to `(week_id, event_id)`. |
-| `events_weekly_claims` | Claim history, including claimant, event, selected departure time, claim/cancellation state, and the Discord thread. It also stores claim-notification state and message IDs, cancellation-notice state, and the one-hour reminder time, status, attempts, message ID, and error. Cancellation changes the claim state and clears the event's stored Lead; a later claim creates another claim-history row. | Claim and management Cogs, `EventsService`, and activity checks. Joins to weekly events/publications by week and event. Notification, cancellation, and reminder state belongs to this table; no separate reminder table is used for one-hour reminders. |
-| `events_weekly_claim_sync` | Current code expects one durable synchronization record per week/event with `status` and `last_error`, as well as `week_id` and `event_id`. Claim, cancellation, and time-change database transactions insert or re-pend this record. The recovery worker selects pending records and marks successful work complete. No retry count, lease, revision, or per-destination progress is modeled here. | Written by `EventsModel` claim/time/cancellation methods; read and updated by `EventsService.reconcile_claim_synchronization()`. It relates to the event, publication, and latest claim by week/event. The model uses `ON DUPLICATE KEY UPDATE`, so the manually managed table needs a suitable unique key for `(week_id, event_id)`; current startup validation checks required columns, not that index. |
+| `events_weekly_claims` | Claim history, including claimant, event, selected departure time, claim/cancellation state, and the Discord thread. It also stores claim-notification state and message IDs, cancellation-notice state, and the one-hour reminder time, status, attempts, message ID, and error. `active_claim` is the host's spot (1 to 5), or NULL after a cancellation. The unique key on week, event and `active_claim` keeps two people out of one spot. Cancellation changes the claim state and removes the person from the event's stored Lead; a later claim creates another claim-history row. | Claim and management Cogs, `EventsService`, and activity checks. Joins to weekly events/publications by week and event. Notification, cancellation, and reminder state belongs to this table; no separate reminder table is used for one-hour reminders. |
+| `events_weekly_claim_sync` | Current code expects one durable synchronization record per week/event with `status` and `last_error`, as well as `week_id` and `event_id`. Claim, cancellation, and time-change database transactions insert or re-pend this record. The recovery worker selects pending records and marks successful work complete. No retry count, lease, revision, or per-destination progress is modeled here. | Written by `EventsModel` claim/time/cancellation methods; read and updated by `EventsService.reconcile_claim_synchronization()`. It relates to the event, publication, and claims by week/event. The model uses `ON DUPLICATE KEY UPDATE`, so the manually managed table needs a suitable unique key for `(week_id, event_id)`; current startup validation checks required columns, not that index. |
 | `events_force_send_audit` | Records the week, initiating user, action, and timestamp for force-send/republish operations. | Written by `EventsModel.add_force_send_audit()` from the authorized force-send flow. It is an audit record keyed by week, not the publication itself. |
 | `events_coordinator_activity_checks` | One activity-check record per Coordinator/week, including whether there was an opportunity, active claim count, DM state and message ID/time, response text/time, staff notification states/message IDs, timeout state/time, and errors. The model writes production activity rows with `is_test = 0` and excludes test-marked historical rows from production processing. | `CoordinatorActivityService` and `EventCoordinatorActivityCog`. It draws the week's publication, event, and claim history from the other tables. |
 | `events_blank_schedule_reminders` | Also holds the saved items of `EventsModel` (keys starting with `A`, `H` or `L`, with JSON in `last_error`): scheduled announcements, host limits and extra-event requests. Otherwise: One durable check/reminder record per upcoming week, including status, check lease token/expiry, sent message ID, and last error. It prevents duplicate weekly reminders and distinguishes “not needed,” retryable checks, and uncertain delivery. | `EventsService.send_blank_schedule_reminder_if_due()` and `EventsAnnouncementCog`. It is keyed by week identifier, independent of claim rows. |
@@ -184,10 +186,15 @@ message.
 
 ### Claims and cancellations
 
-`/claim_event` is Staff-role restricted. It lists upcoming unclaimed events from
-the published schedule and may ask the Coordinator to choose a time where the
+`/claim_event` is Staff-role restricted. It lists upcoming events with a free
+host spot from the published schedule and may ask the Coordinator to choose a time where the
 sheet contains more than one valid time. The claim is persisted before public
 notification.
+
+An event has 1 host spot unless the CMO chose another number with
+`/set-event-hosts`. The limit is saved as an `H` item in
+`events_blank_schedule_reminders` and checked inside the claim query, so there are
+never more hosts than spots. The Lead text lists every host, separated by commas.
 
 Claim notifications are posted in the weekly thread. They mention the CMO role,
 Marketing Manager role, and claimant, in that order, and include a burgundy claim
@@ -195,9 +202,9 @@ embed. If the event has no valid time, a separate request asks for one. The
 mention message, embed, and missing-time request are tracked by message IDs and
 recovery markers.
 
-`/cancel_event_claim` lets a claimant cancel their own claim; Executive and
-Manager roles may cancel any claim. A cancellation clears the saved Lead and
-marks the claim inactive. The service updates the announcement and Sheets and
+`/cancel_event_claim` lets a claimant cancel their own claim; Executives,
+Managers and the CMO may cancel any claim. A cancellation removes that person from
+the saved Lead and marks the claim inactive; other hosts stay. The service updates the announcement and Sheets and
 posts a cancellation notice. If the claimant cancels their own claim, the
 notification may ping the Event Coordinator; manager cancellation does not use
 that same role mention.
@@ -205,7 +212,8 @@ that same role mention.
 ### Time changes and reminders
 
 `/set_event_time` is limited to Coordinators, Executives, and Managers. It
-normalizes a valid Zulu time and updates only an active claim. `replace: True` is
+normalizes a valid Zulu time and updates every active claim of that event, because
+the hosts fly together. `replace: True` is
 required to intentionally replace a valid saved time. The service then updates
 the corresponding announcement line, Sheets row, and claim embed.
 

@@ -13,6 +13,7 @@ from discord.ext import commands, tasks
 
 from cogs.cog_helpers import get_channel, timestamp, utc_now
 from database.events_model import SavedItem
+from services.events.parser import join_leads
 from services.events.scheduled_announcements import (
     CANCELLED,
     FINISHED,
@@ -101,6 +102,9 @@ class EventAnnouncementPosterCog(commands.Cog):
     async def _run_step(
         self, item: SavedItem, event: Optional[LedEvent], now: datetime
     ) -> None:
+        item = await self.service.with_current_hosts(item, event, now)
+        if item is None:
+            return
         step = self.service.next_step(item, event, now)
         if step is Step.POST:
             await self._prepare(item, event, now, post=True)
@@ -357,12 +361,12 @@ class EventAnnouncementPosterCog(commands.Cog):
         self, item: SavedItem, event: Optional[LedEvent], now: datetime
     ) -> None:
         """The lead cancelled their claim, or the event left the sheet."""
-        name, lead = item.data["event_name"], item.data["written_by"]
+        name, hosts = item.data["event_name"], item.data["hosts"]
         is_removed = await self.service.is_removed_from_sheet(item)
         reason = (
             "it was removed from the event sheet"
             if is_removed
-            else f"<@{lead}> cancelled their claim"
+            else join_leads(f"<@{host}>" for host in hosts) + " cancelled"
         )
 
         if item.status != POSTED:
@@ -371,7 +375,7 @@ class EventAnnouncementPosterCog(commands.Cog):
             if is_removed:
                 await self._tell_leads(
                     item,
-                    [lead],
+                    hosts,
                     f"**{name}** was removed from the event sheet, so its scheduled "
                     "announcement is cancelled.",
                 )
@@ -381,7 +385,11 @@ class EventAnnouncementPosterCog(commands.Cog):
         if not await self.service.save(item, item.status, now, lead_gone=True):
             return
         guild_id, event_id = item.data["guild_id"], item.data["discord_event_id"]
-        new_lead = f" <@{event.leads[0]}> leads it now." if event else ""
+        new_lead = (
+            " It is led by " + join_leads(f"<@{lead}>" for lead in event.leads) + " now."
+            if event
+            else ""
+        )
         await self._tell_staff(
             f"**{name}** was already announced, but {reason}.{new_lead} The "
             "announcement and the Discord event are still up.\n"

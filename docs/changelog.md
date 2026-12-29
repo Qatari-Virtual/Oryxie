@@ -4,6 +4,16 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-29 — Several Hosts per Event
+
+- Added `/set-event-hosts`. The CMO chooses how many people can host an event, from 1 to 5. Every event starts with 1. If that opens a spot, the bot says so in the weekly thread without a ping.
+- `/claim_event` shows an event until all its spots are taken. The weekly announcement, the Google Sheet and `/event_status` show every host.
+- All hosts of an event have the same departure time and share one announcement. The announcement stays as long as one of them leads the event.
+- The CMO can now cancel any claim, and the list in `/cancel_event_claim` shows names instead of IDs.
+- Fixed: an update of the lead and time could stay stuck if the bot stopped halfway and the claim then changed.
+
+---
+
 ## 2026-12-29 — Post Scheduled Event Announcements
 
 - `/schedule-event-announcement` is now switched on. As soon as a lead schedules an announcement, the bot creates the Discord event in the main server. 24 hours before departure, it posts the announcement in the events channel with a link to that event.

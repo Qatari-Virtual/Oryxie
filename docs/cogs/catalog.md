@@ -200,8 +200,14 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
 - **Primary Responsibility**: Lets the lead of a claimed event write its announcement and schedule it for 24 hours before departure.
 - **Commands**:
   - `/schedule-event-announcement`: Shows a dropdown if the lead has several events, then a form, a private preview and a public confirmation that pings only the lead. For a saved announcement it offers Edit and Cancel.
-- **Boundaries**: Only a member with an active claim can schedule, edit or cancel. The posting time always follows the departure time of the claim. If the claim passes to another lead, they write their own announcement.
+- **Boundaries**: Only a member with an active claim can schedule, edit or cancel. The posting time always follows the departure time of the claim. The hosts of an event share one announcement, which stays as long as one of them leads the event. If someone else takes over completely, they write their own.
 - **Dependencies**: `ScheduledAnnouncementService`, `EventsModel`, `assets/live_dispatch_center_config.json` (`events`).
+
+### `event_hosts.py` (`EventHostsCog`)
+- **Primary Responsibility**: Lets the CMO choose how many people can host an event of the published week.
+- **Commands**: `/set-event-hosts` (CMO only): choose an event, then 1 to 5 hosts. It can't go below the number of people who already claimed the event.
+- **Messages**: If the change opens a spot, one message without a ping goes to the weekly event thread.
+- **Dependencies**: `EventsService`, `EventsModel`, `EventHosts`.
 
 ### `event_announcement_poster.py` (`EventAnnouncementPosterCog`)
 - **Primary Responsibility**: Creates the Discord event as soon as an announcement is saved with `/schedule-event-announcement`, and posts the announcement 24 hours before departure with a link to that event. Both are always made in the main server.

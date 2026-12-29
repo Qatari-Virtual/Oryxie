@@ -70,6 +70,11 @@ class EventsConfig:
             {self.manager_role_id, self.executive_role_id, *EXECUTIVE_ROLE_IDS} - {0}
         )
 
+    @property
+    def cancel_any_claim_role_ids(self) -> frozenset[int]:
+        """Roles that can cancel someone else's claim."""
+        return self.manager_role_ids | ({self.cmo_role_id} - {0})
+
     def validate(self) -> None:
         missing = [
             name

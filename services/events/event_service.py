@@ -4,7 +4,7 @@ import logging
 import hashlib
 from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
-from typing import Dict, Iterable, Optional
+from typing import Dict, Iterable, List, Optional
 
 import discord
 
@@ -23,6 +23,7 @@ from services.events.formatting import (
     event_record_date as _event_record_date,
     hidden_message_marker as _hidden_message_marker,
     hidden_text_marker as _hidden_text_marker,
+    announcement_event_lead as _announcement_event_lead,
     is_announcement_reminder,
     replace_announcement_event as _replace_announcement_event,
 )
@@ -33,14 +34,17 @@ from services.events.parser import (
     display_event_time,
     event_departure_datetime,
     event_time_options,
+    join_leads,
     keep_event_ids,
     monday_of_week,
+    names_only_leads,
     normalize_zulu_time,
     parse_sheet_tabs,
     thread_title,
     utc_now,
     week_identifier,
 )
+from services.events.hosts import EventHosts
 from services.events.scheduled_announcements import (
     CANCELLED,
     CANCELLING,
@@ -877,21 +881,27 @@ class EventsService:
                 self._sending_claim_seen_at.pop(claim_id, None)
 
     async def sync_claim_departure_time(self, claim_id: int) -> bool:
+        """Show the saved time in the sheet, the announcement and every host's report."""
         claim = await self.model.get_claim_by_id(claim_id)
-        if (
-            not claim
-            or claim.get("claim_status") != "claimed"
-            or claim.get("active_claim") != 1
-        ):
+        if not self._claim_is_active(claim):
             return False
         synchronized = await self.sync_announcement_event_lead(
             claim["week_id"], str(claim["event_id"])
         )
+        for host in await self.model.get_event_claims(
+            claim["week_id"], str(claim["event_id"])
+        ):
+            if self._claim_is_active(host):
+                updated = await self._update_claim_report(int(host["id"]))
+                synchronized = synchronized and updated
+        return synchronized
+
+    async def _update_claim_report(self, claim_id: int) -> bool:
+        claim = await self.model.get_claim_by_id(claim_id)
+        if not self._claim_is_active(claim):
+            return False
         if not claim.get("notification_message_id"):
-            return (
-                synchronized
-                and claim.get("notification_status") != "sent"
-            )
+            return claim.get("notification_status") != "sent"
 
         thread, thread_result = await self._current_claim_thread(claim)
         if thread_result is not None:
@@ -913,7 +923,7 @@ class EventsService:
             embed=embed,
             allowed_mentions=discord.AllowedMentions.none(),
         )
-        return synchronized
+        return True
 
     async def _send_claim_notification_locked(
         self, claim: Dict
@@ -1056,7 +1066,7 @@ class EventsService:
         return bool(
             claim
             and claim.get("claim_status") == "claimed"
-            and claim.get("active_claim") == 1
+            and claim.get("active_claim")
         )
 
     async def _current_claim_thread(self, claim: Dict):
@@ -1471,22 +1481,19 @@ class EventsService:
         actor_id = getattr(actor, "id", None)
         if actor_id is None:
             return False
-        manager_role_ids = self.config.manager_role_ids
         actor_role_ids = {
             getattr(role, "id", None)
             for role in getattr(actor, "roles", ())
         }
-        allow_any_claim = bool(manager_role_ids & actor_role_ids)
+        allow_any_claim = bool(
+            self.config.cancel_any_claim_role_ids & actor_role_ids
+        )
         lock = self._claim_delivery_locks.setdefault(
             claim_id, asyncio.Lock()
         )
         async with lock:
             claim = await self.model.get_claim_by_id(claim_id)
-            if (
-                not claim
-                or claim.get("claim_status") != "claimed"
-                or claim.get("active_claim") != 1
-            ):
+            if not self._claim_is_active(claim):
                 return False
             if str(claim.get("claimed_by")) != str(actor_id) and not allow_any_claim:
                 return False
@@ -1585,94 +1592,69 @@ class EventsService:
                     for index, event in enumerate(day_events)
                     if str(event.get("event_id")) == str(event_id)
                 )
-                claim = await self.model.get_latest_claim(week_id, event_id)
-                if not claim:
+                claims = await self._claims_with_one_time(week_id, event_id)
+                if not claims:
                     raise RuntimeError(
                         f"Event {event_id} in week {week_id} has pending "
                         "synchronization but no claim record; manual "
                         "reconciliation is required."
                     )
-                active_claim = (
-                    str(claim["active_claim"])
-                    if claim.get("active_claim") is not None
-                    else None
-                )
+                hosts = [claim for claim in claims if self._claim_is_active(claim)]
                 baseline_sheet_lead = str(
                     baseline_event.get("event_lead") or ""
                 )
-                expected_sheet_leads: list[str] = [baseline_sheet_lead]
-                expected_announcement_leads: list[str] = [baseline_sheet_lead]
-                edit_allowed_mentions = discord.AllowedMentions.none()
-                if claim.get("claim_status") == "claimed" and active_claim == "1":
-                    sheet_lead = _clean_claimant_name(
-                        claimant_name
-                        if claimant_name
-                        and claimant_id is not None
-                        and str(claimant_id) == str(claim.get("claimed_by"))
-                        else claim.get("claimant_name")
-                        or await self._resolve_claimant_name(claim)
+                names: Dict[str, str] = {}
+                for claim in claims:
+                    member_id = str(claim["claimed_by"])
+                    if member_id in names:
+                        continue
+                    if claimant_name and str(claimant_id) == member_id:
+                        name = claimant_name
+                    else:
+                        name = await self._find_claimant_name(claim)
+                    # The names are separated by commas.
+                    names[member_id] = _clean_claimant_name(
+                        (name or "").replace(",", " ")
+                    ) or ""
+                nameless_hosts = [
+                    claim["claimed_by"]
+                    for claim in hosts
+                    if not names[str(claim["claimed_by"])]
+                ]
+                if nameless_hosts:
+                    logger.error(
+                        "Could not resolve a clean display name for claimants "
+                        "%s on event %s.",
+                        nameless_hosts,
+                        event_id,
                     )
-                    if not sheet_lead:
-                        logger.error(
-                            "Could not resolve a clean display name for claimant "
-                            "%s on event %s.",
-                            claim.get("claimed_by"),
-                            event_id,
-                        )
-                        return False
-                    announcement_lead = f"<@{claim['claimed_by']}>"
-                    if not baseline_sheet_lead or baseline_sheet_lead == sheet_lead:
-                        expected_announcement_leads.extend(
-                            [announcement_lead, sheet_lead]
-                        )
-                    desired_event["event_lead"] = sheet_lead
-                    desired_event["event_time"] = (
-                        claim.get("selected_time")
-                        or baseline_event.get("event_time")
-                    )
-                    edit_allowed_mentions = discord.AllowedMentions(
-                        users=[discord.Object(id=int(claim["claimed_by"]))],
-                        roles=False,
-                        everyone=False,
-                        replied_user=False,
-                    )
-                elif (
-                    claim.get("claim_status") == "cancelled"
-                    and active_claim in (None, "0")
-                ):
-                    sheet_lead = ""
-                    announcement_lead = ""
-                    cancelled_name = _clean_claimant_name(
-                        claim.get("claimant_name")
-                        or await self._resolve_claimant_name(claim)
-                    )
-                    cancelled_mention = (
-                        f"<@{claim['claimed_by']}>"
-                        if claim.get("claimed_by")
-                        else None
-                    )
-                    if not baseline_sheet_lead and cancelled_name:
-                        expected_sheet_leads.append(cancelled_name)
-                    if cancelled_mention:
-                        expected_announcement_leads.append(cancelled_mention)
-                    if cancelled_name:
-                        expected_announcement_leads.append(cancelled_name)
-                    desired_event["event_lead"] = None
-                    desired_event["event_time"] = (
-                        claim.get("selected_time")
-                        or baseline_event.get("event_time")
-                    )
-                else:
-                    raise RuntimeError(
-                        f"Event {event_id} in week {week_id} has an "
-                        "unsupported latest claim state; synchronization "
-                        "remains pending for manual reconciliation."
-                    )
-
-                expected_sheet_leads = list(dict.fromkeys(expected_sheet_leads))
-                expected_announcement_leads = list(
-                    dict.fromkeys(expected_announcement_leads)
+                    return False
+                host_ids = [str(claim["claimed_by"]) for claim in hosts]
+                sheet_lead = join_leads(names[host_id] for host_id in host_ids)
+                announcement_lead = join_leads(
+                    f"<@{host_id}>" for host_id in host_ids
                 )
+                desired_event["event_lead"] = sheet_lead or None
+                desired_event["event_time"] = (
+                    (hosts or claims)[-1].get("selected_time")
+                    or baseline_event.get("event_time")
+                )
+                edit_allowed_mentions = discord.AllowedMentions(
+                    users=[discord.Object(id=int(host_id)) for host_id in host_ids],
+                    roles=False,
+                    everyone=False,
+                    replied_user=False,
+                )
+                # An earlier update may have stopped halfway. So any mix of people who
+                # claimed this event, and any of their times, can still be in the sheet
+                # or the announcement.
+                known_names = {name for name in names.values() if name}
+                known_leads = known_names | {f"<@{member_id}>" for member_id in names}
+                baseline_time = str(baseline_event.get("event_time") or "")
+                known_times = {
+                    baseline_time,
+                    *(claim["selected_time"] or baseline_time for claim in claims),
+                }
 
                 week_start = publication["week_start"]
                 if isinstance(week_start, datetime):
@@ -1691,34 +1673,36 @@ class EventsService:
                             f"Could not validate event {event_id} in the "
                             f"announcement for week {week_id}."
                         )
-                    expected_contents = []
-                    for candidate_lead in expected_announcement_leads:
-                        candidate = _replace_announcement_event(
+                    current_lead = _announcement_event_lead(
+                        current_content, week_start, baseline_event, day_index
+                    )
+                    is_known_lead = current_lead is not None and (
+                        current_lead == baseline_sheet_lead
+                        or names_only_leads(current_lead, known_leads)
+                    )
+                    is_unchanged = is_known_lead and any(
+                        current_content
+                        == _replace_announcement_event(
                             current_content,
                             week_start,
-                            baseline_event,
+                            {**baseline_event, "event_time": known_time},
                             day_index,
-                            candidate_lead,
+                            current_lead,
                         )
-                        if candidate is not None:
-                            expected_contents.append(candidate)
-                    if not expected_contents:
-                        raise RuntimeError(
-                            f"Could not validate event {event_id} in the "
-                            f"announcement for week {week_id}."
-                        )
-                    return desired_content, expected_contents
+                        for known_time in known_times
+                    )
+                    return desired_content, is_unchanged
 
                 channel = await self._verified_announcement_channel(publication)
                 message = await self._fetch_announcement_message(
                     channel, publication
                 )
-                desired_content, expected_contents = announcement_contents(
+                desired_content, is_unchanged = announcement_contents(
                     message.content
                 )
                 if (
                     message.content != desired_content
-                    and message.content not in expected_contents
+                    and not is_unchanged
                 ):
                     raise RuntimeError(
                         f"Discord announcement event {event_id} in week "
@@ -1726,16 +1710,12 @@ class EventsService:
                         "the queued synchronization remains pending."
                     )
 
-                baseline_time = str(baseline_event.get("event_time") or "")
-                expected_sheet_times = [baseline_time]
-                if baseline_time:
-                    formatted_baseline_time = display_event_time(baseline_time)
-                    normalized_baseline_time = normalize_zulu_time(baseline_time)
-                    if formatted_baseline_time:
-                        expected_sheet_times.append(formatted_baseline_time)
-                    if normalized_baseline_time:
-                        expected_sheet_times.append(normalized_baseline_time)
-                expected_sheet_times = list(dict.fromkeys(expected_sheet_times))
+                expected_sheet_times = set(known_times)
+                for known_time in known_times - {""}:
+                    expected_sheet_times.add(display_event_time(known_time))
+                    expected_sheet_times.add(
+                        normalize_zulu_time(known_time) or known_time
+                    )
 
                 await self.sheets.update_event_cells(
                     target_event["row_reference"],
@@ -1743,16 +1723,17 @@ class EventsService:
                     event_time=display_event_time(
                         str(desired_event.get("event_time") or "")
                     ),
-                    expected_lead=expected_sheet_leads,
-                    expected_event_time=expected_sheet_times,
+                    expected_lead=baseline_sheet_lead,
+                    expected_event_time=tuple(expected_sheet_times),
                     column_map=self.config.column_map,
                     event_name=target_event["event_name"],
                     event_date=event_date,
+                    known_leads=known_names,
                 )
                 message = await self._fetch_announcement_message(
                     channel, publication
                 )
-                desired_content, expected_contents = announcement_contents(
+                desired_content, is_unchanged = announcement_contents(
                     message.content
                 )
                 if desired_content == message.content:
@@ -1765,9 +1746,9 @@ class EventsService:
                             str(desired_event.get("event_time") or "")
                         ),
                         baseline_event,
-                        claim,
+                        claims,
                     )
-                if message.content not in expected_contents:
+                if not is_unchanged:
                     raise RuntimeError(
                         f"Discord announcement event {event_id} in week "
                         f"{week_id} changed since its saved snapshot; "
@@ -1786,7 +1767,7 @@ class EventsService:
                         str(desired_event.get("event_time") or "")
                     ),
                     baseline_event,
-                    claim,
+                    claims,
                 )
             except Exception as exc:
                 try:
@@ -1808,6 +1789,35 @@ class EventsService:
                 )
                 return False
 
+    async def _claims_with_one_time(self, week_id: str, event_id: str) -> List[Dict]:
+        """All claims of an event, after giving its hosts the same departure time.
+
+        The times can differ if two people claimed an event at the same moment.
+        """
+        claims = await self.model.get_event_claims(week_id, event_id)
+        hosts = [claim for claim in claims if self._claim_is_active(claim)]
+        if len({claim["selected_time"] for claim in hosts}) <= 1:
+            return claims
+        first = next(claim for claim in hosts if claim["selected_time"])
+        await self.model.set_claim_departure_time(
+            first["id"],
+            first["selected_time"],
+            reminder_time_for(first["event_date"], first["selected_time"]),
+            replace_existing=True,
+            expected_selected_time=None,
+        )
+        return await self.model.get_event_claims(week_id, event_id)
+
+    async def _find_claimant_name(self, claim: Dict) -> Optional[str]:
+        """The claimant's name, or None if Discord doesn't know them anymore."""
+        try:
+            return await self._resolve_claimant_name(claim)
+        except discord.HTTPException:
+            logger.warning(
+                "Could not look up claimant %s.", claim["claimed_by"], exc_info=True
+            )
+            return None
+
     async def _mark_claim_sync_complete(
         self,
         week_id: str,
@@ -1815,7 +1825,7 @@ class EventsService:
         lead: Optional[str],
         event_time: Optional[str],
         expected_event: Dict,
-        expected_claim: Optional[Dict],
+        expected_claims: List[Dict],
     ) -> bool:
         completed = await self.model.complete_claim_sync(
             week_id,
@@ -1823,7 +1833,7 @@ class EventsService:
             lead,
             event_time,
             expected_event,
-            expected_claim,
+            expected_claims,
         )
         return completed or not await self.model.is_claim_sync_pending(
             week_id, event_id
@@ -2084,8 +2094,21 @@ class EventsService:
             return False
         return (
             saved.status != SCHEDULED
-            or saved.data["written_by"] == int(claim["claimed_by"])
+            or int(claim["claimed_by"]) in saved.data["hosts"]
         )
+
+    async def event_hosts(self, week_id: str) -> Dict[str, EventHosts]:
+        """The hosts of each claimed event, and of each event with a chosen limit."""
+        claims: Dict[str, list[Dict]] = {}
+        for claim in await self.model.active_week_claims(week_id):
+            claims.setdefault(str(claim["event_id"]), []).append(claim)
+        limits = await self.model.get_host_limits(week_id)
+        return {
+            event_id: EventHosts(
+                tuple(claims.get(event_id, ())), limits.get(event_id, 1)
+            )
+            for event_id in claims.keys() | limits.keys()
+        }
 
     async def active_schedule(self, week_id: str) -> tuple[Optional[Dict], list[Dict]]:
         publication = await self.model.get_week(week_id)
@@ -2096,19 +2119,20 @@ class EventsService:
     def _events_with_claim_mentions(
         self, events: Iterable[Event], active_claims: Iterable[Dict]
     ) -> tuple[list[Event], list[int]]:
-        claim_by_event = {
-            str(claim["event_id"]): claim
-            for claim in active_claims
-            if claim.get("claimed_by")
-        }
+        hosts_by_event: Dict[str, list[int]] = {}
+        for claim in active_claims:
+            if claim.get("claimed_by"):
+                hosts_by_event.setdefault(str(claim["event_id"]), []).append(
+                    int(claim["claimed_by"])
+                )
         updated_events: list[Event] = []
         claimant_ids: list[int] = []
         for event in events:
-            claim = claim_by_event.get(event.event_id)
-            if claim is not None:
-                uid = int(claim["claimed_by"])
-                claimant_ids.append(uid)
-                updated_events.append(replace(event, lead=f"<@{uid}>"))
+            hosts = hosts_by_event.get(event.event_id)
+            if hosts:
+                claimant_ids.extend(hosts)
+                lead = join_leads(f"<@{host_id}>" for host_id in hosts)
+                updated_events.append(replace(event, lead=lead))
             else:
                 updated_events.append(event)
         return updated_events, list(dict.fromkeys(claimant_ids))
