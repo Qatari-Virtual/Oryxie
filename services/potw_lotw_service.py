@@ -36,11 +36,13 @@ MIN_PUBLIC_VOTING = timedelta(hours=6)
 
 @dataclass(frozen=True)
 class PotwLotwConfig:
+    submissions_channel_id: int
     staff_potw_channel_id: int
     staff_lotw_channel_id: int
     public_potw_channel_id: int
     public_lotw_channel_id: int
     staff_ping_role_id: int
+    entertainment_role_id: int
     winner_potw_role_id: int
     winner_lotw_role_id: int
     winner_multiplier_code: str

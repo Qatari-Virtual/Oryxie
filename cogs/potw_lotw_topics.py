@@ -152,7 +152,7 @@ class PotwLotwTopicsCog(commands.Cog):
                 category,
                 topic,
                 week_heading(*names[0][1:]),
-                AnnouncementMentions.from_guild(channel.guild),
+                AnnouncementMentions.from_settings(self.photos),
             )
         elif match := TOPIC_PATTERN.search(message.content):
             topic = match[1]

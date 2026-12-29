@@ -4,6 +4,13 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-29 — Riddle Shop Stock and POTW/LOTW IDs
+
+- The Riddle Shop now has weekly stock for everyone together: 5 × 5 Hours, 3 × 10 Hours and 2 × 3x Multiplier. The Riddle Solver role has no limit. A new riddle restocks the shop, and the bot edits the one shop message itself. No database changes are needed.
+- The bot now finds the POTW/LOTW submissions forum and the Entertainment role by ID (`submissions_channel_id` and `entertainment_role_id` under `potw_lotw`), so renaming them no longer stops entries or pings.
+
+---
+
 ## 2026-12-29 — Schedule Event Announcements
 
 - Added `/schedule-event-announcement`. A lead writes the announcement of an event they claimed, checks a private preview, and schedules it for 24 hours before departure. Running it again lets them edit or cancel it.
