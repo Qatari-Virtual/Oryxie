@@ -238,22 +238,34 @@ class CustomRangeModal(discord.ui.Modal):
             start_num = int(self.start.value)
             end_num = int(self.end.value)
             
-            if start_num > end_num or start_num < 1 or end_num > 999 or (end_num - start_num) > 100:
-                await interaction.followup.send("❌ Invalid range. Start must be less than end, both must be between 1-999, and range cannot exceed 100 callsigns.")
+            if start_num > end_num or start_num < 1 or end_num > 999 or (end_num - start_num + 1) > 500:
+                await interaction.followup.send("❌ Invalid range. Start must be less than end, both must be between 1-999, and range cannot exceed 500 callsigns.")
                 return
                 
             taken_callsigns = await self.cog.bot.pilots_model.get_all_callsigns()
             available_list = await self.cog._find_available_in_range(start_num, end_num, taken_callsigns)
             
-            message = f"**Available Callsigns ({CALLSIGN_PREFIX}{start_num:03d} - {CALLSIGN_PREFIX}{end_num:03d})**"
+            header = f"**Available Callsigns ({CALLSIGN_PREFIX}{start_num:03d} - {CALLSIGN_PREFIX}{end_num:03d})**"
             
             if not available_list:
-                message += "\n\n❌ No available callsigns in this range."
-            else:
-                output_str = ", ".join(f"`{c}`" for c in available_list)
-                message += f"\n\n{output_str}"
-                
-            await interaction.followup.send(message)
+                await interaction.followup.send(f"{header}\n\n❌ No available callsigns in this range.")
+                return
+
+            chunks = []
+            current = f"{header} ({len(available_list)} available)\n\n"
+            for callsign in available_list:
+                token = f"`{callsign}`"
+                addition = f", {token}" if not current.endswith("\n\n") else token
+                if len(current) + len(addition) > 1900:
+                    chunks.append(current)
+                    current = token
+                else:
+                    current += addition
+            if current:
+                chunks.append(current)
+
+            for chunk in chunks:
+                await interaction.followup.send(chunk)
             
         except ValueError:
             await interaction.followup.send("❌ Please enter valid numbers.")
