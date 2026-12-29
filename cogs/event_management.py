@@ -6,6 +6,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from services.events.hosts import EventHosts
 from services.events.parser import (
     MissingMonthTabsError,
     active_week_start,
@@ -24,11 +25,9 @@ logger = logging.getLogger(__name__)
 
 
 def _is_manager(member, config) -> bool:
-    allowed = {config.executive_role_id, config.manager_role_id} - {0}
-    return bool(
-        allowed
-        and getattr(member, "roles", None)
-        and any(role.id in allowed for role in member.roles)
+    return any(
+        role.id in config.manager_role_ids
+        for role in getattr(member, "roles", None) or ()
     )
 
 
@@ -228,7 +227,7 @@ class EventManagementCog(commands.Cog):
             if (
                 not claim
                 or claim.get("claim_status") != "claimed"
-                or claim.get("active_claim") != 1
+                or not claim.get("active_claim")
             ):
                 await interaction.followup.send(
                     "That claim is no longer active.",
@@ -293,6 +292,20 @@ class EventManagementCog(commands.Cog):
                 claim_id,
             )
             report_updated = False
+        tip_status = ""
+        # Setting the same time again isn't news for the lead.
+        if existing_time != (normalized_time,):
+            try:
+                if await self.service.send_schedule_tip(claim_id):
+                    tip_status = " The lead was told how to schedule the announcement."
+            except Exception:
+                logger.exception(
+                    "Could not send the schedule tip for claim %s.", claim_id
+                )
+                tip_status = (
+                    " I couldn't post the scheduling tip in the weekly thread, so "
+                    "please tell the lead about `/schedule-event-announcement`."
+                )
         reminder_status = (
             "The one-hour reminder is scheduled."
             if reminder_at
@@ -309,7 +322,7 @@ class EventManagementCog(commands.Cog):
         )
         await interaction.followup.send(
             f"Saved departure time **{normalized_time}** for claim `{claim_id}`. "
-            f"{reminder_status}{report_status}",
+            f"{reminder_status}{tip_status}{report_status}",
             ephemeral=True,
         )
 
@@ -432,7 +445,7 @@ class EventManagementCog(commands.Cog):
         week_id = week_identifier(week_start)
         try:
             publication, events = await self.service.active_schedule(week_id)
-            claims = await self.model.get_week_claims(week_id)
+            event_hosts = await self.service.event_hosts(week_id)
             reminders = await self.model.count_reminders(week_id)
         except Exception:
             logger.exception("Could not load event status from the database.")
@@ -441,11 +454,7 @@ class EventManagementCog(commands.Cog):
                 ephemeral=True,
             )
             return
-        claims_by_event = {
-            str(claim["event_id"]): claim
-            for claim in claims
-        }
-        claimed_count = len(claims_by_event)
+        claimed_count = sum(bool(hosts.claims) for hosts in event_hosts.values())
         channel = self.bot.get_channel(self.config.announcement_channel_id)
         if channel is None:
             try:
@@ -487,17 +496,15 @@ class EventManagementCog(commands.Cog):
         else:
             sheets_status = "Configured; not yet retrieved"
 
-        next_event = _describe_next_event(events, claims_by_event, utc_now())
+        next_event = _describe_next_event(events, event_hosts, utc_now())
         next_week_name, next_week = await self._describe_next_week(week_start)
 
         claim_status_lines = []
         for event in events:
-            claim = claims_by_event.get(str(event["event_id"]))
-            status = (
-                f"Claimed by <@{claim['claimed_by']}>"
-                if claim
-                else "Unclaimed"
-            )
+            hosts = event_hosts.get(str(event["event_id"]), EventHosts())
+            status = f"Claimed by {hosts.mentions}" if hosts.claims else "Unclaimed"
+            if hosts.limit > 1:
+                status += f" ({hosts.spots_text})"
             claim_status_lines.append(
                 f"- {event['event_name'][:120]} - {status}"
             )
@@ -580,7 +587,7 @@ class EventManagementCog(commands.Cog):
         lines = [
             f"- {event.event_date.strftime('%a %d %b')}, "
             f"{event.event_time or 'no time yet'}: {event.name[:80]}"
-            + (f" (lead: {event.lead[:40]})" if event.lead else "")
+            + (f" (lead: {event.lead[:80]})" if event.lead else "")
             for event in events
         ]
         text += f"Events in the sheet: {len(events)}\n"
@@ -599,7 +606,7 @@ def _timestamp(moment: datetime) -> str:
 
 
 def _describe_next_event(
-    events: list[dict], claims_by_event: dict[str, dict], now: datetime
+    events: list[dict], event_hosts: dict[str, EventHosts], now: datetime
 ) -> str:
     """The next event of the published week, and when its lead should announce it."""
     upcoming = []
@@ -607,16 +614,17 @@ def _describe_next_event(
         event_date = event["event_date"]
         if isinstance(event_date, datetime):
             event_date = event_date.date()
-        claim = claims_by_event.get(str(event["event_id"]))
-        selected_time = (claim or {}).get("selected_time") or event.get("event_time")
+        hosts = event_hosts.get(str(event["event_id"]), EventHosts())
+        claimed_time = hosts.claims[0].get("selected_time") if hosts.claims else None
+        selected_time = claimed_time or event.get("event_time")
         departure = event_departure_datetime(event_date, selected_time or "")
         if departure > now if departure else event_date >= now.date():
             end_of_day = datetime.combine(event_date, time.max, tzinfo=timezone.utc)
-            upcoming.append((departure or end_of_day, departure, event, claim))
+            upcoming.append((departure or end_of_day, departure, event, hosts))
     if not upcoming:
         return "No more events in the published week."
-    _, departure, event, claim = min(upcoming, key=lambda item: item[0])
-    lead = f"<@{claim['claimed_by']}>" if claim else "Unclaimed"
+    _, departure, event, hosts = min(upcoming, key=lambda item: item[0])
+    lead = hosts.mentions or "Unclaimed"
     text = f"**{event['event_name'][:200]}**\nLead: {lead}\n"
     if departure is None:
         event_date = event["event_date"]

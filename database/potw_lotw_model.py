@@ -22,7 +22,8 @@ class PotwLotwModel:
 
     ENTRY_ACTIVE = "active"
     ENTRY_DUPLICATE = "duplicate"
-    ENTRY_REMOVED = "removed"
+    ENTRY_REMOVED = "removed"  # By staff
+    ENTRY_WITHDRAWN = "withdrawn"  # By the member
 
     STAGE_STAFF = "staff"
     STAGE_PUBLIC = "public"
@@ -303,13 +304,19 @@ class PotwLotwModel:
         )
 
     async def has_active_entry(self, round_id: int, discord_id: int) -> bool:
+        return await self._has_entry(round_id, discord_id, self.ENTRY_ACTIVE)
+
+    async def has_withdrawn_entry(self, round_id: int, discord_id: int) -> bool:
+        return await self._has_entry(round_id, discord_id, self.ENTRY_WITHDRAWN)
+
+    async def _has_entry(self, round_id: int, discord_id: int, status: str) -> bool:
         row = await self.db.fetch_one_or_raise(
             """
             SELECT id FROM potw_lotw_submissions
             WHERE round_id = %s AND discord_id = %s AND status = %s
             LIMIT 1
             """,
-            (round_id, int(discord_id), self.ENTRY_ACTIVE),
+            (round_id, int(discord_id), status),
         )
         return row is not None
 

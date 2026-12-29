@@ -96,6 +96,10 @@ class EventsAnnouncementCog(commands.Cog):
             await self.service.send_announcement_reminders()
         except Exception:
             logger.exception("The 24-hour announcement reminders failed.")
+        try:
+            await self.service.ping_unclaimed_events()
+        except Exception:
+            logger.exception("The check for unclaimed events failed.")
 
     @recovery_worker.before_loop
     async def before_recovery_worker(self):

@@ -7,6 +7,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from cogs.assignment_log import post_assignment_log
+
 log = logging.getLogger(__name__)
 
 TOKEN_OWNER_ID = 1
@@ -319,14 +321,13 @@ async def find_discord_id_for_if_user(bot, if_user_id):
 
 
 async def announce_removal(
-    interaction,
     bot,
     registration,
     schedules,
     if_user_id,
     fallback_name,
 ):
-    if not schedules or interaction.channel is None:
+    if not schedules:
         return
 
     discord_id = await find_discord_id_for_if_user(bot, if_user_id)
@@ -362,10 +363,7 @@ async def announce_removal(
             + "\n".join(lines)
         )
 
-    await interaction.channel.send(
-        message,
-        allowed_mentions=allowed_mentions,
-    )
+    await post_assignment_log(bot, message, allowed_mentions)
 
 
 class ConfirmRemovalView(discord.ui.View):
@@ -563,7 +561,6 @@ class ConfirmRemovalView(discord.ui.View):
                 return
 
             await announce_removal(
-                interaction,
                 self.cog.bot,
                 self.registration,
                 [schedule],
@@ -776,7 +773,6 @@ class ConfirmBulkRemovalView(discord.ui.View):
 
             if verified_removed:
                 await announce_removal(
-                    interaction,
                     self.cog.bot,
                     self.registration,
                     verified_removed,

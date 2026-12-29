@@ -1,6 +1,9 @@
 {
   "fleet_pirep_channel_id": 1578097344463896636,
   "assignment_log_channel_id": 1555245850312187924,
+  "events": {
+    "announcement_channel_id": 1081843582308192256
+  },
   "riddles": {
     "riddle_channel_id": 1197457780102139934,
     "shop_channel_id": 1586860602314326057,

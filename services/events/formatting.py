@@ -1,6 +1,6 @@
 import hashlib
 from datetime import date, datetime, timedelta, timezone
-from typing import Dict, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import discord
 
@@ -39,6 +39,11 @@ def clean_claimant_name(value) -> Optional[str]:
         return None
     clean_name = str(value).split("|", 1)[0].strip()
     return clean_name or None
+
+
+def lead_name(value) -> Optional[str]:
+    """A name as it is written in the Lead text, where commas separate the hosts."""
+    return clean_claimant_name(str(value or "").replace(",", " "))
 
 
 def hidden_text_marker(marker_input: str) -> str:
@@ -231,6 +236,61 @@ def build_announcement_reminder(claim: Dict, departure: datetime) -> str:
     )
 
 
+UNCLAIMED_EVENT_HEADING = "⚠️ **Nobody has claimed this event yet!**"
+
+
+def _unclaimed_event_lines(event: Dict) -> List[str]:
+    """The lines that show which event an unclaimed event ping is about."""
+    lines = [
+        UNCLAIMED_EVENT_HEADING,
+        f"Event: **{' '.join(event['event_name'].split())[:200]}**",
+        f"Date: {event_record_date(event).strftime('%d %B %Y')}",
+    ]
+    if event["route"]:
+        lines.append(f"Route: {' '.join(event['route'].split())[:300]}")
+    return lines
+
+
+def build_unclaimed_event_ping(
+    role_ids: Iterable[int], event: Dict, departure: Optional[datetime]
+) -> str:
+    """Ask for a host shortly before the event. `departure` is None without a time."""
+    heading, *details = _unclaimed_event_lines(event)
+    if departure is None:
+        details.append("Departure: not set yet")
+    else:
+        timestamp = int(departure.timestamp())
+        details.append(f"Departure: <t:{timestamp}:F> (<t:{timestamp}:R>)")
+    return "\n".join(
+        [
+            " ".join(f"<@&{role_id}>" for role_id in role_ids),
+            "",
+            heading,
+            "",
+            *details,
+            "",
+            "Take it with `/claim_event`.",
+        ]
+    )
+
+
+def is_unclaimed_event_ping(content: str, event: Dict) -> bool:
+    """Whether a message is the ping of this event for its current date."""
+    lines = content.splitlines()
+    return all(line in lines for line in _unclaimed_event_lines(event))
+
+
+def build_schedule_tip(host_ids: Iterable[int], *, is_late: bool) -> str:
+    """Tell the lead how to schedule the announcement, after the time was set."""
+    when = "right after that" if is_late else "24 hours before departure"
+    return (
+        f"{' '.join(f'<@{host_id}>' for host_id in host_ids)} You can schedule your "
+        "announcement with `/schedule-event-announcement`.\n"
+        "The bot will then create the Discord event for you and automatically post "
+        f"the announcement {when}."
+    )
+
+
 def is_announcement_reminder(content: str, claim: Dict) -> bool:
     """Whether a message is this claim's reminder for its current date."""
     lines = content.splitlines()
@@ -241,31 +301,28 @@ def is_announcement_reminder(content: str, claim: Dict) -> bool:
     )
 
 
-def replace_announcement_event(
-    content: str,
-    week_start: date,
-    event: Dict,
-    event_index: int,
-    lead: str,
-) -> Optional[str]:
-    lines = content.splitlines(keepends=True)
+def _line_text(line: str) -> str:
+    return line.rstrip("\r\n").rstrip()
+
+
+def _find_announcement_event(
+    lines: List[str], week_start: date, event: Dict, event_index: int
+) -> Optional[Tuple[int, int]]:
+    """The Time and Lead line of an event, or None if the text doesn't match it."""
     event_date = event_record_date(event)
     day_headings = {
         f"**{(week_start + timedelta(days=offset)).strftime('%A %d/%m')}**"
         for offset in range(7)
     }
 
-    def line_text(line: str) -> str:
-        return line.rstrip("\r\n").rstrip()
-
     heading = f"**{event_date.strftime('%A %d/%m')}**"
     heading_indexes = [
         index for index, line in enumerate(lines)
-        if line_text(line) in day_headings
+        if _line_text(line) in day_headings
     ]
     matching_headings = [
         index for index in heading_indexes
-        if line_text(lines[index]) == heading
+        if _line_text(lines[index]) == heading
     ]
     if len(matching_headings) != 1:
         return None
@@ -278,7 +335,7 @@ def replace_announcement_event(
     lead_indexes = [
         index
         for index in range(section_start, section_end)
-        if line_text(lines[index]).startswith("Lead:")
+        if _line_text(lines[index]).startswith("Lead:")
     ]
     if event_index >= len(lead_indexes):
         return None
@@ -292,15 +349,15 @@ def replace_announcement_event(
     time_indexes = [
         index
         for index in range(block_start, lead_index)
-        if line_text(lines[index]).startswith("> Time:")
+        if _line_text(lines[index]).startswith("> Time:")
     ]
     if len(time_indexes) != 1:
         return None
     time_index = time_indexes[0]
     actual_static_lines = [
-        line_text(lines[index])
+        _line_text(lines[index])
         for index in range(block_start, lead_index)
-        if index != time_index and line_text(lines[index])
+        if index != time_index and _line_text(lines[index])
     ]
     expected_static_lines = []
     if event.get("event_name"):
@@ -313,6 +370,32 @@ def replace_announcement_event(
         )
     if actual_static_lines != expected_static_lines:
         return None
+    return time_index, lead_index
+
+
+def announcement_event_lead(
+    content: str, week_start: date, event: Dict, event_index: int
+) -> Optional[str]:
+    """The Lead text that the announcement shows for an event now."""
+    lines = content.splitlines(keepends=True)
+    found = _find_announcement_event(lines, week_start, event, event_index)
+    if found is None:
+        return None
+    return _line_text(lines[found[1]]).removeprefix("Lead:").strip()
+
+
+def replace_announcement_event(
+    content: str,
+    week_start: date,
+    event: Dict,
+    event_index: int,
+    lead: str,
+) -> Optional[str]:
+    lines = content.splitlines(keepends=True)
+    found = _find_announcement_event(lines, week_start, event, event_index)
+    if found is None:
+        return None
+    time_index, lead_index = found
 
     for line_index, text in (
         (

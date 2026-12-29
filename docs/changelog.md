@@ -4,10 +4,117 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-29 — Fleet Confirmations Go to the Booking Channel
+
+- When an assignment is removed, with the Dispatch Center button or `/remove-assignment`, the public confirmation now goes to the booking channel (`assignment_log_channel_id`), like bookings already did. Before, it was posted where the button was pressed.
+- If the bot can't post in the booking channel, it no longer posts next to the panel instead. The pilot still gets the private answer, and the problem is logged.
+
+---
+
+## 2026-12-29 — Mentions and Images in Event Announcements
+
+- `@name` in the form of `/schedule-event-announcement` becomes a real mention, because Discord doesn't offer mentions in forms. If the bot isn't sure who a name is, the preview has a member list to choose from. People who are mentioned get a ping, roles don't.
+- The form has an optional image. The bot keeps it in the weekly thread until it posts the announcement, because Discord soon deletes files from forms. With an image, the bot also needs **Attach Files** in the events channel.
+- A missing @everyone now goes under the heading instead of above it. `@ everyone` counts as @everyone, so it isn't added twice.
+- `discord.py` 2.7 or newer is needed for the image field.
+
+---
+
+## 2026-12-29 — Scheduling Tip After a Claim
+
+- Someone who claims an event that already has a departure time now also gets the scheduling tip in the weekly thread. Before, it only came after `/set_event_time`.
+- `/schedule-event-announcement` now says that the bot creates the Discord event.
+
+---
+
+## 2026-12-29 — Riddle Shop Tells Buyers What Staff Did
+
+- When staff press **Mark Delivered** or **Cancel and Refund**, the buyer gets a direct message. A refund shows how many points they got back.
+- If the message can't be sent, the purchase message tells staff.
+
+---
+
+## 2026-12-29 — Unclaimed Event Ping and Scheduling Tip
+
+- If nobody has claimed an event 30 hours before it starts, the bot pings the Event Coordinator and Event Leader roles once in the weekly thread. Events without a time count as 18:00Z.
+- There is no ping if the sheet lists a lead, or if a claim was cancelled in the last 30 hours, because the cancellation has its own message. After the weekly announcement, the bot waits an hour first.
+- When `/set_event_time` sets or changes a time, the bot tells the hosts in the weekly thread that they can use `/schedule-event-announcement`, unless an announcement is already scheduled.
+
+---
+
+## 2026-12-29 — Members Can Remove Their Own POTW/LOTW Entry
+
+- **Remove Entry** on a forum post now also works for the member who made the post. After a private confirmation, the bot removes the entry and deletes the post.
+- Members can do this once per competition per week, until entries close, and then enter one more post. **Delete Previous Post** counts as that one time. A removal by staff doesn't.
+- Discord can't hide a button from other members, so they get a private message that it isn't their post.
+
+---
+
+## 2026-12-29 — Activity Check Report, Form and Reminder
+
+- Every Monday the bot posts one report in the staff channel: who hosted how many events, streaks, and events without a host.
+- The message to a Coordinator who didn't host shows the events that are still free, and has a **Send My Reason** button that opens a form. Answering with a normal message still works, as long as the check is the last thing the bot sent them.
+- On Thursday from 11:00 UTC, Coordinators without an event get a reminder if events are still free. Everyone gets it at most once a week.
+- Staff no longer get a separate "DM Sent" message, because "Waiting for their reply" says the same.
+- An answer after the 7 days is saved, and the Coordinator is told to contact the CMO.
+
+---
+
+## 2026-12-29 — Coordinator Activity Check Fixes
+
+- A Coordinator who is listed as lead in the Google Sheet now counts as active, also without a claim in the bot. Before, they still got the "you did not host" message.
+- A normal direct message now counts as an answer, not only a Discord reply to the bot's message. The bot thanks them for it.
+- The check knows that an event can have several hosts: a free second spot counts as a chance to claim.
+- The check runs once on Monday instead of every minute. It is still tried again if it fails.
+
+---
+
+## 2026-12-29 — Asking to Lead More Events
+
+- Everyone can now claim 2 events a week by themself. Before, only Event Coordinators had this limit. Anyone who already leads more keeps them.
+- Event Coordinators and Event Leaders with 2 events get an **Ask the CMO** button in `/claim_event`. The request is posted in the weekly event thread, where only the CMO can approve or deny it. An approval counts for that one event.
+- A request ends by itself if someone else takes the last spot, the event departs or it is removed from the schedule. The person can also cancel it.
+- `/claim_event` now says exactly why an event can't be claimed.
+
+---
+
+## 2026-12-29 — Several Hosts per Event
+
+- Added `/set-event-hosts`. The CMO chooses how many people can host an event, from 1 to 5. Every event starts with 1. If that opens a spot, the bot says so in the weekly thread without a ping.
+- `/claim_event` shows an event until all its spots are taken. The weekly announcement, the Google Sheet and `/event_status` show every host.
+- All hosts of an event have the same departure time and share one announcement. The announcement stays as long as one of them leads the event.
+- The CMO can now cancel any claim, and the list in `/cancel_event_claim` shows names instead of IDs.
+- Fixed: an update of the lead and time could stay stuck if the bot stopped halfway and the claim then changed.
+
+---
+
+## 2026-12-29 — Post Scheduled Event Announcements
+
+- `/schedule-event-announcement` is now switched on. As soon as a lead schedules an announcement, the bot creates the Discord event in the main server. 24 hours before departure, it posts the announcement in the events channel with a link to that event.
+- If the departure time changes, the posting time and the Discord event move along and the lead is told. If the lead cancels or the event leaves the sheet before the announcement is posted, the announcement and the Discord event are cancelled.
+- The "Announcement time!" message is only sent to leads who didn't schedule an announcement.
+- The Executive roles of the staff server and the main server now both work for the event commands, also if `EVENT_EXECUTIVE_ROLE_ID` isn't set.
+
+---
+
 ## 2026-12-29 — Riddle Shop Stock and POTW/LOTW IDs
 
 - The Riddle Shop now has weekly stock for everyone together: 5 × 5 Hours, 3 × 10 Hours and 2 × 3x Multiplier. The Riddle Solver role has no limit. A new riddle restocks the shop, and the bot edits the one shop message itself. No database changes are needed.
 - The bot now finds the POTW/LOTW submissions forum and the Entertainment role by ID (`submissions_channel_id` and `entertainment_role_id` under `potw_lotw`), so renaming them no longer stops entries or pings.
+
+---
+
+## 2026-12-29 — Schedule Event Announcements
+
+- Added `/schedule-event-announcement`. A lead writes the announcement of an event they claimed, checks a private preview, and schedules it for 24 hours before departure. Running it again lets them edit or cancel it.
+- The command says it isn't set up yet until `events.announcement_channel_id` is filled in `assets/live_dispatch_center_config.json`.
+
+---
+
+## 2026-12-29 — Saved Items for Event Announcements
+
+- `EventsModel` can now save scheduled announcements, the number of hosts per event and extra-event requests (`get_saved_item`, `find_saved_items`, `create_saved_item`, `change_saved_item`).
+- They share the table `events_blank_schedule_reminders`, so no database changes are needed. The keys start with `A`, `H` or `L`, and the data is JSON in `last_error`.
 
 ---
 
