@@ -104,11 +104,6 @@ class PotwLotwModel:
             (category, self.ROUND_CLOSED),
         )
 
-    async def set_topic(self, round_id: int, topic: str) -> None:
-        await self.db.execute_or_raise(
-            "UPDATE potw_lotw_rounds SET topic = %s WHERE id = %s", (topic, round_id)
-        )
-
     async def start_staff_voting(
         self, round_id: int, started_at: datetime, next_check_at: datetime
     ) -> bool:

@@ -1,14 +1,14 @@
 """Announces POTW and LOTW every week with the topics staff plan in a Google Sheet.
 
 A missing topic is never announced; the CMO and Marketing Manager are asked for it. The saved rounds
-decide what was already announced, by the bot or by hand, so repeating a step after a
+decide what was already announced, so repeating a step after a
 restart or an error is safe. The tick in the sheet is only there for staff to see.
 """
 
 import logging
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import discord
 from discord.ext import commands, tasks
@@ -35,7 +35,7 @@ RETRY_DELAY = timedelta(minutes=5)
 RECHECK_INTERVAL = timedelta(minutes=10)
 # An error is reported only if retrying doesn't fix it.
 ALERT_AFTER = timedelta(minutes=30)
-# Staff may have announced the week by hand a little early.
+# How far back to look for an announcement that was posted but not saved.
 EARLY_ANNOUNCEMENT = timedelta(days=2)
 HISTORY_LIMIT = 1000
 REMINDER_ROLE_IDS = (CMO_ROLE_ID, MARKETING_MANAGER_ROLE_ID)
@@ -136,14 +136,14 @@ class PotwLotwTopicsCog(commands.Cog):
     # ==================== ANNOUNCEMENTS ====================
 
     async def _announce(self, week: TopicWeek, category: str, topic: str) -> None:
-        names = week_names(week.monday)
+        heading = week_heading(week.monday)
         channel = await get_channel(
             self.bot, getattr(self.config, f"public_{category}_channel_id")
         )
         # Posted before, but the round couldn't be saved.
         message = await self._find_announcement(
             channel,
-            [f"**{week_heading(month, number)}**" for _, month, number in names],
+            heading,
             week.starts_at.replace(tzinfo=timezone.utc) - EARLY_ANNOUNCEMENT,
         )
         if message is None:
@@ -151,27 +151,27 @@ class PotwLotwTopicsCog(commands.Cog):
                 channel,
                 category,
                 topic,
-                week_heading(*names[0][1:]),
-                AnnouncementMentions.from_settings(self.photos),
+                heading,
+                AnnouncementMentions.from_settings(self.config),
             )
         elif match := TOPIC_PATTERN.search(message.content):
             topic = match[1]
         try:
             await self.photos.open_round(
-                category, topic, *names[0], message.created_at
+                category, topic, *week_names(week.monday)[0], message.created_at
             )
         except RoundExistsError:
-            pass  # Staff announced it by hand at the same moment.
+            pass  # Already saved, so there is nothing left to do.
 
     async def _find_announcement(
         self,
         channel: discord.abc.Messageable,
-        headings: Sequence[str],
+        heading: str,
         after: datetime,
     ) -> Optional[discord.Message]:
         async for message in channel.history(limit=HISTORY_LIMIT, after=after):
             if message.author.id == self.bot.user.id and message.content.startswith(
-                tuple(headings)
+                f"**{heading}**"
             ):
                 return message
         return None
@@ -229,7 +229,7 @@ class PotwLotwTopicsCog(commands.Cog):
                 "Photo announcement problem",
                 f"I keep getting an error with this week's {kinds} announcement. I'll "
                 "keep trying. Please check that I can still open the topics sheet. If "
-                "nothing is announced in time, use `/potw-lotw-message`.",
+                "this isn't fixed in time, the week is skipped.",
             )
         except Exception:
             logger.exception("Could not report the photo announcement problem")
@@ -268,7 +268,7 @@ async def setup(bot: commands.Bot):
     if not bot.photo_topics_service.sheets.is_configured:
         logger.warning(
             "The topics sheet or EVENTS_GOOGLE_SERVICE_ACCOUNT_FILE is missing, so "
-            "POTW/LOTW must be announced with /potw-lotw-message."
+            "POTW/LOTW won't be announced."
         )
         return
     await bot.add_cog(PotwLotwTopicsCog(bot))

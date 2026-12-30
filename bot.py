@@ -283,7 +283,6 @@ class MyBot(commands.Bot):
             # [DISABLED-V3-LIMIT] "cogs.pilot_reengagement_cog",
             "cogs.takeoff_window_monitor",
             "cogs.api_access_reminder",
-            "cogs.potw_lotw_message",
             "cogs.potw_lotw_voting",
             "cogs.potw_lotw_topics",
             "cogs.riddles_cog",
