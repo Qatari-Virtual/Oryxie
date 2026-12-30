@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -265,11 +266,18 @@ def _slug_filename(callsign: str, prefix: str = "QRV_XMAS2026_Wrapped") -> str:
 
 
 def _find_headless_browser() -> Optional[str]:
-    """Locate Chrome or Edge executable for headless HTML -> PDF/PNG rendering."""
+    """Locate Chrome, Chromium, or Edge executable for headless PDF/PNG rendering."""
     candidates = [
         shutil.which("google-chrome"),
+        shutil.which("google-chrome-stable"),
         shutil.which("chromium"),
+        shutil.which("chromium-browser"),
         shutil.which("msedge"),
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/snap/bin/chromium",
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -278,7 +286,29 @@ def _find_headless_browser() -> Optional[str]:
     for path in candidates:
         if path and os.path.isfile(path):
             return path
+
+    # Also check Playwright's cached Chromium if installed on a VPS.
+    pw_root = Path.home() / ".cache" / "ms-playwright"
+    if pw_root.is_dir():
+        for exe in sorted(pw_root.glob("chromium-*/chrome-linux/chrome"), reverse=True):
+            if exe.is_file():
+                return str(exe)
     return None
+
+
+def _probe_browser_version(browser_path: str) -> str:
+    """Return short browser version string for startup/runtime debug logs."""
+    try:
+        res = subprocess.run(
+            [browser_path, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        out = (res.stdout or res.stderr or "").strip()
+        return out.splitlines()[0] if out else f"exit={res.returncode}"
+    except Exception as exc:
+        return f"version-check-error: {exc}"
 
 
 def _file_uri(path: Path) -> str:
@@ -2138,6 +2168,42 @@ class ChristmasWrappedService:
             "--font-render-hinting=none",
         ]
 
+    def diagnose_environment(self, cache_dir: Optional[Path] = None) -> Dict[str, Any]:
+        """Collect host/browser/asset/cache diagnostics for PM2 startup & run logs."""
+        browser = _find_headless_browser()
+        version = _probe_browser_version(browser) if browser else None
+        target_cache = cache_dir or DEFAULT_CACHE_DIR
+        cache_writable = False
+        cache_err = None
+        try:
+            target_cache.mkdir(parents=True, exist_ok=True)
+            probe = target_cache / ".write_probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            cache_writable = True
+        except Exception as exc:
+            cache_err = str(exc)
+
+        assets = {
+            "christmas_operation_2026_banner.webp": BANNER_PATH.is_file(),
+            "christmas_shop.webp": SHOP_BANNER_PATH.is_file(),
+            "Qatar_virtual_logo_white.PNG": LOGO_WHITE_PATH.is_file(),
+            "qrv_emblem_original.webp": EMBLEM_ORIGINAL_PATH.is_file(),
+            "airport_database_processed.csv": AIRPORTS_CSV_PATH.is_file(),
+            "christmas_2026_config.json": CONFIG_PATH.is_file(),
+        }
+        return {
+            "platform": platform.platform(),
+            "python": platform.python_version(),
+            "browser_path": browser,
+            "browser_version": version,
+            "cache_dir": str(target_cache),
+            "cache_writable": cache_writable,
+            "cache_error": cache_err,
+            "assets": assets,
+            "missing_assets": [name for name, ok in assets.items() if not ok],
+        }
+
     def _run_browser_print_pdf(self, html_path: Path, pdf_path: Path, browser: str) -> None:
         cmd = [
             browser,
@@ -2149,8 +2215,16 @@ class ChristmasWrappedService:
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if res.returncode != 0 or not pdf_path.is_file() or pdf_path.stat().st_size == 0:
+            logger.error(
+                "[XMAS-WRAPPED] PDF render FAILED rc=%s browser=%s file=%s stdout=%r stderr=%r",
+                res.returncode,
+                browser,
+                pdf_path.name,
+                (res.stdout or "")[-400:],
+                (res.stderr or "")[-600:],
+            )
             raise WrappedRendererError(
-                f"Headless PDF render failed (code {res.returncode}): {res.stderr[-400:]}"
+                f"Headless PDF render failed (code {res.returncode}): {(res.stderr or res.stdout)[-400:]}"
             )
 
     def _run_browser_screenshot_png(self, html_path: Path, png_path: Path, browser: str) -> None:
@@ -2166,8 +2240,16 @@ class ChristmasWrappedService:
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
         if res.returncode != 0 or not png_path.is_file() or png_path.stat().st_size == 0:
+            logger.error(
+                "[XMAS-WRAPPED] PNG render FAILED rc=%s browser=%s file=%s stdout=%r stderr=%r",
+                res.returncode,
+                browser,
+                png_path.name,
+                (res.stdout or "")[-400:],
+                (res.stderr or "")[-600:],
+            )
             raise WrappedRendererError(
-                f"Headless PNG render failed (code {res.returncode}): {res.stderr[-400:]}"
+                f"Headless PNG render failed (code {res.returncode}): {(res.stderr or res.stdout)[-400:]}"
             )
 
     def get_pilot_cache_paths(self, callsign: str, cache_dir: Optional[Path] = None) -> Tuple[Path, Path]:
@@ -2194,10 +2276,18 @@ class ChristmasWrappedService:
 
         browser = _find_headless_browser()
         if not browser:
+            logger.error(
+                "[XMAS-WRAPPED] NO headless Chrome/Chromium/Edge found while rendering %s!",
+                pilot["callsign"],
+            )
             raise WrappedRendererError(
-                "No headless Chrome or Edge executable found on this host."
+                "No headless Chrome, Chromium, or Edge executable found on this host. "
+                "On Ubuntu/Debian VPS install with: sudo apt-get install -y chromium (or chromium-browser)."
             )
 
+        import time as _time
+        t0 = _time.monotonic()
+        logger.info("[XMAS-WRAPPED] Render START %s (%s legs) using %s", pilot["callsign"], pilot["total_legs"], browser)
         with tempfile.TemporaryDirectory(prefix="qrv_wrap_") as tmp:
             tmp_dir = Path(tmp)
             full_html = tmp_dir / "pilot.html"
@@ -2211,6 +2301,13 @@ class ChristmasWrappedService:
                 f_pdf.result()
                 f_png.result()
 
+        logger.info(
+            "[XMAS-WRAPPED] Render DONE %s in %.2fs | pdf=%.2fMB png=%.2fMB",
+            pilot["callsign"],
+            _time.monotonic() - t0,
+            pdf_path.stat().st_size / (1024 * 1024),
+            png_path.stat().st_size / (1024 * 1024),
+        )
         return pdf_path, png_path
 
     def render_batch_sync(

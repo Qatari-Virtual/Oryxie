@@ -38,6 +38,41 @@ class ChristmasWrappedCog(commands.Cog, name="ChristmasWrapped"):
             self.bot.christmas_wrapped_service = svc
         return svc
 
+    def _log_diagnostics(self, context: str, svc: ChristmasWrappedService) -> dict:
+        diag = svc.diagnose_environment(DEFAULT_CACHE_DIR)
+        logger.info(
+            "[XMAS-WRAPPED][DIAG:%s] platform=%s python=%s browser=%r version=%r cache_dir=%s writable=%s missing_assets=%s",
+            context,
+            diag["platform"],
+            diag["python"],
+            diag["browser_path"],
+            diag["browser_version"],
+            diag["cache_dir"],
+            diag["cache_writable"],
+            diag["missing_assets"],
+        )
+        if not diag["browser_path"]:
+            logger.warning(
+                "[XMAS-WRAPPED][DIAG:%s] ⚠️ NO Chrome/Chromium/Edge detected! "
+                "PDF/PNG rendering will fail on this host until installed "
+                "(e.g. Ubuntu/Debian: `sudo apt-get update && sudo apt-get install -y chromium` or `chromium-browser`).",
+                context,
+            )
+        if not diag["cache_writable"]:
+            logger.warning(
+                "[XMAS-WRAPPED][DIAG:%s] ⚠️ Cache dir not writable: %s",
+                context,
+                diag["cache_error"],
+            )
+        return diag
+
+    async def cog_load(self) -> None:
+        logger.info("[XMAS-WRAPPED] Cog loaded successfully; running environment diagnostics...")
+        try:
+            self._log_diagnostics("STARTUP", self._get_service())
+        except Exception:
+            logger.exception("[XMAS-WRAPPED] Startup diagnostics failed unexpectedly.")
+
     @app_commands.command(
         name="send_christmas_wrapped",
         description="Build all Christmas Ops 2026 Wrapped PDFs/PNGs in cache, then showcase in a thread.",
@@ -82,15 +117,40 @@ class ChristmasWrappedCog(commands.Cog, name="ChristmasWrapped"):
         safe_workers = max(1, min(4, int(workers)))
         svc = self._get_service()
 
+        logger.info(
+            "[XMAS-WRAPPED] /send_christmas_wrapped invoked by %s (%s) in guild=%s channel=#%s (%s) "
+            "| pilot_callsign=%r include_yearbook=%s ping_pilots=%s rebuild_cache=%s workers=%s delay=%s",
+            interaction.user,
+            interaction.user.id,
+            interaction.guild_id,
+            target_channel.name,
+            target_channel.id,
+            pilot_callsign,
+            include_yearbook,
+            ping_pilots,
+            rebuild_cache,
+            safe_workers,
+            delay,
+        )
+        diag = self._log_diagnostics("RUN", svc)
+        if not diag["browser_path"]:
+            return await interaction.followup.send(
+                "❌ **No headless Chrome / Chromium / Edge found on this host.**\n"
+                "Check PM2 logs (`[XMAS-WRAPPED][DIAG:RUN]`). On Ubuntu/Debian VPS, install with:\n"
+                "`sudo apt-get update && sudo apt-get install -y chromium`",
+                ephemeral=True,
+            )
+
         async with self._publish_lock:
             t_start = time.monotonic()
+            logger.info("[XMAS-WRAPPED] Loading DB bundle for Christmas Ops 2026...")
             try:
                 bundle = await svc.build_wrapped_bundle(
                     flight_num_for_shop_hours=SHOP_HOURS_FLIGHT_NUM,
                     exclude_test_hours=True,
                 )
             except Exception as exc:
-                logger.exception("Failed building Christmas Wrapped data bundle.")
+                logger.exception("[XMAS-WRAPPED] Failed building Christmas Wrapped data bundle.")
                 return await interaction.followup.send(
                     f"❌ Could not load Christmas Wrapped data: `{exc}`",
                     ephemeral=True,
@@ -98,6 +158,15 @@ class ChristmasWrappedCog(commands.Cog, name="ChristmasWrapped"):
 
             all_pilots = bundle["pilots"]
             va = bundle["va_summary"]
+            logger.info(
+                "[XMAS-WRAPPED] Bundle loaded in %.2fs | pilots=%s arrived_legs=%s dispatches=%s total_nm=%s bonus_hrs=%s",
+                time.monotonic() - t_start,
+                va["total_pilots"],
+                va["total_arrived_legs"],
+                va["total_dispatches"],
+                va["total_nm"],
+                va["total_bonus_hours"],
+            )
             if not all_pilots:
                 return await interaction.followup.send(
                     "⚠️ No pilots with ARRIVED Christmas 2026 dispatches were found.",
@@ -231,8 +300,14 @@ class ChristmasWrappedCog(commands.Cog, name="ChristmasWrapped"):
 
             try:
                 hero_msg = await target_channel.send(embed=embed, files=hero_files)
+                logger.info(
+                    "[XMAS-WRAPPED] Hero message posted msg_id=%s channel=%s yearbook_attached=%s",
+                    hero_msg.id,
+                    target_channel.id,
+                    yearbook_path is not None,
+                )
             except (discord.Forbidden, discord.HTTPException) as exc:
-                logger.exception("Failed sending Christmas Wrapped hero message.")
+                logger.exception("[XMAS-WRAPPED] Failed sending Christmas Wrapped hero message.")
                 return await _edit_status(
                     f"❌ Failed to post hero message in {target_channel.mention}: `{exc}`"
                 )
@@ -240,8 +315,9 @@ class ChristmasWrappedCog(commands.Cog, name="ChristmasWrapped"):
             final_thread_name = (thread_name or "🎄 Christmas Ops 2026 — Pilot Wrapped")[:100]
             try:
                 thread = await hero_msg.create_thread(name=final_thread_name, auto_archive_duration=10080)
+                logger.info("[XMAS-WRAPPED] Thread created thread_id=%s name=%r", thread.id, final_thread_name)
             except (discord.Forbidden, discord.HTTPException) as exc:
-                logger.exception("Failed creating Christmas Wrapped thread.")
+                logger.exception("[XMAS-WRAPPED] Failed creating Christmas Wrapped thread.")
                 return await _edit_status(
                     f"⚠️ Hero message posted, but failed to create thread: `{exc}`"
                 )
@@ -286,8 +362,16 @@ class ChristmasWrappedCog(commands.Cog, name="ChristmasWrapped"):
                         allowed_mentions=allowed,
                     )
                     posted += 1
+                    logger.info(
+                        "[XMAS-WRAPPED] Posted %s/%s -> %s (png=%.2fMB pdf=%.2fMB)",
+                        posted,
+                        total_count,
+                        cs,
+                        png_path.stat().st_size / (1024 * 1024),
+                        pdf_path.stat().st_size / (1024 * 1024),
+                    )
                 except Exception as exc:
-                    logger.exception("Failed publishing wrapped for pilot %s", cs)
+                    logger.exception("[XMAS-WRAPPED] Failed publishing wrapped for pilot %s", cs)
                     failed.append(f"{cs}: {exc}")
 
                 if len(selected_pilots) > 1:
@@ -295,6 +379,15 @@ class ChristmasWrappedCog(commands.Cog, name="ChristmasWrapped"):
 
             post_secs = time.monotonic() - t_post
             total_secs = time.monotonic() - t_start
+            logger.info(
+                "[XMAS-WRAPPED] COMPLETE posted=%s/%s failed=%s cache=%.1fs publish=%.1fs total=%.1fs",
+                posted,
+                total_count,
+                len(failed),
+                render_secs,
+                post_secs,
+                total_secs,
+            )
 
             summary_lines = [
                 f"✅ **Christmas Wrapped Showcase Complete!**",
