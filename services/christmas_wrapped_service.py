@@ -19,11 +19,21 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time as _time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+import aiohttp
+
+from services.christmas_wrapped_renderer import (
+    _resolve_font_paths,
+    render_pilot_pages,
+    render_yearbook_cover_page,
+    save_pages_to_pdf,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2168,10 +2178,47 @@ class ChristmasWrappedService:
             "--font-render-hinting=none",
         ]
 
+    async def prefetch_avatars(self, pilots: List[Dict[str, Any]], timeout_secs: float = 4.0) -> int:
+        """Asynchronously download IFC pilot avatars (with DiceBear fallback) into memory."""
+        fetched = 0
+        sem = asyncio.Semaphore(8)
+        timeout = aiohttp.ClientTimeout(total=timeout_secs)
+        headers = {"User-Agent": "Oryxie-ChristmasWrapped/1.0"}
+
+        async def _fetch_one(session: aiohttp.ClientSession, pilot: Dict[str, Any]) -> None:
+            nonlocal fetched
+            if pilot.get("avatar_bytes"):
+                fetched += 1
+                return
+            urls = [u for u in (pilot.get("avatar_url"), pilot.get("avatar_fallback")) if u]
+            async with sem:
+                for url in urls:
+                    try:
+                        async with session.get(url, headers=headers) as resp:
+                            if resp.status == 200:
+                                ctype = (resp.headers.get("Content-Type") or "").lower()
+                                if "svg" in ctype:
+                                    # Pillow cannot decode raw SVG; skip to monogram fallback.
+                                    continue
+                                data = await resp.read()
+                                if data:
+                                    pilot["avatar_bytes"] = data
+                                    fetched += 1
+                                    return
+                    except Exception:
+                        continue
+
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                await asyncio.gather(*(_fetch_one(session, p) for p in pilots))
+        except Exception as exc:
+            logger.warning("[XMAS-WRAPPED] Avatar prefetch error (using monograms): %s", exc)
+        logger.info("[XMAS-WRAPPED] Prefetched %s/%s pilot avatar(s).", fetched, len(pilots))
+        return fetched
+
     def diagnose_environment(self, cache_dir: Optional[Path] = None) -> Dict[str, Any]:
-        """Collect host/browser/asset/cache diagnostics for PM2 startup & run logs."""
-        browser = _find_headless_browser()
-        version = _probe_browser_version(browser) if browser else None
+        """Collect host/renderer/font/asset/cache diagnostics for PM2 startup & run logs."""
+        reg_font, bold_font = _resolve_font_paths()
         target_cache = cache_dir or DEFAULT_CACHE_DIR
         cache_writable = False
         cache_err = None
@@ -2195,8 +2242,11 @@ class ChristmasWrappedService:
         return {
             "platform": platform.platform(),
             "python": platform.python_version(),
-            "browser_path": browser,
-            "browser_version": version,
+            "renderer": "pure-python (Pillow + fpdf2)",
+            "browser_path": "not-required",
+            "browser_version": "pure-python",
+            "font_regular": reg_font,
+            "font_bold": bold_font,
             "cache_dir": str(target_cache),
             "cache_writable": cache_writable,
             "cache_error": cache_err,
@@ -2268,43 +2318,37 @@ class ChristmasWrappedService:
         output_dir: Path,
         force: bool = True,
     ) -> Tuple[Path, Path]:
-        """Synchronously render (pdf_path, png_path) for one pilot (reuses cache when force=False)."""
+        """Synchronously render (pdf_path, png_path) via pure-Python Pillow + fpdf2."""
         output_dir.mkdir(parents=True, exist_ok=True)
         pdf_path, png_path = self.get_pilot_cache_paths(pilot["callsign"], output_dir)
         if not force and pdf_path.is_file() and pdf_path.stat().st_size > 0 and png_path.is_file() and png_path.stat().st_size > 0:
             return pdf_path, png_path
 
-        browser = _find_headless_browser()
-        if not browser:
-            logger.error(
-                "[XMAS-WRAPPED] NO headless Chrome/Chromium/Edge found while rendering %s!",
-                pilot["callsign"],
-            )
-            raise WrappedRendererError(
-                "No headless Chrome, Chromium, or Edge executable found on this host. "
-                "On Ubuntu/Debian VPS install with: sudo apt-get install -y chromium (or chromium-browser)."
-            )
-
-        import time as _time
         t0 = _time.monotonic()
-        logger.info("[XMAS-WRAPPED] Render START %s (%s legs) using %s", pilot["callsign"], pilot["total_legs"], browser)
-        with tempfile.TemporaryDirectory(prefix="qrv_wrap_") as tmp:
-            tmp_dir = Path(tmp)
-            full_html = tmp_dir / "pilot.html"
-            card_html = tmp_dir / "card.html"
-            full_html.write_text(self.build_pilot_html(pilot, va_summary), encoding="utf-8")
-            card_html.write_text(self.build_pilot_card_html(pilot, va_summary), encoding="utf-8")
-            # Run PDF & PNG renders in parallel for the same pilot to cut per-pilot wall time ~2x.
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                f_pdf = pool.submit(self._run_browser_print_pdf, full_html, pdf_path, browser)
-                f_png = pool.submit(self._run_browser_screenshot_png, card_html, png_path, browser)
-                f_pdf.result()
-                f_png.result()
+        logger.info("[XMAS-WRAPPED] Render START %s (%s legs) [pure-python]", pilot["callsign"], pilot["total_legs"])
+        pages = render_pilot_pages(
+            pilot=pilot,
+            va_summary=va_summary,
+            airport_coords=self._airport_coords,
+            continents=WORLD_CONTINENTS,
+            gc_fn=great_circle_points,
+            hub_icao=HUB_ICAO,
+            hub_coords=HUB_COORDS,
+            banner_path=BANNER_PATH,
+            logo_path=LOGO_WHITE_PATH,
+            shop_banner_path=SHOP_BANNER_PATH,
+            emblem_path=EMBLEM_ORIGINAL_PATH,
+            avatar_bytes=pilot.get("avatar_bytes"),
+        )
+        # Save Page 1 PNG card + full multi-page PDF.
+        pages[0].convert("RGB").save(str(png_path), format="PNG", optimize=True)
+        save_pages_to_pdf(pages, pdf_path, jpeg_quality=90)
 
         logger.info(
-            "[XMAS-WRAPPED] Render DONE %s in %.2fs | pdf=%.2fMB png=%.2fMB",
+            "[XMAS-WRAPPED] Render DONE %s in %.2fs | pages=%s pdf=%.2fMB png=%.2fMB",
             pilot["callsign"],
             _time.monotonic() - t0,
+            len(pages),
             pdf_path.stat().st_size / (1024 * 1024),
             png_path.stat().st_size / (1024 * 1024),
         )
@@ -2365,21 +2409,51 @@ class ChristmasWrappedService:
         output_dir: Path,
         force: bool = True,
     ) -> Path:
-        """Synchronously render the full VA Yearbook PDF (reuses cache when force=False)."""
+        """Synchronously render the full VA Yearbook PDF via pure-Python Pillow + fpdf2."""
         output_dir.mkdir(parents=True, exist_ok=True)
         pdf_path = self.get_yearbook_cache_path(output_dir)
         if not force and pdf_path.is_file() and pdf_path.stat().st_size > 0:
             return pdf_path
 
-        browser = _find_headless_browser()
-        if not browser:
-            raise WrappedRendererError(
-                "No headless Chrome or Edge executable found on this host."
+        t0 = _time.monotonic()
+        va = bundle["va_summary"]
+        logger.info("[XMAS-WRAPPED] Yearbook render START (%s pilots) [pure-python]", len(bundle["pilots"]))
+        all_pages = [
+            render_yearbook_cover_page(
+                va_summary=va,
+                airport_coords=self._airport_coords,
+                continents=WORLD_CONTINENTS,
+                gc_fn=great_circle_points,
+                hub_icao=HUB_ICAO,
+                hub_coords=HUB_COORDS,
+                banner_path=BANNER_PATH,
+                logo_path=LOGO_WHITE_PATH,
             )
-        with tempfile.TemporaryDirectory(prefix="qrv_yearbook_") as tmp:
-            html_path = Path(tmp) / "yearbook.html"
-            html_path.write_text(self.build_yearbook_html(bundle), encoding="utf-8")
-            self._run_browser_print_pdf(html_path, pdf_path, browser)
+        ]
+        for p in bundle["pilots"]:
+            all_pages.extend(
+                render_pilot_pages(
+                    pilot=p,
+                    va_summary=va,
+                    airport_coords=self._airport_coords,
+                    continents=WORLD_CONTINENTS,
+                    gc_fn=great_circle_points,
+                    hub_icao=HUB_ICAO,
+                    hub_coords=HUB_COORDS,
+                    banner_path=BANNER_PATH,
+                    logo_path=LOGO_WHITE_PATH,
+                    shop_banner_path=SHOP_BANNER_PATH,
+                    emblem_path=EMBLEM_ORIGINAL_PATH,
+                    avatar_bytes=p.get("avatar_bytes"),
+                )
+            )
+        save_pages_to_pdf(all_pages, pdf_path, jpeg_quality=72)
+        logger.info(
+            "[XMAS-WRAPPED] Yearbook render DONE in %.2fs | pages=%s size=%.2fMB",
+            _time.monotonic() - t0,
+            len(all_pages),
+            pdf_path.stat().st_size / (1024 * 1024),
+        )
         return pdf_path
 
     async def render_pilot_assets(
