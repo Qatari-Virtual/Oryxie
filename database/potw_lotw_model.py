@@ -309,6 +309,18 @@ class PotwLotwModel:
     async def has_withdrawn_entry(self, round_id: int, discord_id: int) -> bool:
         return await self._has_entry(round_id, discord_id, self.ENTRY_WITHDRAWN)
 
+    async def has_removed_entry(self, round_id: int) -> bool:
+        """Whether the round had an entry that staff or the bot removed."""
+        row = await self.db.fetch_one_or_raise(
+            """
+            SELECT id FROM potw_lotw_submissions
+            WHERE round_id = %s AND status = %s
+            LIMIT 1
+            """,
+            (round_id, self.ENTRY_REMOVED),
+        )
+        return row is not None
+
     async def _has_entry(self, round_id: int, discord_id: int, status: str) -> bool:
         row = await self.db.fetch_one_or_raise(
             """

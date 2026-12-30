@@ -60,6 +60,26 @@ WINNER_PRAISE = {
     "potw": "for winning this week's POTW. Very, very nice shot.",
     "lotw": "for winning this LOTW. Nice landing.",
 }
+NO_ENTRIES_INTRO = "No {kind} posted for this week 😭"
+NO_ENTRIES_JOKES = {
+    "potw": (
+        "200+ airports, endless sunsets, and not one screenshot? Our gallery is just a "
+        "blank wall right now 🖼️"
+    ),
+    "lotw": (
+        "So either everyone is still in the holding pattern, or those landings were too "
+        "hard to show us 👀 We felt that one from here."
+    ),
+}
+# Only shown if somebody has the winner role.
+NO_ENTRIES_CROWN = {
+    "potw": "{role} keeps the crown for another week without lifting a finger 👑",
+    "lotw": "{role} keeps the crown for another week without even touching down 👑",
+}
+NO_ENTRIES_OUTRO = {
+    "potw": "Please bring your cameras 📸",
+    "lotw": "Butter only please 🧈",
+}
 
 LINK_PATTERN = re.compile(r"https?://\S+")
 NO_PINGS = discord.AllowedMentions.none()
@@ -1122,6 +1142,8 @@ class PotwLotwVotingCog(commands.Cog):
         await thread.send(text, allowed_mentions=NO_PINGS)
 
     async def _report_no_entries(self, photo_round: Dict[str, Any]) -> None:
+        """Tell staff. The schedule tells members, and retries that if it fails."""
+        self._unfinished.add(photo_round["category"])
         kind = photo_round["category"].upper()
         channel = (
             await get_channel(self.bot, photo_round["staff_thread_id"])
@@ -1385,11 +1407,11 @@ class PotwLotwVotingCog(commands.Cog):
     # ==================== WINNER ====================
 
     async def _announce_winner(self, photo_round: Dict[str, Any]) -> None:
-        """Announce the winner, then mark the round as finished.
+        """Announce the winner or that nobody entered, then mark the round as finished.
 
         The mark is made last, so without it there is still something to do after a
-        restart. It is the disabled buttons, or the saved message if there was only one
-        entry and so no public voting.
+        restart. It is the disabled buttons, or the saved message if there was at most
+        one entry and so no public voting.
         """
         results = await self.service.get_results(photo_round)
         channel = await get_channel(
@@ -1404,6 +1426,8 @@ class PotwLotwVotingCog(commands.Cog):
                 await self.model.set_public_message(
                     photo_round["id"], channel.id, message_id
                 )
+            elif not results.finalists:
+                await self._announce_no_entries(channel, photo_round)
             return
 
         messages = await self._read_vote_messages(
@@ -1434,6 +1458,35 @@ class PotwLotwVotingCog(commands.Cog):
                 )
             )
 
+    async def _announce_no_entries(
+        self, channel: discord.abc.Messageable, photo_round: Dict[str, Any]
+    ) -> None:
+        """Tell members that nobody entered, unless that is old news or not true."""
+        next_topic = self.service.next_topic_at(photo_round)
+        if utc_now() >= _aware(next_topic) or await self.model.has_removed_entry(
+            photo_round["id"]
+        ):
+            return
+        category = photo_round["category"]
+        intro = NO_ENTRIES_INTRO.format(kind=category.upper())
+        message_id = await self._find_closing_post(channel, photo_round, intro)
+        if message_id is None:
+            role = channel.guild.get_role(
+                getattr(self.config, f"winner_{category}_role_id")
+            )
+            lines = [intro, NO_ENTRIES_JOKES[category]]
+            if role and role.members:
+                lines.append(NO_ENTRIES_CROWN[category].format(role=role.mention))
+            lines.append(
+                f"New topic will be announced {timestamp(next_topic, 'R')}. "
+                f"{NO_ENTRIES_OUTRO[category]}"
+            )
+            message = await channel.send(
+                "\n\n".join(lines), allowed_mentions=NO_PINGS
+            )
+            message_id = message.id
+        await self.model.set_public_message(photo_round["id"], channel.id, message_id)
+
     async def _post_winner(
         self,
         channel: discord.abc.Messageable,
@@ -1445,7 +1498,9 @@ class PotwLotwVotingCog(commands.Cog):
         winner_id = int(results.winner["discord_id"])
         role_id = getattr(self.config, f"winner_{category}_role_id")
         role = channel.guild.get_role(role_id)
-        message_id = await self._find_winner_post(channel, results.round)
+        message_id = await self._find_closing_post(
+            channel, results.round, WINNER_INTRO
+        )
         if message_id is None:
             message = await channel.send(
                 self._winner_text(results, winning_message, role),
@@ -1521,10 +1576,13 @@ class PotwLotwVotingCog(commands.Cog):
             except discord.HTTPException:
                 logger.exception("Could not take %s from %s", role.name, member.id)
 
-    async def _find_winner_post(
-        self, channel: discord.abc.Messageable, photo_round: Dict[str, Any]
+    async def _find_closing_post(
+        self,
+        channel: discord.abc.Messageable,
+        photo_round: Dict[str, Any],
+        intro: str,
     ) -> Optional[int]:
-        """Find a winner post from before a restart."""
+        """Find the round's last post, which starts with `intro`, after a restart."""
         closed_at = _aware(photo_round["closed_at"])
         async for message in channel.history(
             limit=PUBLIC_HISTORY_LIMIT,
@@ -1533,7 +1591,7 @@ class PotwLotwVotingCog(commands.Cog):
         ):
             if (
                 message.author.id == self.bot.user.id
-                and message.content.startswith(WINNER_INTRO)
+                and message.content.startswith(intro)
                 and photo_round["category"].upper() in message.content
             ):
                 return message.id
