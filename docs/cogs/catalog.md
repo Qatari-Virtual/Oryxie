@@ -223,14 +223,8 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
 - **Permissions**: Needs View Channel, Send Messages, Read Message History and Mention @everyone in the events channel, and Create Events in the server.
 - **Dependencies**: `ScheduledAnnouncementService`, `EventsModel`, `EventsConfig`, `FlightData`, `assets/live_dispatch_center_config.json` (`events`).
 
-### `potw_lotw_message.py` (`PotwLotwMessageCog`)
-- **Primary Responsibility**: Posts the weekly Landing of the Week (LOTW) or Picture of the Week (POTW) announcement.
-- **Commands**:
-  - `/potw-lotw-message`: Manager and Executive roles choose the announcement type, enter a topic, and optionally override the destination channel.
-- **Boundaries**: Defaults to the public channel of the chosen category, offers the weeks of the current month (plus next month's first week in the last 7 days), previews the announcement with its image, and posts only after confirmation. The post also starts the weekly round used by `PotwLotwVotingCog`.
-
 ### `potw_lotw_voting.py` (`PotwLotwVotingCog`)
-- **Primary Responsibility**: Collects POTW/LOTW entries from the submissions forum, runs staff voting for the Top 3, then runs public voting and announces the winner. `PotwLotwTopicsCog` or `/potw-lotw-message` starts each weekly round.
+- **Primary Responsibility**: Collects POTW/LOTW entries from the submissions forum, runs staff voting for the Top 3, then runs public voting and announces the winner. `PotwLotwTopicsCog` starts each weekly round.
 - **Buttons**: Members choose POTW or LOTW on their own forum post. If they already have an entry in that category, they can delete the earlier post and enter this one instead, or delete this one. They can also remove their own entry, which deletes the post. Together this is possible once per competition per week. With more than 3 entries, the staff role is pinged and staff vote for up to 3 of them in a thread in the staff channel of the category. With 3 or fewer, no vote is needed, so the thread goes to the review channel and pings only the CMO and Marketing Manager. Both of them, and Manager and above, can remove an entry. Manager and above also pick the finalists if there is still a tie after 2 hours. In the public channel, each member has one vote per category and can move it or take it back. A single entry wins without voting.
 - **No Entries**: If nobody entered, the bot tells staff, and posts a short message without pings in the public channel. Members aren't told if entries were removed.
 - **Winner**: The post gives the x3 code and the time of the next topic. The bot moves the Champion Spotter (POTW) or Smooth Operator (LOTW) role from the previous holders to the winner. It also adds 5 hours to the winner's transfer hours (`pilots.transhours`). If the winner isn't linked to exactly one active pilot, it sends them a DM to open a ticket for the CMO, and asks staff in the thread to add them by hand.
@@ -239,7 +233,7 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
 - **Dependencies**: `PotwLotwService`, `PotwLotwModel`, `services/staff_roles.py`, `assets/live_dispatch_center_config.json` (`potw_lotw`).
 
 ### `potw_lotw_topics.py` (`PotwLotwTopicsCog`)
-- **Primary Responsibility**: Announces POTW and LOTW every Monday at 1200Z with the topics staff plan in a Google Sheet. Uses the same announcement and weekly round as `/potw-lotw-message`.
+- **Primary Responsibility**: Announces POTW and LOTW every Monday at 1200Z with the topics staff plan in a Google Sheet. The text and images are in `cogs/potw_lotw_message.py`. There is no command to announce by hand.
 - **Sheet**: One tab per month, named like `March 2027`. A heading row has `Week starting`, `POTW topic`, `LOTW topic` and `Announced`, followed by a row for each Monday. A week belongs to the month of its Monday. The bot ticks `Announced`, but the saved rounds decide what was already announced.
 - **Background Task**: On Sunday at 1200Z it pings the CMO and Marketing Manager in the topic reminder channel if a topic is missing, and once more on Monday if it is still missing. A topic added late is still announced until Thursday 1200Z. If an error lasts 30 minutes, it reports that in the same channel and keeps retrying.
 - **Permissions**: The bot's Google service account must be an Editor of the sheet. In both public channels it needs View Channel, Send Messages, Attach Files, Read Message History and permission to mention the Entertainment role. In the reminder channel it needs View Channel, Send Messages, Read Message History and permission to mention both roles.

@@ -4,6 +4,26 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-30 — POTW/LOTW Weeks Count Mondays
+
+- The first Monday of a month now starts its "1st Week" in announcements, staff threads and notes, so 4-10 January 2027 is the 1st Week of January. Before, it was the 2nd, because week 1 was the week with the 1st.
+- Only the shown name changed (`week_heading`). The saved `week_number` counts as before, so weeks that are already saved keep their number.
+
+---
+
+## 2026-12-30 — Removed `/potw-lotw-message`
+
+- `PotwLotwTopicsCog` announces POTW and LOTW from the topics sheet, so the command was removed. `cogs/potw_lotw_message.py` keeps the text and images of the announcement and is no longer an extension.
+- A topic that is still missing on Thursday 1200Z now means no POTW or LOTW that week.
+
+---
+
+## 2026-12-30 — New POTW and LOTW Images
+
+- Replaced the images of the weekly announcements: `assets/potw.jpg`, and `assets/lotw.jpg` instead of `assets/lotw.png`.
+
+---
+
 ## 2026-12-30 — Message for POTW/LOTW Weeks Without Entries
 
 - If nobody enters POTW or LOTW, the bot now posts a short, funny message in the public channel when entries close, with the time of the next topic. Nobody is pinged, and the note for staff stays.

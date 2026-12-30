@@ -161,9 +161,10 @@ def clear_finalists(
 
 
 def week_start(year: int, month: int, week_number: int) -> date:
-    """Monday of a calendar week, counted like the week menu in Discord.
+    """Monday of a saved week.
 
-    Week 1 is the week containing the 1st, so it can start in the month before.
+    Week 1 is the week containing the 1st, so it can start in the month before. Members
+    see another count, see `week_heading` in `cogs/potw_lotw_message.py`.
     """
     first = date(year, month, 1)
     monday = first - timedelta(days=first.weekday()) + timedelta(weeks=week_number - 1)
@@ -253,10 +254,6 @@ class PotwLotwService:
         if not topic or len(topic) > MAX_TOPIC_LENGTH:
             raise ValueError(f"The topic must be 1 to {MAX_TOPIC_LENGTH} characters.")
         return topic
-
-    async def change_topic(self, round_id: int, topic: str) -> None:
-        """Correct the topic of a round that was announced again."""
-        await self.model.set_topic(round_id, self.check_topic(topic))
 
     def accepts_post(self, photo_round: Dict[str, Any], posted_at: datetime) -> bool:
         """Whether a post made at this time can be entered in the round."""

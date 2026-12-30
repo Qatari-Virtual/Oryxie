@@ -10,7 +10,6 @@ Every step first checks what is already saved or posted, so it is safe to repeat
 after a restart or an error.
 """
 
-import calendar
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -20,9 +19,7 @@ import discord
 from discord.ext import commands, tasks
 
 from cogs.cog_helpers import count, get_channel, require_staff, timestamp, utc_now
-from cogs.potw_lotw_message import (
-    ordinal,
-)
+from cogs.potw_lotw_message import week_heading
 from services.events.config import CMO_ROLE_ID, MARKETING_MANAGER_ROLE_ID
 from services.potw_lotw_service import (
     CATEGORIES,
@@ -35,6 +32,7 @@ from services.potw_lotw_service import (
     VoteStatus,
     WithdrawStatus,
     rank_entries,
+    week_start,
 )
 from services.staff_roles import roles_at_or_above
 
@@ -94,9 +92,10 @@ def _aware(value: datetime) -> datetime:
 
 
 def thread_name(photo_round: Dict[str, Any]) -> str:
-    return (
-        f"{ordinal(photo_round['week_number'])} Week of "
-        f"{calendar.month_name[photo_round['month']]}"
+    return week_heading(
+        week_start(
+            photo_round["year"], photo_round["month"], photo_round["week_number"]
+        )
     )
 
 
