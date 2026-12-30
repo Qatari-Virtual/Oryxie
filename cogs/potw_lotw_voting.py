@@ -1,14 +1,15 @@
 """POTW/LOTW entries, staff voting, public voting and winners.
 
 Members enter by choosing a category on their own forum post. After the cutoff,
-staff vote in a thread until the Top 3 is clear. Members then vote on the finalists
-in the public channel. The rules live in `services/potw_lotw_service.py`.
+staff vote in a thread until the Top 3 is clear. With too few entries for a vote, only
+the CMO and Marketing Manager check them, in the review channel. Members then vote on
+the finalists in the public channel. The rules live in
+`services/potw_lotw_service.py`.
 
 Every step first checks what is already saved or posted, so it is safe to repeat
 after a restart or an error.
 """
 
-import calendar
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -18,9 +19,8 @@ import discord
 from discord.ext import commands, tasks
 
 from cogs.cog_helpers import count, get_channel, require_staff, timestamp, utc_now
-from cogs.potw_lotw_message import (
-    ordinal,
-)
+from cogs.potw_lotw_message import week_heading
+from services.events.config import CMO_ROLE_ID, MARKETING_MANAGER_ROLE_ID
 from services.potw_lotw_service import (
     CATEGORIES,
     EntryResult,
@@ -30,7 +30,9 @@ from services.potw_lotw_service import (
     StaffResult,
     StaffStatus,
     VoteStatus,
+    WithdrawStatus,
     rank_entries,
+    week_start,
 )
 from services.staff_roles import roles_at_or_above
 
@@ -45,6 +47,8 @@ PUBLIC_HISTORY_LIMIT = 200
 SELECT_LIMIT = 25
 CONFIRM_TIMEOUT_SECONDS = 180
 THREAD_ARCHIVE_MINUTES = 4320
+# They check the entries if there are too few for a staff vote.
+REVIEWER_ROLE_IDS = (CMO_ROLE_ID, MARKETING_MANAGER_ROLE_ID)
 STAFF_INTRO = "📋 **Staff check**"
 PUBLIC_INTRO = "Time To Vote!"
 WINNER_INTRO = "🏆 **Winner!**"
@@ -53,6 +57,26 @@ WINNER_TITLES = {"potw": "Champion Spotter", "lotw": "Smooth Operator"}
 WINNER_PRAISE = {
     "potw": "for winning this week's POTW. Very, very nice shot.",
     "lotw": "for winning this LOTW. Nice landing.",
+}
+NO_ENTRIES_INTRO = "No {kind} posted for this week 😭"
+NO_ENTRIES_JOKES = {
+    "potw": (
+        "200+ airports, endless sunsets, and not one screenshot? Our gallery is just a "
+        "blank wall right now 🖼️"
+    ),
+    "lotw": (
+        "So either everyone is still in the holding pattern, or those landings were too "
+        "hard to show us 👀 We felt that one from here."
+    ),
+}
+# Only shown if somebody has the winner role.
+NO_ENTRIES_CROWN = {
+    "potw": "{role} keeps the crown for another week without lifting a finger 👑",
+    "lotw": "{role} keeps the crown for another week without even touching down 👑",
+}
+NO_ENTRIES_OUTRO = {
+    "potw": "Please bring your cameras 📸",
+    "lotw": "Butter only please 🧈",
 }
 
 LINK_PATTERN = re.compile(r"https?://\S+")
@@ -68,10 +92,17 @@ def _aware(value: datetime) -> datetime:
 
 
 def thread_name(photo_round: Dict[str, Any]) -> str:
-    return (
-        f"{ordinal(photo_round['week_number'])} Week of "
-        f"{calendar.month_name[photo_round['month']]}"
+    return week_heading(
+        week_start(
+            photo_round["year"], photo_round["month"], photo_round["week_number"]
+        )
     )
+
+
+def staff_thread_name(photo_round: Dict[str, Any], needs_vote: bool) -> str:
+    """POTW and LOTW share the review channel, so there the name says which it is."""
+    name = thread_name(photo_round)
+    return name if needs_vote else f"{photo_round['category'].upper()} {name}"
 
 
 def photo_word(category: str) -> str:
@@ -288,6 +319,36 @@ class RemoveView(discord.ui.View):
         )
 
 
+class WithdrawView(discord.ui.View):
+    """Private confirmation for a member who removes their own entry."""
+
+    def __init__(
+        self, cog: "PotwLotwVotingCog", entry_id: int, message: discord.Message
+    ):
+        super().__init__(timeout=CONFIRM_TIMEOUT_SECONDS)
+        self.cog = cog
+        self.entry_id = entry_id
+        self.message = message
+
+    @discord.ui.button(label="Remove and Delete Post", style=discord.ButtonStyle.danger)
+    async def confirm(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        await interaction.response.edit_message(content="Removing…", view=None)
+        problem = await self.cog.withdraw_own_entry(
+            interaction, self.entry_id, self.message
+        )
+        # Without a problem, this message is gone together with the post.
+        if problem:
+            await interaction.edit_original_response(content=problem)
+
+    @discord.ui.button(label="Keep It", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(
+            content="Nothing was removed.", view=None
+        )
+
+
 class DuplicateView(discord.ui.View):
     """Lets a member choose which of their two posts to keep. Only they can see it."""
 
@@ -297,12 +358,15 @@ class DuplicateView(discord.ui.View):
         category: str,
         previous: Dict[str, Any],
         prompt: discord.Message,
+        can_replace: bool,
     ):
         super().__init__(timeout=CONFIRM_TIMEOUT_SECONDS)
         self.cog = cog
         self.category = category
         self.previous = previous
         self.prompt = prompt
+        if not can_replace:
+            self.remove_item(self.delete_previous)
         self.delete_previous.label = f"Delete Previous {category.upper()} Post"
 
     @discord.ui.button(style=discord.ButtonStyle.danger)
@@ -349,6 +413,15 @@ class PickSelect(discord.ui.Select):
             self.round_id, [int(value) for value in self.values]
         )
         await interaction.edit_original_response(content=text)
+
+
+def _withdraw_problem(status: WithdrawStatus) -> str:
+    if status is WithdrawStatus.ALREADY_USED:
+        return (
+            "You already changed your entry once this week, so this one is final. "
+            "Please ask staff if there's a problem with it."
+        )
+    return "This entry can't be removed any more, because entries have closed."
 
 
 class PotwLotwVotingCog(commands.Cog):
@@ -563,6 +636,7 @@ class PotwLotwVotingCog(commands.Cog):
             return
         await interaction.response.defer()
         previous = None
+        can_replace = False
         try:
             result, problem = await self._enter_thread(thread, category)
             if problem is None:
@@ -573,17 +647,34 @@ class PotwLotwVotingCog(commands.Cog):
                 previous = await self.service.get_member_entry(
                     result.round["id"], thread.owner_id
                 )
+                if previous:
+                    status, _ = await self.service.check_withdraw(
+                        previous["id"], thread.owner_id, utc_now()
+                    )
+                    can_replace = status is WithdrawStatus.ALLOWED
         except Exception:
             logger.exception("Could not enter a photo post")
             problem = UNAVAILABLE_MESSAGE
         if previous is None:
             await interaction.followup.send(problem, ephemeral=True)
             return
+        if can_replace:
+            choices = (
+                "You can delete the earlier post and enter this one instead, or delete "
+                "this one. A deleted post can't be restored.\n"
+                "You can only change your entry once a week, so the new one is final."
+            )
+        else:
+            choices = (
+                "You already changed your entry this week, so your earlier post stays. "
+                "You can delete this one."
+            )
         await interaction.followup.send(
             f"{problem}\nYour earlier post: <#{previous['source_channel_id']}>\n\n"
-            "You can delete the earlier post and enter this one instead, or delete this "
-            "one. A deleted post can't be restored.",
-            view=DuplicateView(self, category, previous, interaction.message),
+            f"{choices}",
+            view=DuplicateView(
+                self, category, previous, interaction.message, can_replace
+            ),
             ephemeral=True,
         )
 
@@ -626,6 +717,8 @@ class PotwLotwVotingCog(commands.Cog):
             )
         if result.status is EntryStatus.REMOVED:
             return f"Staff removed this post from {kind}. You can make a new post."
+        if result.status is EntryStatus.WITHDRAWN:
+            return f"You removed this post from {kind}. Please make a new post."
         return f"{kind} isn't taking this post. Entries may have closed."
 
     async def replace_entry(
@@ -643,10 +736,14 @@ class PotwLotwVotingCog(commands.Cog):
                 return "This post is already entered, so I didn't change anything."
             if not has_entry_content(await thread.fetch_message(thread.id)):
                 return "I can't find a photo, video or link in this post."
-            if not await self.service.withdraw_entry(previous["id"], member_id):
+            status = await self.service.withdraw_entry(
+                previous["id"], member_id, utc_now()
+            )
+            if status is not WithdrawStatus.ALLOWED:
                 return (
                     "Your earlier entry can't be replaced any more. It was already "
-                    "removed, or entries have closed."
+                    "removed, you already changed your entry this week, or entries "
+                    "have closed."
                 )
             result, problem = await self._enter_thread(thread, category)
             if problem is None:
@@ -700,12 +797,81 @@ class PotwLotwVotingCog(commands.Cog):
     async def ask_to_remove(
         self, interaction: discord.Interaction, entry_id: int
     ) -> None:
-        if await self._require_staff(interaction):
+        in_photo_post = self._is_photo_post(interaction.channel)
+        if in_photo_post and interaction.channel.owner_id == interaction.user.id:
+            await self._ask_to_withdraw(interaction, entry_id)
+            return
+        refusal = (
+            "This isn't your post, so you can't remove it." if in_photo_post else None
+        )
+        if self._is_reviewer(interaction.user) or await self._require_staff(
+            interaction, refusal
+        ):
             await interaction.response.send_message(
                 "Remove this entry? You can't undo this.",
                 view=RemoveView(self, entry_id, interaction.message),
                 ephemeral=True,
             )
+
+    async def _ask_to_withdraw(
+        self, interaction: discord.Interaction, entry_id: int
+    ) -> None:
+        """Tell a member what removing their own entry means, before they confirm."""
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            status, photo_round = await self.service.check_withdraw(
+                entry_id, interaction.user.id, utc_now()
+            )
+        except Exception:
+            logger.exception("Could not check photo entry %s", entry_id)
+            await interaction.followup.send(UNAVAILABLE_MESSAGE, ephemeral=True)
+            return
+        if status is WithdrawStatus.ALLOWED:
+            text = (
+                f"Remove your {photo_round['category'].upper()} entry?\n"
+                "• Your post is deleted, and that can't be undone.\n"
+                "• You can only do this **once** this week.\n"
+                "• After that you can enter **one more** post, before "
+                f"{timestamp(photo_round['submissions_close_at'])}. That one is final."
+            )
+        elif status is WithdrawStatus.ALREADY_WITHDRAWN:
+            text = "Your entry is already removed. Do you want to delete this post too?"
+        else:
+            await interaction.followup.send(_withdraw_problem(status), ephemeral=True)
+            return
+        await interaction.followup.send(
+            text,
+            view=WithdrawView(self, entry_id, interaction.message),
+            ephemeral=True,
+        )
+
+    async def withdraw_own_entry(
+        self, interaction: discord.Interaction, entry_id: int, message: discord.Message
+    ) -> Optional[str]:
+        """Remove a member's own entry and delete the post.
+
+        Returns what went wrong, or None if the post is gone.
+        """
+        try:
+            status = await self.service.withdraw_entry(
+                entry_id, interaction.user.id, utc_now()
+            )
+        except Exception:
+            logger.exception("Could not withdraw photo entry %s", entry_id)
+            return UNAVAILABLE_MESSAGE
+        if status not in (WithdrawStatus.ALLOWED, WithdrawStatus.ALREADY_WITHDRAWN):
+            return _withdraw_problem(status)
+        if await self._delete_post(interaction.channel.id, interaction.user.id):
+            return None
+        try:
+            await message.edit(
+                content=f"🗑️ Entry removed by {interaction.user.mention}.",
+                view=None,
+                allowed_mentions=NO_PINGS,
+            )
+        except discord.HTTPException:
+            logger.exception("Could not show that entry %s was removed", entry_id)
+        return "Your entry is removed, but I couldn't delete the post. Please ask staff."
 
     async def remove_entry(
         self, interaction: discord.Interaction, entry_id: int, message: discord.Message
@@ -750,7 +916,9 @@ class PotwLotwVotingCog(commands.Cog):
 
     # ==================== STAFF THREAD ====================
 
-    async def _get_staff_thread(self, photo_round: Dict[str, Any]) -> discord.Thread:
+    async def _get_staff_thread(
+        self, photo_round: Dict[str, Any], now: datetime
+    ) -> discord.Thread:
         """Find the round's staff thread, or create it."""
         if photo_round["staff_thread_id"]:
             try:
@@ -761,8 +929,10 @@ class PotwLotwVotingCog(commands.Cog):
                     photo_round["id"],
                 )
 
-        parent = await self._get_staff_channel(photo_round["category"])
-        name = thread_name(photo_round)
+        entry_count = await self._count_existing_entries(photo_round["id"], now)
+        needs_vote = entry_count > self.config.finalist_count
+        parent = await self._get_staff_channel(photo_round["category"], needs_vote)
+        name = staff_thread_name(photo_round, needs_vote)
         started_at = _aware(photo_round["staff_voting_started_at"])
         # Created before a crash, but not saved.
         thread = next(
@@ -792,10 +962,21 @@ class PotwLotwVotingCog(commands.Cog):
         await self.model.set_staff_thread(photo_round["id"], thread.id)
         return thread
 
+    async def _count_existing_entries(self, round_id: int, now: datetime) -> int:
+        """Remove entries whose post was deleted, and count the others."""
+        for entry in await self.service.get_staff_entries(round_id):
+            if await self._fetch_source(entry) is None:
+                await self.service.remove_entry(entry["id"], now)
+        return len(await self.service.get_staff_entries(round_id))
+
     async def _get_staff_channel(
-        self, category: str
+        self, category: str, needs_vote: bool = True
     ) -> discord.TextChannel | discord.ForumChannel:
-        channel_id = getattr(self.config, f"staff_{category}_channel_id")
+        channel_id = (
+            getattr(self.config, f"staff_{category}_channel_id")
+            if needs_vote
+            else self.config.staff_review_channel_id
+        )
         channel = self.bot.get_channel(channel_id)
         if channel is None:
             channel = await self.bot.fetch_channel(channel_id)
@@ -826,7 +1007,7 @@ class PotwLotwVotingCog(commands.Cog):
         manual = self.service.needs_manual_pick(photo_round)
         if self._synced.get(round_id) is manual:
             return photo_round
-        thread = await self._get_staff_thread(photo_round)
+        thread = await self._get_staff_thread(photo_round, now)
         button_ids, has_intro = await self._read_staff_thread(thread)
 
         if not has_intro:
@@ -892,36 +1073,43 @@ class PotwLotwVotingCog(commands.Cog):
         self, thread: discord.Thread, photo_round: Dict[str, Any], entry_count: int
     ) -> None:
         kind = photo_round["category"].upper()
-        text = (
-            f"{STAFF_INTRO} <@&{self.config.staff_ping_role_id}>\n"
-            f"Topic: **{photo_round['topic']}**\n"
-        )
         limit = self.config.finalist_count
+        # All staff are only needed to choose between the entries.
+        role_ids = (
+            (self.config.staff_ping_role_id,)
+            if entry_count > limit
+            else REVIEWER_ROLE_IDS
+        )
+        mentions = " ".join(f"<@&{role_id}>" for role_id in role_ids)
+        text = f"{STAFF_INTRO} {mentions}\nTopic: **{photo_round['topic']}**\n"
         if entry_count > limit:
             text += (
                 f"Please vote for {limit} of these {entry_count} {kind} entries. Choose "
                 f"only {limit}. Press an entry again to take your vote back.\n"
+                f"{self.config.minimum_staff_role}s and above can remove entries that "
+                "break the rules."
             )
         elif entry_count == 1:
-            text += f"This is the only {kind} entry, so it wins without any voting.\n"
+            text += (
+                f"This is the only {kind} entry, so it wins without any voting.\n"
+                "Please check it and press **Remove Entry** if it breaks the rules."
+            )
         else:
             text += (
                 f"{kind} entries: {entry_count}. The Top {limit} go to the public vote, "
                 "so all of them go through and no staff vote is needed.\n"
+                "Please check them and press **Remove Entry** on any that break the rules."
             )
-        text += (
-            f"{self.config.minimum_staff_role}s and above can remove entries that break "
-            "the rules."
-        )
         if photo_round["next_check_at"]:
             text += f" I'll check {timestamp(photo_round['next_check_at'], 'R')}."
-        await thread.send(text, allowed_mentions=self._staff_ping())
+        await thread.send(text, allowed_mentions=self._ping(role_ids))
 
-    def _staff_ping(self) -> discord.AllowedMentions:
+    @staticmethod
+    def _ping(role_ids: Sequence[int]) -> discord.AllowedMentions:
         return discord.AllowedMentions(
             everyone=False,
             users=False,
-            roles=[discord.Object(self.config.staff_ping_role_id)],
+            roles=[discord.Object(role_id) for role_id in role_ids],
         )
 
     async def _post_pick_request(self, thread: discord.Thread, round_id: int) -> None:
@@ -931,7 +1119,7 @@ class PotwLotwVotingCog(commands.Cog):
             f"{self.config.minimum_staff_role} or above needs to pick the finalists.\n"
             + self._describe_votes(entries),
             view=staff_view(StaffButton("pick", round_id)),
-            allowed_mentions=self._staff_ping(),
+            allowed_mentions=self._ping([self.config.staff_ping_role_id]),
         )
 
     @staticmethod
@@ -953,6 +1141,8 @@ class PotwLotwVotingCog(commands.Cog):
         await thread.send(text, allowed_mentions=NO_PINGS)
 
     async def _report_no_entries(self, photo_round: Dict[str, Any]) -> None:
+        """Tell staff. The schedule tells members, and retries that if it fails."""
+        self._unfinished.add(photo_round["category"])
         kind = photo_round["category"].upper()
         channel = (
             await get_channel(self.bot, photo_round["staff_thread_id"])
@@ -970,9 +1160,17 @@ class PotwLotwVotingCog(commands.Cog):
 
     # ==================== STAFF VOTING ====================
 
-    async def _require_staff(self, interaction: discord.Interaction) -> bool:
+    async def _require_staff(
+        self, interaction: discord.Interaction, refusal: Optional[str] = None
+    ) -> bool:
         return await require_staff(
-            interaction, self.staff_roles, self.config.minimum_staff_role
+            interaction, self.staff_roles, self.config.minimum_staff_role, refusal
+        )
+
+    @staticmethod
+    def _is_reviewer(member: discord.abc.User) -> bool:
+        return isinstance(member, discord.Member) and any(
+            role.id in REVIEWER_ROLE_IDS for role in member.roles
         )
 
     def _can_vote(self, member: discord.abc.User) -> bool:
@@ -1208,11 +1406,11 @@ class PotwLotwVotingCog(commands.Cog):
     # ==================== WINNER ====================
 
     async def _announce_winner(self, photo_round: Dict[str, Any]) -> None:
-        """Announce the winner, then mark the round as finished.
+        """Announce the winner or that nobody entered, then mark the round as finished.
 
         The mark is made last, so without it there is still something to do after a
-        restart. It is the disabled buttons, or the saved message if there was only one
-        entry and so no public voting.
+        restart. It is the disabled buttons, or the saved message if there was at most
+        one entry and so no public voting.
         """
         results = await self.service.get_results(photo_round)
         channel = await get_channel(
@@ -1227,6 +1425,8 @@ class PotwLotwVotingCog(commands.Cog):
                 await self.model.set_public_message(
                     photo_round["id"], channel.id, message_id
                 )
+            elif not results.finalists:
+                await self._announce_no_entries(channel, photo_round)
             return
 
         messages = await self._read_vote_messages(
@@ -1257,6 +1457,35 @@ class PotwLotwVotingCog(commands.Cog):
                 )
             )
 
+    async def _announce_no_entries(
+        self, channel: discord.abc.Messageable, photo_round: Dict[str, Any]
+    ) -> None:
+        """Tell members that nobody entered, unless that is old news or not true."""
+        next_topic = self.service.next_topic_at(photo_round)
+        if utc_now() >= _aware(next_topic) or await self.model.has_removed_entry(
+            photo_round["id"]
+        ):
+            return
+        category = photo_round["category"]
+        intro = NO_ENTRIES_INTRO.format(kind=category.upper())
+        message_id = await self._find_closing_post(channel, photo_round, intro)
+        if message_id is None:
+            role = channel.guild.get_role(
+                getattr(self.config, f"winner_{category}_role_id")
+            )
+            lines = [intro, NO_ENTRIES_JOKES[category]]
+            if role and role.members:
+                lines.append(NO_ENTRIES_CROWN[category].format(role=role.mention))
+            lines.append(
+                f"New topic will be announced {timestamp(next_topic, 'R')}. "
+                f"{NO_ENTRIES_OUTRO[category]}"
+            )
+            message = await channel.send(
+                "\n\n".join(lines), allowed_mentions=NO_PINGS
+            )
+            message_id = message.id
+        await self.model.set_public_message(photo_round["id"], channel.id, message_id)
+
     async def _post_winner(
         self,
         channel: discord.abc.Messageable,
@@ -1268,7 +1497,9 @@ class PotwLotwVotingCog(commands.Cog):
         winner_id = int(results.winner["discord_id"])
         role_id = getattr(self.config, f"winner_{category}_role_id")
         role = channel.guild.get_role(role_id)
-        message_id = await self._find_winner_post(channel, results.round)
+        message_id = await self._find_closing_post(
+            channel, results.round, WINNER_INTRO
+        )
         if message_id is None:
             message = await channel.send(
                 self._winner_text(results, winning_message, role),
@@ -1344,10 +1575,13 @@ class PotwLotwVotingCog(commands.Cog):
             except discord.HTTPException:
                 logger.exception("Could not take %s from %s", role.name, member.id)
 
-    async def _find_winner_post(
-        self, channel: discord.abc.Messageable, photo_round: Dict[str, Any]
+    async def _find_closing_post(
+        self,
+        channel: discord.abc.Messageable,
+        photo_round: Dict[str, Any],
+        intro: str,
     ) -> Optional[int]:
-        """Find a winner post from before a restart."""
+        """Find the round's last post, which starts with `intro`, after a restart."""
         closed_at = _aware(photo_round["closed_at"])
         async for message in channel.history(
             limit=PUBLIC_HISTORY_LIMIT,
@@ -1356,7 +1590,7 @@ class PotwLotwVotingCog(commands.Cog):
         ):
             if (
                 message.author.id == self.bot.user.id
-                and message.content.startswith(WINNER_INTRO)
+                and message.content.startswith(intro)
                 and photo_round["category"].upper() in message.content
             ):
                 return message.id

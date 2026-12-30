@@ -8,6 +8,7 @@ from discord.ext import commands, tasks
 from services.events.activity_service import (
     ActivityTimeoutButton,
     CoordinatorActivityService,
+    ReasonButton,
 )
 from services.events.parser import utc_now
 
@@ -24,7 +25,7 @@ class EventCoordinatorActivityCog(commands.Cog):
         )
         self._startup_lock = asyncio.Lock()
         self._startup_complete = False
-        bot.add_dynamic_items(ActivityTimeoutButton)
+        bot.add_dynamic_items(ActivityTimeoutButton, ReasonButton)
         self.weekly_check.start()
         self.recovery_worker.start()
 
@@ -69,6 +70,7 @@ class EventCoordinatorActivityCog(commands.Cog):
                 await self.service.run_due_weekly_check()
             await self.service.deliver_pending_dms()
             await self.service.process_pending_notifications()
+            await self.service.remind_idle_coordinators()
         except Exception:
             logger.exception(
                 "The Coordinator activity-check recovery worker failed."

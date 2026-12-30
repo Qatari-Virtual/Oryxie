@@ -48,6 +48,7 @@ from services.pirep_filing_service import PirepFilingService
 from services.fleet_service import FleetService
 from services.boarding_pass_service import BoardingPassService
 from services.christmas_service import ChristmasService
+from services.christmas_wrapped_service import ChristmasWrappedService
 from services.events.event_service import EventsService
 from services.riddle_service import RiddleConfig, RiddleService
 from services.photo_topics_service import PhotoTopicsService
@@ -110,6 +111,7 @@ class MyBot(commands.Bot):
         self.fleet_service: FleetService = None
         self.boarding_pass_service: BoardingPassService = None
         self.christmas_service: ChristmasService = None
+        self.christmas_wrapped_service: ChristmasWrappedService = None
         self.riddle_service: RiddleService = None
         self.potw_lotw_service: PotwLotwService = None
         self.photo_topics_service: PhotoTopicsService = None
@@ -162,6 +164,7 @@ class MyBot(commands.Bot):
         self.fleet_service = FleetService(self)
         self.boarding_pass_service = BoardingPassService()
         self.christmas_service = ChristmasService(self)
+        self.christmas_wrapped_service = ChristmasWrappedService(self)
         try:
             self.riddle_service = RiddleService(self.riddles_model, RiddleConfig.load())
         except Exception as e:
@@ -283,7 +286,6 @@ class MyBot(commands.Bot):
             # [DISABLED-V3-LIMIT] "cogs.pilot_reengagement_cog",
             "cogs.takeoff_window_monitor",
             "cogs.api_access_reminder",
-            "cogs.potw_lotw_message",
             "cogs.potw_lotw_voting",
             "cogs.potw_lotw_topics",
             "cogs.riddles_cog",
@@ -291,6 +293,7 @@ class MyBot(commands.Bot):
             "cogs.activity_check",
             "cogs.checkride_tracker",
             "cogs.christmas_operations",
+            "cogs.christmas_wrapped",
             "cogs.special_events",
             "cogs.shop_cog",
             "cogs.gift_box",
@@ -298,6 +301,10 @@ class MyBot(commands.Bot):
             "cogs.event_activity_checks",
             "cogs.event_claims",
             "cogs.event_management",
+            "cogs.event_hosts",
+            "cogs.event_extra_requests",
+            "cogs.event_schedule_announcement",
+            "cogs.event_announcement_poster",
             "cogs.featured_routes",
             "cogs.oryxgate_test_cog",
             "cogs.talk_cog",

@@ -30,7 +30,7 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
 ### `remove_assignment_cog.py` (`RemoveAssignmentCog`)
 - **Primary Responsibility**: Cancellation and release of active flight assignments by pilots or staff.
 - **Commands**:
-  - `/remove-assignment`: Unassigns the pilot from their current reservation and returns the airframe to the open pool.
+  - `/remove-assignment`: Unassigns the pilot from their current reservation and returns the airframe to the open pool. The public confirmation goes to the booking channel, through `cogs/assignment_log.py`.
 - **Dependencies**: `FleetService`, `RoutesModel`.
 
 ### `flight_generator_pdf.py` (`FlightGeneratorPDF`)
@@ -196,22 +196,44 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
   - `/event-flight`: Event briefing, slot booking, and route distribution.
 - **Dependencies**: `EventTransactionModel`, `RoutesModel`.
 
-### `potw_lotw_message.py` (`PotwLotwMessageCog`)
-- **Primary Responsibility**: Posts the weekly Landing of the Week (LOTW) or Picture of the Week (POTW) announcement.
+### `event_schedule_announcement.py` (`EventScheduleAnnouncementCog`)
+- **Primary Responsibility**: Lets the lead of a claimed event write its announcement and schedule it for 24 hours before departure.
 - **Commands**:
-  - `/potw-lotw-message`: Manager and Executive roles choose the announcement type, enter a topic, and optionally override the destination channel.
-- **Boundaries**: Defaults to the public channel of the chosen category, offers the weeks of the current month (plus next month's first week in the last 7 days), previews the announcement with its image, and posts only after confirmation. The post also starts the weekly round used by `PotwLotwVotingCog`.
+  - `/schedule-event-announcement`: Shows a dropdown if the lead has several events, then a form for the text and an optional image, a private preview with a member list for each unclear @name, and a public confirmation that pings only the lead. For a saved announcement it offers Edit and Cancel.
+- **Boundaries**: Only a member with an active claim can schedule, edit or cancel. The posting time always follows the departure time of the claim. The hosts of an event share one announcement, which stays as long as one of them leads the event. If someone else takes over completely, they write their own.
+- **Dependencies**: `ScheduledAnnouncementService`, `EventsModel`, `assets/live_dispatch_center_config.json` (`events`).
+
+### `event_hosts.py` (`EventHostsCog`)
+- **Primary Responsibility**: Lets the CMO choose how many people can host an event of the published week.
+- **Commands**: `/set-event-hosts` (CMO only): choose an event, then 1 to 5 hosts. It can't go below the number of people who already claimed the event.
+- **Messages**: If the change opens a spot, one message without a ping goes to the weekly event thread.
+- **Dependencies**: `EventsService`, `EventsModel`, `EventHosts`.
+
+### `event_extra_requests.py` (`EventExtraRequestsCog`)
+- **Primary Responsibility**: Lets Event Coordinators and Event Leaders ask the CMO to lead one more event than the 2 a week that everyone can claim.
+- **Triggers**: The **Ask the CMO** button that `/claim_event` shows after a refused claim, and a loop every minute.
+- **Buttons**: **Approve** and **Deny** (CMO only), **Cancel request** (only the person who asked). They keep working after a restart.
+- **Behavior**: The request and its answer are posted in the weekly event thread. The claim and the approval are saved together, so one approval gives one event. The loop finishes what a crash stopped and closes requests that can't be approved anymore.
+- **Dependencies**: `ExtraEventService`, `EventsService`, `EventsModel`.
+
+### `event_announcement_poster.py` (`EventAnnouncementPosterCog`)
+- **Primary Responsibility**: Creates the Discord event as soon as an announcement is saved with `/schedule-event-announcement`, and posts the announcement 24 hours before departure with a link to that event. Both are always made in the main server.
+- **Background Task**: Checks every minute what is due. Each step is saved, and the bot looks for what it already made, so a crash doesn't cause a second post or event. A failed announcement is tried again every 15 minutes until departure.
+- **Changes**: Edits also update the Discord event. If the departure moves, the posting time and the Discord event move along and the lead is told in the weekly thread. If the lead cancels, or the event leaves the sheet for 15 minutes, an unposted announcement and its Discord event are cancelled. After posting, the post and event stay, and the Event Coordinator and CMO are told in the staff channel.
+- **Permissions**: Needs View Channel, Send Messages, Read Message History and Mention @everyone in the events channel, and Create Events in the server.
+- **Dependencies**: `ScheduledAnnouncementService`, `EventsModel`, `EventsConfig`, `FlightData`, `assets/live_dispatch_center_config.json` (`events`).
 
 ### `potw_lotw_voting.py` (`PotwLotwVotingCog`)
-- **Primary Responsibility**: Collects POTW/LOTW entries from the submissions forum, runs staff voting for the Top 3, then runs public voting and announces the winner. `PotwLotwTopicsCog` or `/potw-lotw-message` starts each weekly round.
-- **Buttons**: Members choose POTW or LOTW on their own forum post. If they already have an entry in that category, they can delete the earlier post and enter this one instead, or delete this one. Staff vote for up to 3 entries in a thread. Manager and above can remove an entry, and pick the finalists if there is still a tie after 2 hours. In the public channel, each member has one vote per category and can move it or take it back. A single entry wins without voting.
+- **Primary Responsibility**: Collects POTW/LOTW entries from the submissions forum, runs staff voting for the Top 3, then runs public voting and announces the winner. `PotwLotwTopicsCog` starts each weekly round.
+- **Buttons**: Members choose POTW or LOTW on their own forum post. If they already have an entry in that category, they can delete the earlier post and enter this one instead, or delete this one. They can also remove their own entry, which deletes the post. Together this is possible once per competition per week. With more than 3 entries, the staff role is pinged and staff vote for up to 3 of them in a thread in the staff channel of the category. With 3 or fewer, no vote is needed, so the thread goes to the review channel and pings only the CMO and Marketing Manager. Both of them, and Manager and above, can remove an entry. Manager and above also pick the finalists if there is still a tie after 2 hours. In the public channel, each member has one vote per category and can move it or take it back. A single entry wins without voting.
+- **No Entries**: If nobody entered, the bot tells staff, and posts a short message without pings in the public channel. Members aren't told if entries were removed.
 - **Winner**: The post gives the x3 code and the time of the next topic. The bot moves the Champion Spotter (POTW) or Smooth Operator (LOTW) role from the previous holders to the winner. It also adds 5 hours to the winner's transfer hours (`pilots.transhours`). If the winner isn't linked to exactly one active pilot, it sends them a DM to open a ticket for the CMO, and asks staff in the thread to add them by hand.
 - **Background Task**: Checks every minute what is due, based on the saved rounds. Every 30 minutes, and at startup, it looks for forum posts it missed.
-- **Permissions**: Needs View Channel, Send Messages in Threads, Attach Files and Read Message History in the submissions forum and both staff channels, plus Manage Threads in the submissions forum to delete posts for members, and Send Messages, Create Public Threads and permission to mention the staff role in the staff channels. In both public channels it needs View Channel, Send Messages, Attach Files, Read Message History and permission to mention the Entertainment role. It needs Manage Roles, with its own role above both winner roles.
+- **Permissions**: Needs View Channel, Send Messages in Threads, Attach Files and Read Message History in the submissions forum, both staff channels and the review channel, plus Manage Threads in the submissions forum to delete posts for members, and Send Messages, Create Public Threads and permission to mention the staff role in the staff channels, and the CMO and Marketing Manager roles in the review channel. In both public channels it needs View Channel, Send Messages, Attach Files, Read Message History and permission to mention the Entertainment role. It needs Manage Roles, with its own role above both winner roles.
 - **Dependencies**: `PotwLotwService`, `PotwLotwModel`, `services/staff_roles.py`, `assets/live_dispatch_center_config.json` (`potw_lotw`).
 
 ### `potw_lotw_topics.py` (`PotwLotwTopicsCog`)
-- **Primary Responsibility**: Announces POTW and LOTW every Monday at 1200Z with the topics staff plan in a Google Sheet. Uses the same announcement and weekly round as `/potw-lotw-message`.
+- **Primary Responsibility**: Announces POTW and LOTW every Monday at 1200Z with the topics staff plan in a Google Sheet. The text and images are in `cogs/potw_lotw_message.py`. There is no command to announce by hand.
 - **Sheet**: One tab per month, named like `March 2027`. A heading row has `Week starting`, `POTW topic`, `LOTW topic` and `Announced`, followed by a row for each Monday. A week belongs to the month of its Monday. The bot ticks `Announced`, but the saved rounds decide what was already announced.
 - **Background Task**: On Sunday at 1200Z it pings the CMO and Marketing Manager in the topic reminder channel if a topic is missing, and once more on Monday if it is still missing. A topic added late is still announced until Thursday 1200Z. If an error lasts 30 minutes, it reports that in the same channel and keeps retrying.
 - **Permissions**: The bot's Google service account must be an Editor of the sheet. In both public channels it needs View Channel, Send Messages, Attach Files, Read Message History and permission to mention the Entertainment role. In the reminder channel it needs View Channel, Send Messages, Read Message History and permission to mention both roles.
@@ -253,7 +275,7 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
   - `/riddle-purchases`: Manager and above see purchases waiting for delivery.
 - **Stock**: `shop_weekly_stock` limits how many of an item all members together can buy. Every newly posted riddle restocks the shop, and refunded items go back in stock. The stock is counted from the saved purchases.
 - **Background Task**: Checks every minute whether the stock changed, and edits the one shop message.
-- **Delivery**: The role is given automatically. Other items are posted to the staff log, where Manager and above mark them delivered, or cancel and refund them.
+- **Delivery**: The role is given automatically. Other items are posted to the staff log, where Manager and above mark them delivered, or cancel and refund them. The buyer gets a direct message about it.
 - **Permissions**: Needs View Channel, Send Messages, Embed Links and Read Message History in the shop channel, and Manage Roles with the bot's role above Riddle Solver.
 - **Dependencies**: `RiddleService`, `RiddlesModel`, `PilotsModel`, `services/staff_roles.py`, `assets/live_dispatch_center_config.json` (`riddles`).
 

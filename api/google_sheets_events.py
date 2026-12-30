@@ -2,7 +2,7 @@ import asyncio
 import logging
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Sequence, Union
+from typing import Collection, Dict, List, Sequence, Union
 from urllib.parse import quote
 
 import aiohttp
@@ -15,6 +15,7 @@ from services.events.parser import (
     _find_columns,
     _parse_event_date,
     format_missing_months,
+    names_only_leads,
     parse_tab_month,
     required_months,
 )
@@ -100,7 +101,12 @@ class GoogleSheetsEventsClient:
         column_map: dict[str, int],
         event_name: str,
         event_date: date,
+        known_leads: Collection[str] = (),
     ) -> bool:
+        """Change the lead and time of an event, if nobody else changed them.
+
+        With ``known_leads``, a lead cell that lists only those names is also accepted.
+        """
         if not self.spreadsheet_id:
             raise RuntimeError("EVENTS_GOOGLE_SHEET_ID is not configured.")
         if not self.credentials_file:
@@ -170,7 +176,12 @@ class GoogleSheetsEventsClient:
             if current_value == value:
                 continue
             accepted_values = expected_values[field]
-            if current_value not in accepted_values:
+            is_known_lead = (
+                field == "lead"
+                and bool(known_leads)
+                and names_only_leads(current_value, known_leads)
+            )
+            if current_value not in accepted_values and not is_known_lead:
                 raise GoogleSheetsSyncConflictError(
                     f"Google Sheets {field} cell for {row_reference!r} changed "
                     "since the saved event snapshot; no cells were changed."

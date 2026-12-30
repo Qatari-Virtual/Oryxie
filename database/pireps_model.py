@@ -1,4 +1,3 @@
-import discord
 from database.manager import DatabaseManager
 
 class PirepsModel:
@@ -803,6 +802,28 @@ class PirepsModel:
         """
         args = (departure, arrival, days)
         return await self.db.fetch_all(query, args)
+
+    async def get_pireps_by_flightnum(self, flight_num: str) -> list[dict]:
+        """Fetch existing PIREPs matching an exact flight number (for idempotency checks)."""
+        query = """
+            SELECT
+                p.id AS pirep_id,
+                p.pilotid,
+                p.flightnum,
+                p.departure,
+                p.arrival,
+                p.flighttime,
+                p.aircraftid,
+                p.multi,
+                p.status,
+                p.date,
+                pi.callsign
+            FROM pireps p
+            LEFT JOIN pilots pi ON p.pilotid = pi.id
+            WHERE LOWER(TRIM(p.flightnum)) = LOWER(TRIM(%s))
+            ORDER BY p.id ASC
+        """
+        return await self.db.fetch_all(query, (str(flight_num or "").strip(),)) or []
 
 '''
 === DATABASE STRUCTURE: pireps ===

@@ -1,27 +1,30 @@
 import logging
 import re
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Dict, Iterable, Optional
+from typing import Dict, Iterable, List, Optional
 
 import discord
 
-from services.events.formatting import clean_claimant_name
-from services.events.parser import monday_of_week, utc_now, week_identifier
+from services.events.formatting import clean_claimant_name, lead_name
+from services.events.activity_messages import (
+    REPLY_RECEIVED,
+    REPLY_TOO_LATE,
+    CoordinatorWeek,
+    build_check_embed,
+    build_reminder_embed,
+    build_report_embed,
+    count_streak,
+    report_marker,
+)
+from services.events.parser import (
+    is_event_past,
+    monday_of_week,
+    utc_now,
+    week_identifier,
+    week_start_of,
+)
 
 logger = logging.getLogger(__name__)
-
-ACTIVITY_CHECK_DM = """Hello!
-
-Our weekly Event Coordinator activity check shows that you did not host or claim an event during the previous week.
-
-As an Event Coordinator, you are required to host at least **1 event per week**, with a maximum of **2 events per week**.
-
-If there was a reason you couldn't meet this requirement, please explain below.
-
-**Reply to this message with your reason.**
-
-Thank you,
-Qatari Virtual Events Team"""
 
 ACTIVITY_WARNING_DM = """Hello,
 
@@ -33,6 +36,11 @@ Thank you,
 {cmo_signoff}"""
 
 _SEVEN_DAYS = timedelta(days=7)
+_MONDAY, _THURSDAY = 0, 3
+# Both the Monday check and the Thursday reminder start at this time, in UTC.
+_START_TIME = time(11, 0)
+MAX_REASON_LENGTH = 1000
+_DM_HISTORY_LIMIT = 20
 
 
 class ActivityTimeoutButton(
@@ -94,6 +102,62 @@ class ActivityTimeoutActionView(discord.ui.View):
         self.add_item(warn_btn)
 
 
+class ReasonButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"activity_reason:(?P<check_id>\d+)",
+):
+    """Its ID contains the check, so it keeps working after a restart."""
+
+    def __init__(self, check_id: int):
+        super().__init__(
+            discord.ui.Button(
+                label="Send My Reason",
+                emoji="💬",
+                style=discord.ButtonStyle.primary,
+                custom_id=f"activity_reason:{check_id}",
+            )
+        )
+        self.check_id = check_id
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: re.Match[str],
+    ) -> "ReasonButton":
+        return cls(int(match["check_id"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        cog = interaction.client.get_cog("EventCoordinatorActivityCog")
+        if cog is None:
+            await interaction.response.send_message(
+                "This isn't available right now. Please try again later.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_modal(ReasonModal(cog.service, self.check_id))
+
+
+class ReasonModal(discord.ui.Modal, title="Weekly Event Check"):
+    reason = discord.ui.TextInput(
+        label="Why couldn't you host an event?",
+        style=discord.TextStyle.paragraph,
+        placeholder="For example: exams, holiday, or no event fit my schedule",
+        max_length=MAX_REASON_LENGTH,
+    )
+
+    def __init__(self, service: "CoordinatorActivityService", check_id: int):
+        super().__init__()
+        self.service = service
+        self.check_id = check_id
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await self.service.handle_reason_form(
+            interaction, self.check_id, self.reason.value
+        )
+
+
 def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
@@ -107,8 +171,16 @@ def _as_date(value) -> date:
 
 
 def _event_had_claim_opportunity(
-    event: Dict, claims: Iterable[Dict], published_at: datetime, week_start: date
+    event: Dict,
+    claims: Iterable[Dict],
+    published_at: datetime,
+    week_start: date,
+    host_limit: Optional[Dict] = None,
 ) -> bool:
+    """Whether the event had a free host spot at any moment of its week.
+
+    `host_limit` is what the CMO chose for the event. Before that, it had one spot.
+    """
     event_date = _as_date(event["event_date"])
     if not week_start <= event_date <= week_start + timedelta(days=6):
         return False
@@ -123,38 +195,84 @@ def _event_had_claim_opportunity(
     if start >= end:
         return False
 
-    history = []
-    for claim in claims:
-        claimed_at = claim.get("claimed_at")
-        cancelled_at = claim.get("cancelled_at")
-        if claimed_at is not None:
-            history.append(
-                (_as_utc(claimed_at), int(claim.get("id") or 0), 0, "claimed")
-            )
-        if cancelled_at is not None:
-            history.append(
-                (_as_utc(cancelled_at), int(claim.get("id") or 0), 1, "cancelled")
-            )
-    history.sort()
+    claimed_times = [
+        (
+            _as_utc(claim["claimed_at"]),
+            _as_utc(claim["cancelled_at"]) if claim.get("cancelled_at") else end,
+        )
+        for claim in claims
+        if claim.get("claimed_at")
+    ]
+    changes = {moment for times in claimed_times for moment in times}
+    limit_set_at = None
+    if host_limit:
+        limit_set_at = datetime.fromisoformat(host_limit["set_at"])
+        changes.add(limit_set_at)
+    # The number of hosts only changes at these moments, so checking them is enough.
+    for moment in {start, *(change for change in changes if start < change < end)}:
+        hosts = sum(claimed <= moment < ended for claimed, ended in claimed_times)
+        has_new_limit = limit_set_at is not None and moment >= limit_set_at
+        if hosts < (host_limit["hosts"] if has_new_limit else 1):
+            return True
+    return False
 
-    available = True
-    available_since = start
-    for event_time, _, _, action in history:
-        if event_time <= start:
-            available = action == "cancelled"
-            available_since = start
-            continue
-        if event_time >= end:
-            break
-        if action == "claimed":
-            if available and event_time > available_since:
-                return True
-            available = False
-        else:
-            if not available:
-                available = True
-                available_since = event_time
-    return available and end > available_since
+
+def _is_listed_as_lead(event: Dict, member) -> bool:
+    """Whether the sheet lists them as lead, also if someone else typed it there."""
+    names = {f"<@{member.id}>"}
+    for attribute in ("display_name", "global_name", "name"):
+        name = lead_name(getattr(member, attribute, None))
+        if name:
+            names.add(name.casefold())
+    return any(
+        lead.strip().casefold() in names
+        for lead in (event.get("event_lead") or "").split(",")
+    )
+
+
+def _led_event_ids(week: Dict, member) -> set[str]:
+    """Events of the week that they claimed, or lead according to the sheet."""
+    return {
+        str(claim["event_id"])
+        for claim in week["claims"]
+        if str(claim["claimed_by"]) == str(member.id) and _is_active_claim(claim)
+    } | {
+        str(event["event_id"])
+        for event in week["events"]
+        if _is_listed_as_lead(event, member)
+    }
+
+
+def _is_active_claim(claim: Dict) -> bool:
+    return claim["claim_status"] == "claimed" and bool(claim["active_claim"])
+
+
+def _has_host(week: Dict, event: Dict) -> bool:
+    return bool(event.get("event_lead")) or any(
+        str(claim["event_id"]) == str(event["event_id"]) and _is_active_claim(claim)
+        for claim in week["claims"]
+    )
+
+
+def _open_events(week: Dict, now: datetime) -> List[Dict]:
+    """Upcoming events of the week with a free host spot."""
+    if not week["publication"]:
+        return []
+    open_events = []
+    for event in week["events"]:
+        host_count = sum(
+            str(claim["event_id"]) == str(event["event_id"])
+            and _is_active_claim(claim)
+            for claim in week["claims"]
+        )
+        limit = week["host_limits"].get(str(event["event_id"]), {"hosts": 1})
+        # Without a claim, someone can still be listed as lead in the sheet.
+        host_count = max(host_count, int(_has_host(week, event)))
+        if host_count < limit["hosts"] and not is_event_past(
+            _as_date(event["event_date"]), event["event_time"] or "", now
+        ):
+            open_events.append(event)
+    return open_events
 
 
 class CoordinatorActivityService:
@@ -163,6 +281,9 @@ class CoordinatorActivityService:
         self.model = model
         self.config = config
         self._notification_backoff: dict[tuple[int, str], tuple[int, datetime]] = {}
+        # The last week that was checked, so the check doesn't run again all Monday.
+        self._checked_week_id: Optional[str] = None
+        self._reminded_week_id: Optional[str] = None
 
     def _notification_backoff_ready(
         self, check_id: int, kind: str, now: datetime
@@ -248,10 +369,7 @@ class CoordinatorActivityService:
                 guild.id,
             )
             return []
-        excluded_role_ids = {
-            self.config.executive_role_id,
-            self.config.manager_role_id,
-        } - {0}
+        excluded_role_ids = self.config.manager_role_ids
         return [
             member
             for member in coordinator_role.members
@@ -273,12 +391,18 @@ class CoordinatorActivityService:
     ) -> Dict:
         now = _as_utc(now or utc_now())
         if respect_monday_window and (
-            now.weekday() != 0 or now.time() < time(11, 0)
+            now.weekday() != _MONDAY or now.time() < _START_TIME
         ):
             return {"status": "before_window"}
         current_monday = monday_of_week(now.date())
         week_start = current_monday - timedelta(days=7)
         week_id = week_identifier(week_start)
+        if respect_monday_window and week_id == self._checked_week_id:
+            return {"status": "already_checked", "week_id": week_id}
+        if respect_monday_window and not self._notification_backoff_ready(
+            0, "report", now
+        ):
+            return {"status": "waiting", "week_id": week_id}
 
         if not self._configuration_ready():
             return {"status": "not_configured", "week_id": week_id}
@@ -291,8 +415,7 @@ class CoordinatorActivityService:
             )
             return {"status": "no_publication", "week_id": week_id}
 
-        events = history.get("events") or []
-        claims = history.get("claims") or []
+        events, claims = history["events"], history["claims"]
         published_at = _as_utc(publication["published_at"])
         claims_by_event: Dict[str, list[Dict]] = {}
         for claim in claims:
@@ -309,34 +432,31 @@ class CoordinatorActivityService:
             )
             return {"status": "no_coordinators", "week_id": week_id}
 
+        had_opportunity = any(
+            _event_had_claim_opportunity(
+                event,
+                claims_by_event.get(str(event["event_id"]), ()),
+                published_at,
+                week_start,
+                history["host_limits"].get(str(event["event_id"])),
+            )
+            for event in events
+        )
         queued_count = 0
         created_count = 0
+        hosted_counts: Dict[int, int] = {}
         for coordinator in coordinators:
-            coordinator_claims = [
-                claim
-                for claim in claims
-                if str(claim.get("claimed_by")) == str(coordinator.id)
-                and claim.get("claim_status") == "claimed"
-                and claim.get("active_claim") == 1
-            ]
-            had_opportunity = any(
-                _event_had_claim_opportunity(
-                    event,
-                    claims_by_event.get(str(event["event_id"]), ()),
-                    published_at,
-                    week_start,
-                )
-                for event in events
-            )
+            hosted = len(_led_event_ids(history, coordinator))
+            hosted_counts[coordinator.id] = hosted
             created = await self.model.create_activity_check(
                 coordinator.id,
                 week_id,
                 had_opportunity=had_opportunity,
-                active_claim_count=len(coordinator_claims),
+                active_claim_count=hosted,
             )
             if created:
                 created_count += 1
-                if had_opportunity and len(coordinator_claims) == 0:
+                if had_opportunity and not hosted:
                     queued_count += 1
 
         if created_count:
@@ -348,6 +468,17 @@ class CoordinatorActivityService:
                 queued_count,
             )
 
+        try:
+            await self._post_weekly_report(
+                week_id, week_start, history, hosted_counts, had_opportunity
+            )
+        except Exception:
+            self._record_notification_failure(0, "report", now)
+            logger.exception("Could not post the activity report of %s yet.", week_id)
+        else:
+            self._clear_notification_backoff(0, "report")
+            self._checked_week_id = week_id
+
         await self.deliver_pending_dms()
         await self.process_pending_notifications(now=now)
         return {
@@ -357,6 +488,108 @@ class CoordinatorActivityService:
             "created": created_count,
             "queued_dms": queued_count,
         }
+
+    async def _post_weekly_report(
+        self,
+        week_id: str,
+        week_start: date,
+        week: Dict,
+        hosted_counts: Dict[int, int],
+        had_opportunity: bool,
+    ) -> None:
+        """Post the overview of the week in the staff channel, once."""
+        channel = await self._staff_channel()
+        if await self._find_existing_staff_notification(
+            channel, report_marker(week_id)
+        ):
+            return
+        earlier_weeks: Dict[int, List[Dict]] = {}
+        for check in await self.model.earlier_activity_checks(week_id):
+            earlier_weeks.setdefault(int(check["coordinator_id"]), []).append(check)
+        rows = [
+            CoordinatorWeek(
+                member_id,
+                hosted,
+                had_opportunity,
+                count_streak(hosted, earlier_weeks.get(member_id, ())),
+            )
+            for member_id, hosted in hosted_counts.items()
+        ]
+        await channel.send(
+            embed=build_report_embed(
+                week_id,
+                week_start,
+                rows,
+                len(week["events"]),
+                [event for event in week["events"] if not _has_host(week, event)],
+            ),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def remind_idle_coordinators(self, now: Optional[datetime] = None) -> int:
+        """On Thursday, tell Coordinators without an event what is still free.
+
+        Returns how many of them got the message. Everyone gets it at most once a week.
+        """
+        now = _as_utc(now or utc_now())
+        week_start = monday_of_week(now.date())
+        week_id = week_identifier(week_start)
+        if (
+            now.weekday() != _THURSDAY
+            or now.time() < _START_TIME
+            or week_id == self._reminded_week_id
+            or not self._configuration_ready()
+        ):
+            return 0
+        week = await self.model.activity_check_week_data(week_id)
+        coordinators = self._coordinators()
+        if not week["publication"] or not coordinators:
+            return 0
+        open_events = _open_events(week, now)
+        reminded_count = 0
+        for coordinator in coordinators if open_events else ():
+            if _led_event_ids(week, coordinator):
+                continue
+            # Saved before sending, so a crash never causes a second message.
+            if not await self.model.save_coordinator_reminder(
+                week_id, week_start, coordinator.id
+            ):
+                continue
+            try:
+                await coordinator.send(
+                    embed=build_reminder_embed(self._name(coordinator), open_events)
+                )
+                reminded_count += 1
+            except discord.HTTPException as error:
+                logger.warning(
+                    "Could not remind Coordinator %s of the free events: %s",
+                    coordinator.id,
+                    error,
+                )
+        self._reminded_week_id = week_id
+        logger.info(
+            "Reminded %s Coordinator(s) of %s free event(s) in %s.",
+            reminded_count,
+            len(open_events),
+            week_id,
+        )
+        return reminded_count
+
+    @staticmethod
+    def _name(user) -> Optional[str]:
+        return clean_claimant_name(getattr(user, "display_name", None))
+
+    async def _events_to_offer(self) -> List[Dict]:
+        """Free events of this week. A problem with them doesn't stop the check."""
+        now = _as_utc(utc_now())
+        try:
+            week_id = week_identifier(monday_of_week(now.date()))
+            return _open_events(
+                await self.model.activity_check_week_data(week_id), now
+            )
+        except Exception:
+            logger.exception("Could not list the free events for the activity check.")
+            return []
 
     def _configuration_ready(self) -> bool:
         missing = [
@@ -377,7 +610,12 @@ class CoordinatorActivityService:
         return True
 
     async def deliver_pending_dms(self) -> None:
-        for check in await self.model.pending_activity_dms():
+        checks = await self.model.pending_activity_dms()
+        if not checks:
+            return
+        open_events = await self._events_to_offer()
+        guild = self._guild()
+        for check in checks:
             check_id = check["id"]
             if not await self.model.try_start_activity_dm(check_id):
                 continue
@@ -385,7 +623,17 @@ class CoordinatorActivityService:
                 user = self.bot.get_user(int(check["coordinator_id"]))
                 if user is None:
                     user = await self.bot.fetch_user(int(check["coordinator_id"]))
-                message = await user.send(ACTIVITY_CHECK_DM)
+                member = guild.get_member(user.id) if guild else None
+                view = discord.ui.View(timeout=None)
+                view.add_item(ReasonButton(check_id))
+                message = await user.send(
+                    embed=build_check_embed(
+                        self._name(member or user),
+                        week_start_of(check["week_id"]),
+                        open_events,
+                    ),
+                    view=view,
+                )
             except Exception as exc:
                 await self.model.mark_activity_dm_failed(check_id, str(exc))
                 logger.exception(
@@ -413,14 +661,6 @@ class CoordinatorActivityService:
                     getattr(message, "id", "unknown"),
                 )
                 continue
-            await self._log_dm_status_embed(
-                check,
-                title="Event Coordinator Activity Check — DM Sent",
-                color=discord.Color.green(),
-                status="DM sent successfully",
-                sent_at=sent_at,
-                footer=f"Activity check ID: {check_id} — DM sent",
-            )
 
     async def _log_dm_status_embed(
         self,
@@ -430,7 +670,6 @@ class CoordinatorActivityService:
         color: discord.Color,
         status: str,
         footer: str,
-        sent_at: Optional[datetime] = None,
         detail: Optional[str] = None,
     ) -> None:
         try:
@@ -441,12 +680,6 @@ class CoordinatorActivityService:
                 value=f"<@{check['coordinator_id']}>",
                 inline=False,
             )
-            if sent_at is not None:
-                embed.add_field(
-                    name="At",
-                    value=f"<t:{int(sent_at.timestamp())}:F>",
-                    inline=False,
-                )
             embed.add_field(name="Status", value=status, inline=False)
             if detail:
                 embed.add_field(
@@ -594,29 +827,101 @@ class CoordinatorActivityService:
             )
 
     async def handle_dm_reply(self, message) -> bool:
+        """Save the reason a Coordinator sends, as a Discord reply or a normal DM."""
         if (
             getattr(message, "guild", None) is not None
             or getattr(message.author, "bot", False)
-            or not getattr(message, "reference", None)
-            or not getattr(message.reference, "message_id", None)
         ):
-            return False
-        check = await self.model.find_activity_check_for_reply(
-            message.author.id, message.reference.message_id
-        )
-        if not check:
             return False
         received_at = _as_utc(getattr(message, "created_at", None) or utc_now())
-        if not await self.model.record_activity_response(
-            check["id"], message.content, received_at
-        ):
+        reference_id = getattr(
+            getattr(message, "reference", None), "message_id", None
+        )
+        if reference_id:
+            check = await self.model.find_activity_check_for_reply(
+                message.author.id, reference_id
+            )
+        elif message.content.strip() and not message.content.startswith("!"):
+            check = await self.model.find_unanswered_activity_check(
+                message.author.id, received_at - _SEVEN_DAYS
+            )
+            if check and not await self._is_latest_dm(message, check):
+                check = None
+        else:
+            check = None
+        if not check:
             return False
-        check["response_text"] = message.content
-        check["response_received_at"] = received_at
-        await self.process_pending_notifications(
-            now=received_at,
+        confirmation = await self._save_reason(check, message.content, received_at)
+        if confirmation is None:
+            return False
+        try:
+            await message.channel.send(confirmation)
+        except discord.HTTPException:
+            logger.warning(
+                "Could not confirm the reply for activity check %s.", check["id"]
+            )
+        await self._after_reason(
+            check, received_at, message.channel.get_partial_message
         )
         return True
+
+    async def handle_reason_form(
+        self, interaction: discord.Interaction, check_id: int, reason: str
+    ) -> None:
+        """Save the reason from the form behind the button in the DM."""
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        now = _as_utc(utc_now())
+        check = None
+        try:
+            check = await self.model.get_activity_check_by_id(check_id)
+            if not check or str(check["coordinator_id"]) != str(interaction.user.id):
+                check, confirmation = None, "This check isn't for you."
+            else:
+                confirmation = await self._save_reason(check, reason, now)
+        except Exception:
+            logger.exception("Could not save the reason for check %s.", check_id)
+            check, confirmation = None, "Something went wrong. Please try again."
+        await interaction.followup.send(
+            confirmation or "You already sent a reason.", ephemeral=True
+        )
+        if check:
+            await self._after_reason(
+                check, now, interaction.channel.get_partial_message
+            )
+
+    async def _save_reason(
+        self, check: Dict, reason: str, received_at: datetime
+    ) -> Optional[str]:
+        """Save a reason. Returns the text for them, or None if they already sent one."""
+        if not await self.model.record_activity_response(
+            check["id"], reason, received_at
+        ):
+            return None
+        if received_at >= _as_utc(check["dm_sent_at"]) + _SEVEN_DAYS:
+            return REPLY_TOO_LATE
+        return REPLY_RECEIVED
+
+    async def _after_reason(self, check: Dict, now: datetime, get_message) -> None:
+        """Remove the button from the DM, and tell staff."""
+        try:
+            await get_message(int(check["dm_message_id"])).edit(view=None)
+        except Exception:
+            logger.warning(
+                "Could not remove the button of activity check %s.", check["id"]
+            )
+        await self.process_pending_notifications(now=now)
+
+    async def _is_latest_dm(self, message, check: Dict) -> bool:
+        """Whether the check is the last thing the bot sent them before this DM.
+
+        Otherwise they are probably answering something else.
+        """
+        async for earlier in message.channel.history(
+            limit=_DM_HISTORY_LIMIT, before=message
+        ):
+            if earlier.author.id == self.bot.user.id:
+                return str(earlier.id) == str(check["dm_message_id"])
+        return False
 
     def _staff_mentions(self) -> tuple[str, discord.AllowedMentions]:
         role_ids = [
@@ -818,11 +1123,7 @@ class CoordinatorActivityService:
         return "Chief Marketing Officer"
 
     def _can_action_timeout(self, member) -> bool:
-        allowed = {
-            self.config.cmo_role_id,
-            self.config.executive_role_id,
-            self.config.manager_role_id,
-        } - {0}
+        allowed = {self.config.cmo_role_id, *self.config.manager_role_ids} - {0}
         return bool(
             allowed
             and getattr(member, "roles", None)

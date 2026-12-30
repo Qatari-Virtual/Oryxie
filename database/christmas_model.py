@@ -52,10 +52,12 @@ class ChristmasModel:
             p1.name AS pilot_name,
             p1.discordid AS pilot_discordid,
             p1.ifuserid AS pilot_ifuserid,
+            p1.ifc AS pilot_ifc,
             p2.callsign AS copilot_callsign,
             p2.name AS copilot_name,
             p2.discordid AS copilot_discordid,
-            p2.ifuserid AS copilot_ifuserid
+            p2.ifuserid AS copilot_ifuserid,
+            p2.ifc AS copilot_ifc
         FROM christmas_dispatches cd
         LEFT JOIN pilots p1 ON cd.pilot_id = p1.id
         LEFT JOIN pilots p2 ON cd.copilot_id = p2.id
@@ -688,3 +690,17 @@ class ChristmasModel:
             "pending_pireps": int(row.get("pending_pireps") or 0),
             "completed_legs": int(row.get("completed_legs") or 0),
         }
+
+    async def get_wrapped_arrived_legs(
+        self,
+        event_name: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Fetch all ARRIVED dispatch legs with pilot/co-pilot metadata for Wrapped."""
+        ev = event_name or self.event_name
+        query = (
+            f"{self._LEG_SELECT} "
+            "WHERE cd.event_name = %s "
+            "AND cd.status = %s "
+            "ORDER BY cd.created_at ASC, cd.id ASC"
+        )
+        return await self.db.fetch_all(query, (ev, self.STATUS_ARRIVED)) or []

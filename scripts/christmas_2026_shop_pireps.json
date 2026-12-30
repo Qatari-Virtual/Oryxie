@@ -1,0 +1,149 @@
+{
+  "flight_num": "christmas 2026 shop purchases hour",
+  "filed": {
+    "1518": {
+      "callsign": "QRV825",
+      "name": "Mcwiting",
+      "hours": 130,
+      "flight_time": "130:00",
+      "date": "2026-12-30",
+      "pirep_id": 39870,
+      "filed_at": "2026-12-30T19:31:58"
+    },
+    "1352": {
+      "callsign": "QRV388",
+      "name": "HJC",
+      "hours": 105,
+      "flight_time": "105:00",
+      "date": "2026-12-30",
+      "pirep_id": 39871,
+      "filed_at": "2026-12-30T19:32:01"
+    },
+    "1384": {
+      "callsign": "QRV016",
+      "name": "Nyle Khan",
+      "hours": 70,
+      "flight_time": "70:00",
+      "date": "2026-12-30",
+      "pirep_id": 39872,
+      "filed_at": "2026-12-30T19:32:04"
+    },
+    "1546": {
+      "callsign": "QRV129",
+      "name": "Mohammed_Mahmoud",
+      "hours": 65,
+      "flight_time": "65:00",
+      "date": "2026-12-30",
+      "pirep_id": 39873,
+      "filed_at": "2026-12-30T19:32:06"
+    },
+    "1368": {
+      "callsign": "QRV017",
+      "name": "Manzielle",
+      "hours": 55,
+      "flight_time": "55:00",
+      "date": "2026-12-30",
+      "pirep_id": 39874,
+      "filed_at": "2026-12-30T19:32:08"
+    },
+    "1401": {
+      "callsign": "QRV018",
+      "name": "Vito1789",
+      "hours": 50,
+      "flight_time": "50:00",
+      "date": "2026-12-30",
+      "pirep_id": 39875,
+      "filed_at": "2026-12-30T19:32:11"
+    },
+    "1240": {
+      "callsign": "QRV213",
+      "name": "Zakaria Hadji",
+      "hours": 50,
+      "flight_time": "50:00",
+      "date": "2026-12-30",
+      "pirep_id": 39876,
+      "filed_at": "2026-12-30T19:32:13"
+    },
+    "1501": {
+      "callsign": "QRV048",
+      "name": "Kevin",
+      "hours": 45,
+      "flight_time": "45:00",
+      "date": "2026-12-30",
+      "pirep_id": 39877,
+      "filed_at": "2026-12-30T19:32:17"
+    },
+    "1355": {
+      "callsign": "QRV424",
+      "name": "Ansel Pereira",
+      "hours": 40,
+      "flight_time": "40:00",
+      "date": "2026-12-30",
+      "pirep_id": 39878,
+      "filed_at": "2026-12-30T19:32:21"
+    },
+    "1535": {
+      "callsign": "QRV047",
+      "name": "Daiban",
+      "hours": 35,
+      "flight_time": "35:00",
+      "date": "2026-12-30",
+      "pirep_id": 39879,
+      "filed_at": "2026-12-30T19:32:24"
+    },
+    "1498": {
+      "callsign": "QRV170",
+      "name": "Kashif",
+      "hours": 30,
+      "flight_time": "30:00",
+      "date": "2026-12-30",
+      "pirep_id": 39880,
+      "filed_at": "2026-12-30T19:32:28"
+    },
+    "1434": {
+      "callsign": "QRV088",
+      "name": "Lten Dsilva",
+      "hours": 25,
+      "flight_time": "25:00",
+      "date": "2026-12-30",
+      "pirep_id": 39881,
+      "filed_at": "2026-12-30T19:32:31"
+    },
+    "346": {
+      "callsign": "QRV777",
+      "name": "Akshay Ragenwar",
+      "hours": 25,
+      "flight_time": "25:00",
+      "date": "2026-12-30",
+      "pirep_id": 39882,
+      "filed_at": "2026-12-30T19:32:34"
+    },
+    "1576": {
+      "callsign": "QRV019",
+      "name": "tukss",
+      "hours": 10,
+      "flight_time": "10:00",
+      "date": "2026-12-30",
+      "pirep_id": 39883,
+      "filed_at": "2026-12-30T19:32:36"
+    },
+    "859": {
+      "callsign": "QRV059",
+      "name": "Ahmed",
+      "hours": 5,
+      "flight_time": "05:00",
+      "date": "2026-12-30",
+      "pirep_id": 39884,
+      "filed_at": "2026-12-30T19:32:38"
+    },
+    "306": {
+      "callsign": "QRV417",
+      "name": "Andrew Annich",
+      "hours": 5,
+      "flight_time": "05:00",
+      "date": "2026-12-30",
+      "pirep_id": 39885,
+      "filed_at": "2026-12-30T19:32:40"
+    }
+  }
+}

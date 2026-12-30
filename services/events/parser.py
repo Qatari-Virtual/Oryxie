@@ -3,7 +3,7 @@ import hashlib
 import re
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Iterable, Mapping, Optional, Sequence
+from typing import Collection, Iterable, Mapping, Optional, Sequence
 
 
 UTC = timezone.utc
@@ -121,6 +121,23 @@ def event_time_options(value: str) -> tuple[str, ...]:
     if re.search(r"[,/;|]|\bor\b", text, re.IGNORECASE):
         return tuple(dict.fromkeys(matches))
     return (matches[0],)
+
+
+def week_start_of(week_id: str) -> date:
+    """The Monday of a week ID like 2026-W53."""
+    year, week = week_id.split("-W")
+    return date.fromisocalendar(int(year), int(week), 1)
+
+
+def time_for_claim(event_time: str, selected_time: Optional[str]) -> Optional[str]:
+    """The chosen time, or the event's first one if the sheet doesn't offer it anymore.
+
+    An empty time cell doesn't remove the chosen time.
+    """
+    available_times = event_time_options(event_time)
+    if available_times and selected_time not in available_times:
+        return available_times[0]
+    return selected_time
 
 
 def normalize_zulu_time(value: str) -> Optional[str]:
@@ -434,6 +451,16 @@ def _parse_event_date(value: str, year: int, month: int) -> Optional[date]:
         return date(year, month, day)
     except ValueError:
         return None
+
+
+def join_leads(leads: Iterable[str]) -> str:
+    """The Lead text of an event with one or more hosts."""
+    return ", ".join(leads)
+
+
+def names_only_leads(text: str, known_leads: Collection[str]) -> bool:
+    """Whether a Lead text is empty or lists only these leads."""
+    return not text or all(lead in known_leads for lead in text.split(", "))
 
 
 def build_announcement(

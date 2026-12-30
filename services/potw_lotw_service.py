@@ -39,6 +39,8 @@ class PotwLotwConfig:
     submissions_channel_id: int
     staff_potw_channel_id: int
     staff_lotw_channel_id: int
+    # Used instead of the two above if there are too few entries for a staff vote.
+    staff_review_channel_id: int
     public_potw_channel_id: int
     public_lotw_channel_id: int
     staff_ping_role_id: int
@@ -81,6 +83,7 @@ class EntryStatus(Enum):
     DUPLICATE = "duplicate"  # The member already has an entry in this category.
     ALREADY_ENTERED = "already_entered"  # This post was already entered.
     REMOVED = "removed"  # Staff removed this post from this round.
+    WITHDRAWN = "withdrawn"  # The member removed this post from this round.
     NOT_OPEN = "not_open"  # Posted outside the entry period.
 
 
@@ -89,6 +92,15 @@ class EntryResult:
     status: EntryStatus
     round: Optional[Dict[str, Any]] = None
     entry_id: Optional[int] = None
+
+
+class WithdrawStatus(Enum):
+    """Whether a member can take back their own entry."""
+
+    ALLOWED = "allowed"
+    ALREADY_WITHDRAWN = "already_withdrawn"
+    ALREADY_USED = "already_used"  # They took back another entry in this round.
+    CLOSED = "closed"  # Entries have closed, or staff removed the entry.
 
 
 class StaffStatus(Enum):
@@ -149,9 +161,10 @@ def clear_finalists(
 
 
 def week_start(year: int, month: int, week_number: int) -> date:
-    """Monday of a calendar week, counted like the week menu in Discord.
+    """Monday of a saved week.
 
-    Week 1 is the week containing the 1st, so it can start in the month before.
+    Week 1 is the week containing the 1st, so it can start in the month before. Members
+    see another count, see `week_heading` in `cogs/potw_lotw_message.py`.
     """
     first = date(year, month, 1)
     monday = first - timedelta(days=first.weekday()) + timedelta(weeks=week_number - 1)
@@ -242,10 +255,6 @@ class PotwLotwService:
             raise ValueError(f"The topic must be 1 to {MAX_TOPIC_LENGTH} characters.")
         return topic
 
-    async def change_topic(self, round_id: int, topic: str) -> None:
-        """Correct the topic of a round that was announced again."""
-        await self.model.set_topic(round_id, self.check_topic(topic))
-
     def accepts_post(self, photo_round: Dict[str, Any], posted_at: datetime) -> bool:
         """Whether a post made at this time can be entered in the round."""
         return (
@@ -315,6 +324,8 @@ class PotwLotwService:
                 return EntryResult(EntryStatus.NOT_OPEN)
             if earlier and earlier["status"] == self.model.ENTRY_REMOVED:
                 return EntryResult(EntryStatus.REMOVED, photo_round, earlier["id"])
+            if earlier and earlier["status"] == self.model.ENTRY_WITHDRAWN:
+                return EntryResult(EntryStatus.WITHDRAWN, photo_round, earlier["id"])
 
             duplicate = await self.model.has_active_entry(photo_round["id"], discord_id)
             if earlier:
@@ -357,21 +368,43 @@ class PotwLotwService:
             None,
         )
 
-    async def withdraw_entry(self, entry_id: int, discord_id: int) -> bool:
-        """Take back a member's own entry so they can enter another post.
+    async def check_withdraw(
+        self, entry_id: int, discord_id: int, now: datetime
+    ) -> Tuple[WithdrawStatus, Optional[Dict[str, Any]]]:
+        """Whether a member can take back their entry, and the round it is in.
 
-        Returns False if it isn't their current entry or entries have closed.
+        They can do this once per round, so they can enter one other post.
         """
+        entry = await self.model.get_entry(entry_id)
+        if not entry or int(entry["discord_id"]) != int(discord_id):
+            return WithdrawStatus.CLOSED, None
+        photo_round = await self.model.get_round(entry["round_id"])
+        if entry["status"] == self.model.ENTRY_WITHDRAWN:
+            return WithdrawStatus.ALREADY_WITHDRAWN, photo_round
+        if (
+            entry["status"] != self.model.ENTRY_ACTIVE
+            or photo_round["status"] != self.model.ROUND_COLLECTING
+            or utc_naive(now) >= photo_round["submissions_close_at"]
+        ):
+            return WithdrawStatus.CLOSED, photo_round
+        if await self.model.has_withdrawn_entry(photo_round["id"], discord_id):
+            return WithdrawStatus.ALREADY_USED, photo_round
+        return WithdrawStatus.ALLOWED, photo_round
+
+    async def withdraw_entry(
+        self, entry_id: int, discord_id: int, now: datetime
+    ) -> WithdrawStatus:
+        """Take back a member's own entry. ALLOWED means that it was taken back."""
         async with self._lock:
-            entry = await self.model.get_entry(entry_id)
-            if not entry or int(entry["discord_id"]) != int(discord_id):
-                return False
-            photo_round = await self.model.get_round(entry["round_id"])
-            if photo_round["status"] != self.model.ROUND_COLLECTING:
-                return False
-            return await self.model.change_entry_status(
-                entry_id, self.model.ENTRY_ACTIVE, self.model.ENTRY_REMOVED
-            )
+            status, _ = await self.check_withdraw(entry_id, discord_id, now)
+            if (
+                status is WithdrawStatus.ALLOWED
+                and not await self.model.change_entry_status(
+                    entry_id, self.model.ENTRY_ACTIVE, self.model.ENTRY_WITHDRAWN
+                )
+            ):
+                return WithdrawStatus.CLOSED
+            return status
 
     async def is_entered(self, message_id: int) -> bool:
         """Whether this post counts as an entry in any round."""
