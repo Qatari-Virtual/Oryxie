@@ -425,3 +425,29 @@ class EventTransactionModel:
             query,
             (int(pilot_id), ev, curr, "Ticket Exchange <-%"),
         ) or []
+
+    async def get_event_all_records_with_pilots(
+        self,
+        event_name: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Fetch all transactions for an event joined with pilot metadata (read-only)."""
+        ev = event_name or self.event_name
+        query = """
+            SELECT
+                et.id,
+                et.pilot_id,
+                et.event_name,
+                et.currency_name,
+                et.amount,
+                et.reason,
+                et.transaction_date,
+                p.callsign,
+                p.name AS pilot_name,
+                p.discordid,
+                p.status AS pilot_status
+            FROM event_transactions et
+            LEFT JOIN pilots p ON et.pilot_id = p.id
+            WHERE et.event_name = %s
+            ORDER BY et.transaction_date ASC, et.id ASC
+        """
+        return await self.db.fetch_all(query, (ev,)) or []

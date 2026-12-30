@@ -48,6 +48,7 @@ from services.pirep_filing_service import PirepFilingService
 from services.fleet_service import FleetService
 from services.boarding_pass_service import BoardingPassService
 from services.christmas_service import ChristmasService
+from services.christmas_wrapped_service import ChristmasWrappedService
 from services.events.event_service import EventsService
 from services.riddle_service import RiddleConfig, RiddleService
 from services.photo_topics_service import PhotoTopicsService
@@ -110,6 +111,7 @@ class MyBot(commands.Bot):
         self.fleet_service: FleetService = None
         self.boarding_pass_service: BoardingPassService = None
         self.christmas_service: ChristmasService = None
+        self.christmas_wrapped_service: ChristmasWrappedService = None
         self.riddle_service: RiddleService = None
         self.potw_lotw_service: PotwLotwService = None
         self.photo_topics_service: PhotoTopicsService = None
@@ -162,6 +164,7 @@ class MyBot(commands.Bot):
         self.fleet_service = FleetService(self)
         self.boarding_pass_service = BoardingPassService()
         self.christmas_service = ChristmasService(self)
+        self.christmas_wrapped_service = ChristmasWrappedService(self)
         try:
             self.riddle_service = RiddleService(self.riddles_model, RiddleConfig.load())
         except Exception as e:
@@ -290,6 +293,7 @@ class MyBot(commands.Bot):
             "cogs.activity_check",
             "cogs.checkride_tracker",
             "cogs.christmas_operations",
+            "cogs.christmas_wrapped",
             "cogs.special_events",
             "cogs.shop_cog",
             "cogs.gift_box",
