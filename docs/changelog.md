@@ -4,6 +4,13 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-30 — Separate Review Channel for Small POTW/LOTW Weeks
+
+- With 3 or fewer entries there is no staff vote, so the POTW or LOTW thread now goes to the review channel (`staff_review_channel_id` in `assets/live_dispatch_center_config.json`) and pings only the CMO and Marketing Manager. Both roles can remove entries.
+- With more than 3 entries nothing changes: the thread goes to the staff channel of the category and pings the staff role to choose the Top 3.
+
+---
+
 ## 2026-12-29 — Fleet Confirmations Go to the Booking Channel
 
 - When an assignment is removed, with the Dispatch Center button or `/remove-assignment`, the public confirmation now goes to the booking channel (`assignment_log_channel_id`), like bookings already did. Before, it was posted where the button was pressed.
