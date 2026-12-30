@@ -4,6 +4,13 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-30 — Message for POTW/LOTW Weeks Without Entries
+
+- If nobody enters POTW or LOTW, the bot now posts a short, funny message in the public channel when entries close, with the time of the next topic. Nobody is pinged, and the note for staff stays.
+- It is skipped if entries were removed, because then "no POTW posted" wouldn't be true, and if the next topic is already due.
+
+---
+
 ## 2026-12-30 — Separate Review Channel for Small POTW/LOTW Weeks
 
 - With 3 or fewer entries there is no staff vote, so the POTW or LOTW thread now goes to the review channel (`staff_review_channel_id` in `assets/live_dispatch_center_config.json`) and pings only the CMO and Marketing Manager. Both roles can remove entries.
