@@ -41,23 +41,17 @@ class ChristmasWrappedCog(commands.Cog, name="ChristmasWrapped"):
     def _log_diagnostics(self, context: str, svc: ChristmasWrappedService) -> dict:
         diag = svc.diagnose_environment(DEFAULT_CACHE_DIR)
         logger.info(
-            "[XMAS-WRAPPED][DIAG:%s] platform=%s python=%s browser=%r version=%r cache_dir=%s writable=%s missing_assets=%s",
+            "[XMAS-WRAPPED][DIAG:%s] platform=%s python=%s renderer=%s font_reg=%r font_bold=%r cache_dir=%s writable=%s missing_assets=%s",
             context,
             diag["platform"],
             diag["python"],
-            diag["browser_path"],
-            diag["browser_version"],
+            diag.get("renderer", "pure-python"),
+            diag.get("font_regular"),
+            diag.get("font_bold"),
             diag["cache_dir"],
             diag["cache_writable"],
             diag["missing_assets"],
         )
-        if not diag["browser_path"]:
-            logger.warning(
-                "[XMAS-WRAPPED][DIAG:%s] ⚠️ NO Chrome/Chromium/Edge detected! "
-                "PDF/PNG rendering will fail on this host until installed "
-                "(e.g. Ubuntu/Debian: `sudo apt-get update && sudo apt-get install -y chromium` or `chromium-browser`).",
-                context,
-            )
         if not diag["cache_writable"]:
             logger.warning(
                 "[XMAS-WRAPPED][DIAG:%s] ⚠️ Cache dir not writable: %s",
@@ -132,14 +126,7 @@ class ChristmasWrappedCog(commands.Cog, name="ChristmasWrapped"):
             safe_workers,
             delay,
         )
-        diag = self._log_diagnostics("RUN", svc)
-        if not diag["browser_path"]:
-            return await interaction.followup.send(
-                "❌ **No headless Chrome / Chromium / Edge found on this host.**\n"
-                "Check PM2 logs (`[XMAS-WRAPPED][DIAG:RUN]`). On Ubuntu/Debian VPS, install with:\n"
-                "`sudo apt-get update && sudo apt-get install -y chromium`",
-                ephemeral=True,
-            )
+        self._log_diagnostics("RUN", svc)
 
         async with self._publish_lock:
             t_start = time.monotonic()
@@ -222,6 +209,9 @@ class ChristmasWrappedCog(commands.Cog, name="ChristmasWrapped"):
                     )
                     logger.info("[ChristmasWrapped] Cache progress %s/%s (%s%s)", done, total, cs, tag)
                     asyncio.run_coroutine_threadsafe(_edit_status(msg), loop)
+
+            # Phase 0: Prefetch IFC pilot avatars asynchronously (falls back cleanly to monograms).
+            await svc.prefetch_avatars(selected_pilots)
 
             # Phase 1: Render missing (or rebuilt) assets in parallel into persistent cache.
             t_render = time.monotonic()
