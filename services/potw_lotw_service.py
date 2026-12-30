@@ -39,6 +39,8 @@ class PotwLotwConfig:
     submissions_channel_id: int
     staff_potw_channel_id: int
     staff_lotw_channel_id: int
+    # Used instead of the two above if there are too few entries for a staff vote.
+    staff_review_channel_id: int
     public_potw_channel_id: int
     public_lotw_channel_id: int
     staff_ping_role_id: int
