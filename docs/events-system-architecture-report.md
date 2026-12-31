@@ -170,7 +170,8 @@ threads, and direct messages.
 
 `EventsAnnouncementCog.sunday_publisher` is scheduled for Sunday at 16:00 UTC.
 `active_week_start()` selects the upcoming Monday, and `build_announcement()`
-formats the following Monday through Sunday. The announcement includes the
+formats the following Monday through Sunday. After the days, `HOSTING_NOTE` tells
+staff how to lead a vacant event or host one on an empty day. The announcement ends with the
 configured Event Coordinator and Event Leader role mentions, with an explicit
 `AllowedMentions` scope.
 
