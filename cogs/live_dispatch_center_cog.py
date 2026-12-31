@@ -70,10 +70,11 @@ def _frame_category(registration: str, frame_data: Dict[str, Any]) -> str:
         return "Qatar Cargo"
 
     icao = re.sub(r"[^a-z0-9]", "", str(frame_data.get("icao") or "").lower())
+    model = str(frame_data.get("model") or "").lower()
     livery = str(frame_data.get("livery") or "").lower()
-    if icao.startswith(("a3", "a2", "a1")) or "airbus" in livery:
+    if icao.startswith(("a3", "a2", "a1")) or "airbus" in model or "airbus" in livery:
         return "Airbus"
-    if icao.startswith(("b7", "b3", "b4", "b5", "b6", "7")) or "boeing" in livery:
+    if icao.startswith(("b7", "b3", "b4", "b5", "b6", "7")) or "boeing" in model or "boeing" in livery:
         return "Boeing"
     return "Other"
 
