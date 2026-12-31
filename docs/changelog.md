@@ -4,6 +4,12 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-31 — Google Sheets API Guide
+
+- Added [`Google_Sheet_api.md`](./Google_Sheet_api.md): all 17 endpoints and 74 `batchUpdate` actions of the Google Sheets API, which ones Oryxie uses, limits, errors, feature ideas and examples. No code changed.
+
+---
+
 ## 2026-12-30 — POTW/LOTW Weeks Count Mondays
 
 - The first Monday of a month now starts its "1st Week" in announcements, staff threads and notes, so 4-10 January 2027 is the 1st Week of January. Before, it was the 2nd, because week 1 was the week with the 1st.
