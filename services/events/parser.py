@@ -463,6 +463,20 @@ def names_only_leads(text: str, known_leads: Collection[str]) -> bool:
     return not text or all(lead in known_leads for lead in text.split(", "))
 
 
+HOSTING_NOTE = """\
+If you would like to lead one of the vacant events, please let us know in the thread below.
+
+If you would like to host an event on an empty day, also let us know in the thread with:
+
+* Event Name
+* Route
+* Timings
+
+Event timings may be adjusted by ±30 minutes to accommodate the event coordinator or lead.
+
+Thanks all."""
+
+
 def build_announcement(
     events: Iterable[Event],
     week_start: date,
@@ -501,6 +515,7 @@ def build_announcement(
             sections.append(f"> Time: {display_event_time(event.event_time)}")
             sections.append(f"Lead: {event.lead}")
 
+    sections.extend(["", HOSTING_NOTE])
     if include_role_pings:
         role_mentions = list(dict.fromkeys(
             f"<@&{role_id}>" for role_id in (coordinator_role_id, leader_role_id) if role_id

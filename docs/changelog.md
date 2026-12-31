@@ -4,6 +4,13 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2026-12-31 — Hosting Note in the Weekly Event Announcement
+
+- The weekly event announcement now ends with how to lead a vacant event or host one on an empty day (`HOSTING_NOTE` in `services/events/parser.py`). The Event Coordinator and Event Leader pings stay below it.
+- Announcements that are already posted only get it if they are republished.
+
+---
+
 ## 2026-12-31 — Google Sheets API Guide
 
 - Added [`Google_Sheet_api.md`](./Google_Sheet_api.md): all 17 endpoints and 74 `batchUpdate` actions of the Google Sheets API, which ones Oryxie uses, limits, errors, feature ideas and examples. No code changed.
