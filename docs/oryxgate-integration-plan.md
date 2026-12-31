@@ -167,3 +167,7 @@ Update `/available-aircraft` (`AvailabilityView`) so pilots see:
 - **2026-12-25 (OryxGate `e1274bf` Spec Sync):**
   - Updated Upstream Contract and Phase 5.1 to reflect OryxGate commit `e1274bf` on `origin/feat/takeoff-stopped-monitor-support`: `STOPPED` event emission, `GET /api/v1/fleet/aircraft/{registration_or_id}/flights`, new `LiveAircraftState` fields (`is_hangared`, `is_parked`, `v3_state`, `position_updated_at`, `nearest_airport_icao` — flagging missing `airport_coords` wiring), and full schedule timestamps + `(aircraft_id, sequence)` sorting.
   - Cross-linked [`docs/live-db-cleanup-proposal.md`](./live-db-cleanup-proposal.md) for the proposed `9 -> 3` `if_*` table simplification.
+- **2026-12-31 (`ORYXIE-2` / `#291` & `ORYXIE-3` / `#292` Completed):**
+  - Extended `api/oryxgate_manager.py` with `OryxGateConflictError` (`409`) and 9 endpoints (`get_fleet_events`, `get_aircraft_flights`, `get_monitors`, `get_monitor`, `ack_monitor`, `claim_monitor`, `release_monitor`, `get_alerts`, `ack_alert`).
+  - Refactored `cogs/stopped_flight_monitor.py` and `cogs/takeoff_window_monitor.py` into thin Discord notifiers backed exclusively by `OryxGate` `/monitors` and `/alerts` (zero direct `if_*` SQL, zero direct `if_live_manager` calls).
+  - Verification: `py -3.12 -m py_compile` (`0`) + inline async smoke test (`SMOKE_ALL_OK`). Ready to deploy **before** Bumy sets `MONITOR_ENABLED=true` in `OryxGate`.
