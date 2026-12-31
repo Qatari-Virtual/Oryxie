@@ -36,6 +36,10 @@ class OryxGateNotFoundError(OryxGateError):
     """Raised on 404 Not Found responses."""
 
 
+class OryxGateConflictError(OryxGateError):
+    """Raised on 409 Conflict responses."""
+
+
 class OryxGateRateLimitError(OryxGateError):
     """Raised on 429 Too Many Requests responses."""
 
@@ -143,6 +147,8 @@ class OryxGateManager:
                         raise OryxGateAuthError(err_msg, status_code=resp.status, code=err_code, request_id=request_id)
                     if resp.status == 404:
                         raise OryxGateNotFoundError(err_msg, status_code=resp.status, code=err_code, request_id=request_id)
+                    if resp.status == 409:
+                        raise OryxGateConflictError(err_msg, status_code=resp.status, code=err_code, request_id=request_id)
                     if resp.status == 429:
                         raise OryxGateRateLimitError(err_msg, status_code=resp.status, code=err_code, request_id=request_id)
                     if resp.status >= 500:
@@ -358,3 +364,115 @@ class OryxGateManager:
         if multiplier is not None:
             body["multiplier"] = multiplier
         return await self._request("POST", "/pireps", json_body=body, authenticated=True)
+
+    async def get_fleet_events(
+        self,
+        *,
+        since: Optional[str] = None,
+        event_type: Optional[str] = None,
+        limit: int = 100,
+    ) -> Dict[str, Any]:
+        """Fetch fleet state-transition events from GET /api/v1/fleet/events."""
+        params: Dict[str, Any] = {"limit": int(limit)}
+        if since:
+            params["since"] = str(since).strip()
+        if event_type:
+            params["event_type"] = str(event_type).strip().upper()
+        return await self._request("GET", "/fleet/events", params=params, authenticated=True)
+
+    async def get_aircraft_flights(
+        self,
+        registration_or_id: str,
+        *,
+        page: Optional[int] = None,
+        page_size: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Fetch completed/recent flights for an aircraft via GET /api/v1/fleet/aircraft/{id}/flights."""
+        target = str(registration_or_id).strip()
+        params: Dict[str, Any] = {}
+        if page is not None:
+            params["page"] = int(page)
+        if page_size is not None:
+            params["page_size"] = int(page_size)
+        return await self._request(
+            "GET",
+            f"/fleet/aircraft/{target}/flights",
+            params=params or None,
+            authenticated=True,
+        )
+
+    async def get_monitors(
+        self,
+        *,
+        monitor_type: Optional[str] = None,
+        lifecycle: Optional[str] = None,
+        registration_or_id: Optional[str] = None,
+        needs_notification: Optional[bool] = None,
+        limit: int = 100,
+    ) -> Dict[str, Any]:
+        """List takeoff timers and stopped-flight monitors via GET /api/v1/monitors."""
+        params: Dict[str, Any] = {"limit": int(limit)}
+        if monitor_type:
+            params["monitor_type"] = str(monitor_type).strip().lower()
+        if lifecycle:
+            params["lifecycle"] = str(lifecycle).strip().lower()
+        if registration_or_id:
+            params["registration_or_id"] = str(registration_or_id).strip()
+        if needs_notification is not None:
+            params["needs_notification"] = "true" if needs_notification else "false"
+        return await self._request("GET", "/monitors", params=params, authenticated=True)
+
+    async def get_monitor(self, schedule_id: str) -> Dict[str, Any]:
+        """Fetch a single monitor by schedule UUID via GET /api/v1/monitors/{schedule_id}."""
+        sid = str(schedule_id).strip()
+        return await self._request("GET", f"/monitors/{sid}", authenticated=True)
+
+    async def ack_monitor(
+        self,
+        schedule_id: str,
+        *,
+        warning_sent_at: Optional[str] = None,
+        warning_attempts: Optional[int] = None,
+        alert_channel_id: Optional[str] = None,
+        alert_message_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record a sent Discord reminder/alert via POST /api/v1/monitors/{schedule_id}/ack."""
+        body: Dict[str, Any] = {}
+        if warning_sent_at is not None:
+            body["warning_sent_at"] = str(warning_sent_at).strip()
+        if warning_attempts is not None:
+            body["warning_attempts"] = int(warning_attempts)
+        if alert_channel_id is not None:
+            body["alert_channel_id"] = str(alert_channel_id).strip()
+        if alert_message_id is not None:
+            body["alert_message_id"] = str(alert_message_id).strip()
+        if not body:
+            raise ValueError("ack_monitor requires at least one field.")
+        sid = str(schedule_id).strip()
+        return await self._request("POST", f"/monitors/{sid}/ack", json_body=body, authenticated=True)
+
+    async def claim_monitor(self, schedule_id: str, pilot_if_user_id: str) -> Dict[str, Any]:
+        """Claim a stopped flight atomically via POST /api/v1/monitors/{schedule_id}/claim."""
+        sid = str(schedule_id).strip()
+        body = {"pilot_if_user_id": str(pilot_if_user_id).strip()}
+        return await self._request("POST", f"/monitors/{sid}/claim", json_body=body, authenticated=True)
+
+    async def release_monitor(self, schedule_id: str, *, reason: Optional[str] = None) -> Dict[str, Any]:
+        """Release a monitored flight via POST /api/v1/monitors/{schedule_id}/release."""
+        sid = str(schedule_id).strip()
+        body: Dict[str, Any] = {}
+        if reason is not None:
+            body["reason"] = str(reason).strip()[:200]
+        return await self._request("POST", f"/monitors/{sid}/release", json_body=body, authenticated=True)
+
+    async def get_alerts(self, *, needs_route_alert: Optional[bool] = None) -> Dict[str, Any]:
+        """List aircraft status & route availability alerts via GET /api/v1/alerts."""
+        params: Optional[Dict[str, str]] = None
+        if needs_route_alert is not None:
+            params = {"needs_route_alert": "true" if needs_route_alert else "false"}
+        return await self._request("GET", "/alerts", params=params, authenticated=True)
+
+    async def ack_alert(self, aircraft_id: str) -> Dict[str, Any]:
+        """Record that a route-exhaustion alert was sent via POST /api/v1/alerts/{aircraft_id}/ack."""
+        aid = str(aircraft_id).strip()
+        return await self._request("POST", f"/alerts/{aid}/ack", authenticated=True)

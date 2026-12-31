@@ -1,17 +1,19 @@
-"""Manual stopped-flight announcement & crash-safe Claim-on-Click recovery cog.
+"""Stopped-flight recovery notifier & aircraft alert cog backed by OryxGate.
 
-Replaces the 2-minute background IF Live v3 polling loop with:
-  - `/announce-stopped-flight`: staff-triggered, 0 IF Live v3 API calls, posts an
-    anonymous system-style alert with a persistent `Claim & Recover` button.
-  - Persistent `stopped_claim:<REG>` interaction handler: survives restarts via
-    `custom_id`, verifies the aircraft is still stopped in air (Stale /
-    Already-Landed Guard), and removes/assigns crew only on claim.
+OryxGate owns all IF Live detection, timer state, claim locking, and crew swaps
+(`if_schedule_monitor_state`, `if_aircraft_alerts`). This cog is presentation-only:
+  - Auto-posts `Stopped Flight Recovery` embeds with a persistent `Claim & Recover`
+    button when OryxGate reports an unannounced stopped flight.
+  - Auto-closes those embeds once OryxGate reports the flight claimed or resolved.
+  - Claims stopped flights exclusively through `POST /api/v1/monitors/{schedule_id}/claim`.
+  - Posts fleet status changes and route-exhaustion alerts from `GET /api/v1/alerts`
+    and acknowledges route alerts via `POST /api/v1/alerts/{aircraft_id}/ack`.
+  - Keeps `/announce-stopped-flight` as a manual staff fallback (0 API calls).
 """
 
 from __future__ import annotations
 
 import logging
-import math
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -20,10 +22,15 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from api.oryxgate_manager import (
+    OryxGateConflictError,
+    OryxGateError,
+    OryxGateNotFoundError,
+)
+
 log = logging.getLogger("oryxie.stopped_flight_monitor")
 
-ORG_ID = os.getenv("IF_ORGANIZATION_ID", "").strip()
-TOKEN_OWNER_ID = 1
+POLL_INTERVAL_SECONDS = 60
 RECOVERY_CHANNEL_ID = int(
     os.getenv("STOPPED_FLIGHT_RECOVERY_CHANNEL_ID")
     or os.getenv("STOPPED_FLIGHT_STAFF_CHANNEL_ID")
@@ -40,12 +47,28 @@ STATUS_LOG_CHANNEL_ID = int(
     or os.getenv("FLIGHT_TRACKER_CHANNEL_ID")
     or "0"
 )
-IN_FLIGHT_SCHEDULE_STATUS = 6
 DEMAND_HISTORY_DAYS = 7
 MAX_DEMAND_COUNT_BEFORE_CAPPING = 11
-OTHH_LAT = 25.2731
-OTHH_LON = 51.6081
-OTHH_RADIUS_NM = 10.0
+
+_OPEN_STOPPED_LIFECYCLES = frozenset({"monitoring", "warned", "unassigned"})
+_CLOSED_STOPPED_LIFECYCLES = frozenset({"claimed", "resolved", "unassigned"})
+
+_STATUS_NAME_MAP = {
+    "UNKNOWN": 0,
+    "SCHEDULED": 1,
+    "BOARDING": 2,
+    "BOARDED": 3,
+    "TAXIING_TO_RUNWAY": 4,
+    "TAXIINGTORUNWAY": 4,
+    "IN_FLIGHT": 6,
+    "INFLIGHT": 6,
+    "DIVERTED": 7,
+    "DELAYED": 8,
+    "CANCELLED": 9,
+    "TAXIING_TO_PARKING": 10,
+    "TAXIINGTOPARKING": 10,
+    "ARRIVED": 11,
+}
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -54,14 +77,6 @@ def _get(obj: Any, key: str, default: Any = None) -> Any:
 
 def _norm_reg(reg: str) -> str:
     return str(reg or "").strip().upper()
-
-
-def _crew_user_id(member: Any) -> str:
-    for key in ("userId", "user_id", "ifuserid", "id"):
-        val = _get(member, key)
-        if val not in (None, ""):
-            return str(val).strip()
-    return ""
 
 
 def _demand_level(flight_count: int) -> str:
@@ -89,38 +104,6 @@ def _parse_utc_dt(raw: Any) -> Optional[datetime]:
         return None
 
 
-class StoppedFlightClaimView(discord.ui.View):
-    """Per-message view attached when posting a stopped-flight alert."""
-
-    def __init__(self, registration: str, *, disabled: bool = False, label: str = "✈️ Claim & Recover"):
-        super().__init__(timeout=None)
-        btn = discord.ui.Button(
-            label=label,
-            style=discord.ButtonStyle.danger if not disabled else discord.ButtonStyle.secondary,
-            custom_id=f"stopped_claim:{_norm_reg(registration)}",
-            disabled=disabled,
-        )
-        self.add_item(btn)
-
-
-_STATUS_NAME_MAP = {
-    "UNKNOWN": 0,
-    "SCHEDULED": 1,
-    "BOARDING": 2,
-    "BOARDED": 3,
-    "TAXIING_TO_RUNWAY": 4,
-    "TAXIINGTORUNWAY": 4,
-    "IN_FLIGHT": 6,
-    "INFLIGHT": 6,
-    "DIVERTED": 7,
-    "DELAYED": 8,
-    "CANCELLED": 9,
-    "TAXIING_TO_PARKING": 10,
-    "TAXIINGTOPARKING": 10,
-    "ARRIVED": 11,
-}
-
-
 def _schedule_status_int(schedule: Any) -> Optional[int]:
     raw = _get(schedule, "status")
     if isinstance(raw, str):
@@ -133,112 +116,8 @@ def _schedule_status_int(schedule: Any) -> Optional[int]:
         return None
 
 
-def _haversine_nm(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    radius_nm = 3440.065
-    dlat = math.radians(lat2 - lat1)
-    dlon = math.radians(lon2 - lon1)
-    a = (
-        math.sin(dlat / 2) ** 2
-        + math.cos(math.radians(lat1))
-        * math.cos(math.radians(lat2))
-        * math.sin(dlon / 2) ** 2
-    )
-    return 2.0 * radius_nm * math.asin(math.sqrt(max(0.0, min(1.0, a))))
-
-
-def _is_aircraft_at_othh(ac_info: Any, schedules: list[Any]) -> bool:
-    if ac_info is not None:
-        for key in ("airport", "current_airport", "airport_icao", "nearest_airport", "icao"):
-            val = str(_get(ac_info, key) or "").strip().upper()
-            if val == "OTHH":
-                return True
-        telemetry = _get(ac_info, "telemetry")
-        lat = _get(ac_info, "latitude")
-        lon = _get(ac_info, "longitude")
-        if (lat is None or lon is None) and isinstance(telemetry, dict):
-            lat = telemetry.get("latitude")
-            lon = telemetry.get("longitude")
-        if lat is not None and lon is not None:
-            try:
-                lat_f, lon_f = float(lat), float(lon)
-                if (abs(lat_f) >= 0.001 or abs(lon_f) >= 0.001) and (
-                    _haversine_nm(lat_f, lon_f, OTHH_LAT, OTHH_LON) <= OTHH_RADIUS_NM
-                ):
-                    return True
-            except (TypeError, ValueError):
-                pass
-
-    arrived = [
-        s for s in (schedules or [])
-        if _schedule_status_int(s) == 11
-    ]
-    if arrived:
-        def _arr_sort_key(s: Any) -> str:
-            return str(
-                _get(s, "actual_arrival_utc")
-                or _get(s, "actualArrivalUtc")
-                or _get(s, "arrival_utc")
-                or _get(s, "scheduled_arrival_utc")
-                or ""
-            )
-
-        latest = max(arrived, key=_arr_sort_key)
-        dest = str(
-            _get(latest, "destination_icao")
-            or _get(latest, "destinationIcao")
-            or _get(latest, "arrival")
-            or ""
-        ).strip().upper()
-        if dest == "OTHH":
-            return True
-    return False
-
-
-def _derive_fleet_status_text(ac: Any, schedules: list[Any]) -> str:
-    """Derive a concise status string for fleet status logging from OryxGate data."""
-    state_str = str(_get(ac, "status") or _get(ac, "state") or "").strip().upper()
-    active_sched = _get(ac, "active_schedule")
-    if not isinstance(active_sched, dict):
-        active_sched = next(
-            (s for s in schedules if _schedule_status_int(s) not in (9, 11, None)),
-            None,
-        )
-
-    if state_str == "STOPPED":
-        return "STOPPED IN AIR"
-    if state_str == "IN_FLIGHT" or bool(_get(ac, "is_actively_flying")):
-        return "ENROUTE"
-
-    # Grounded / parked / arrived
-    arrived = [s for s in schedules if _schedule_status_int(s) == 11]
-    if arrived:
-        latest_arr = max(
-            arrived,
-            key=lambda s: (
-                str(_get(s, "actual_arrival_utc") or _get(s, "created_at") or ""),
-                int(_get(s, "sequence", 0) or 0) if str(_get(s, "sequence", "")).isdigit() else 0,
-            ),
-        )
-        dest = str(_get(latest_arr, "destination_icao") or "").strip().upper()
-        if dest:
-            return f"PARKED AT {dest}"
-
-    if isinstance(active_sched, dict):
-        orig = str(_get(active_sched, "origin_icao") or "").strip().upper()
-        if orig:
-            return f"PARKED AT {orig}"
-
-    airport = str(_get(ac, "airport_icao") or _get(ac, "nearest_airport") or "").strip().upper()
-    return f"PARKED AT {airport}" if airport else "PARKED"
-
-
-def _format_fleet_log_line(
-    registration: str,
-    status_text: str,
-    schedule: Any,
-    callsign: Optional[str],
-) -> str:
-    """Format a fleet log line using only the pilot callsign (no Discord mentions)."""
+def _format_fleet_log_line(registration: str, status_text: str) -> str:
+    """Format a concise fleet status log line without Discord mentions."""
     status_word, _, location = status_text.partition(" ")
     if status_word == "ENROUTE":
         description = "Enroute"
@@ -249,234 +128,382 @@ def _format_fleet_log_line(
         description = "Stopped in air"
     else:
         description = status_text.title()
-
-    origin = str(_get(schedule, "origin_icao") or "").strip().upper() if schedule else ""
-    destination = str(_get(schedule, "destination_icao") or "").strip().upper() if schedule else ""
-    if origin and destination:
-        description += f", Route: {origin} -> {destination}"
-
-    if callsign:
-        description += f" by {callsign}"
-
     return f"**{registration}** — {description}"
 
 
+def _build_stopped_embed(
+    registration: str,
+    *,
+    callsign: Optional[str] = None,
+    origin: Optional[str] = None,
+    destination: Optional[str] = None,
+    notes: Optional[str] = None,
+    timestamp: Optional[datetime] = None,
+) -> discord.Embed:
+    route_str = (
+        f"`{origin.strip().upper()} → {destination.strip().upper()}`"
+        if origin and destination
+        else "See active IF Live schedule"
+    )
+    embed = discord.Embed(
+        title=f"🛑 Stopped Flight Recovery · {registration}",
+        description=(
+            "An aircraft has been detected **stopped in air** and is available for recovery.\n"
+            "Click **✈️ Claim & Recover** below to take over the flight."
+        ),
+        color=discord.Color.red(),
+        timestamp=timestamp or datetime.now(timezone.utc),
+    )
+    embed.add_field(name="Aircraft", value=f"**{registration}**", inline=True)
+    embed.add_field(
+        name="Callsign",
+        value=f"`{callsign.strip().upper()}`" if callsign else "Active leg",
+        inline=True,
+    )
+    embed.add_field(name="Route", value=route_str, inline=True)
+    if notes:
+        embed.add_field(name="Notes", value=notes[:500], inline=False)
+    embed.set_footer(text="Qatari Virtual · Flight Operations")
+    return embed
+
+
+class StoppedFlightClaimView(discord.ui.View):
+    """Per-message view attached when posting a stopped-flight alert."""
+
+    def __init__(
+        self,
+        registration: str,
+        *,
+        schedule_id: Optional[str] = None,
+        disabled: bool = False,
+        label: str = "✈️ Claim & Recover",
+    ):
+        super().__init__(timeout=None)
+        reg = _norm_reg(registration)
+        custom_id = f"stopped_claim:{reg}:{schedule_id}" if schedule_id else f"stopped_claim:{reg}"
+        btn = discord.ui.Button(
+            label=label,
+            style=discord.ButtonStyle.danger if not disabled else discord.ButtonStyle.secondary,
+            custom_id=custom_id[:100],
+            disabled=disabled,
+        )
+        self.add_item(btn)
+
+
+def _message_already_closed(message: discord.Message) -> bool:
+    for row in getattr(message, "components", None) or []:
+        for child in getattr(row, "children", None) or []:
+            cid = str(getattr(child, "custom_id", "") or "")
+            if cid.startswith("stopped_claim:") and bool(getattr(child, "disabled", False)):
+                return True
+    return False
+
+
 class StoppedFlightMonitor(commands.Cog):
-    """Manual stopped-flight announcement & crash-safe Claim-on-Click recovery."""
+    """Thin Discord notifier for OryxGate stopped-flight monitors and aircraft alerts."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self._route_table_ensured = False
-        self.route_exhaustion_loop.start()
+        self._announced_schedules: set[str] = set()
+        self._closed_alerts: set[tuple[str, str]] = set()
+        self._status_seeded = False
+        self._last_status_by_id: dict[str, str] = {}
+        self.monitor_loop.start()
 
     def cog_unload(self):
-        self.route_exhaustion_loop.cancel()
+        self.monitor_loop.cancel()
 
-    @tasks.loop(minutes=5)
-    async def route_exhaustion_loop(self):
-        if not ROUTE_EXHAUSTION_CHANNEL_ID and not STATUS_LOG_CHANNEL_ID:
-            return
+    def _get_oryxgate(self) -> Any:
+        og = getattr(self.bot, "oryxgate_manager", None)
+        if og is None or not getattr(og, "is_configured", False):
+            return None
+        return og
 
-        oryxgate = getattr(self.bot, "oryxgate_manager", None)
-        model = getattr(self.bot, "stopped_flight_model", None)
-        if oryxgate is None or not getattr(oryxgate, "is_configured", False) or model is None:
+    async def _resolve_channel(self, channel_id: int) -> Optional[Any]:
+        if not channel_id:
+            return None
+        channel = self.bot.get_channel(channel_id)
+        if channel is not None:
+            return channel
+        try:
+            return await self.bot.fetch_channel(channel_id)
+        except (discord.Forbidden, discord.HTTPException):
+            log.warning("Could not resolve Discord channel %s", channel_id)
+            return None
+
+    async def _pilot_label_for_if_user(self, if_user_id: Optional[str]) -> str:
+        if not if_user_id:
+            return "another pilot"
+        pilots_model = getattr(self.bot, "pilots_model", None)
+        if pilots_model is None:
+            return "another pilot"
+        try:
+            row = await pilots_model.get_pilot_by_ifuserid(str(if_user_id))
+            callsign = str((row or {}).get("callsign") or "").strip()
+            if callsign:
+                return callsign
+        except Exception:
+            log.debug("Could not resolve pilot label for IF user %s", if_user_id, exc_info=True)
+        return "another pilot"
+
+    @tasks.loop(seconds=POLL_INTERVAL_SECONDS)
+    async def monitor_loop(self):
+        """Poll OryxGate monitors and alerts and reflect them in Discord."""
+        oryxgate = self._get_oryxgate()
+        if oryxgate is None:
             return
 
         try:
-            if not self._route_table_ensured and hasattr(model, "ensure_tables"):
-                await model.ensure_tables()
-                self._route_table_ensured = True
-
-            fleet_resp = await oryxgate.get_live_fleet()
-            fleet_aircraft = (fleet_resp.get("data") or {}).get("aircraft") or []
-            sched_resp = await oryxgate.get_fleet_schedules(include_inactive=True)
-            schedules = (sched_resp.get("data") or {}).get("schedules") or []
-
-            fleet_by_id: dict[str, Any] = {}
-            aircraft_rows: list[tuple[str, str]] = []
-            for ac in fleet_aircraft:
-                aid = str(_get(ac, "aircraft_id") or _get(ac, "id") or "").strip()
-                reg = _norm_reg(_get(ac, "registration") or "")
-                if not aid or not reg:
-                    continue
-                fleet_by_id[aid] = ac
-                aircraft_rows.append((aid, reg))
-
-            if not aircraft_rows:
-                return
-
-            active_aircraft_ids: set[str] = set()
-            schedules_by_aircraft: dict[str, list[Any]] = {}
-            for s in schedules:
-                aid = str(_get(s, "aircraft_id") or _get(s, "aircraftId") or "").strip()
-                if not aid:
-                    continue
-                schedules_by_aircraft.setdefault(aid, []).append(s)
-                status_int = _schedule_status_int(s)
-                if status_int not in (9, 11):
-                    active_aircraft_ids.add(aid)
-
-            if STATUS_LOG_CHANNEL_ID:
-                await self._sync_fleet_status_logs(model, fleet_by_id, schedules_by_aircraft)
-
-            if not ROUTE_EXHAUSTION_CHANNEL_ID:
-                return
-
-            await model.sync_aircraft_route_availability(aircraft_rows, active_aircraft_ids)
-            pending = await model.list_pending_route_exhaustion_alerts()
-            if not pending:
-                return
-
-            channel = self.bot.get_channel(ROUTE_EXHAUSTION_CHANNEL_ID)
-            if channel is None:
-                try:
-                    channel = await self.bot.fetch_channel(ROUTE_EXHAUSTION_CHANNEL_ID)
-                except Exception:
-                    log.warning("Could not resolve ROUTE_EXHAUSTION_CHANNEL_ID %s", ROUTE_EXHAUSTION_CHANNEL_ID)
-                    return
-
-            cutoff = datetime.now(timezone.utc) - timedelta(days=DEMAND_HISTORY_DAYS)
-            role_prefix = f"<@&{ROUTE_EXHAUSTION_ROLE_ID}> " if ROUTE_EXHAUSTION_ROLE_ID else ""
-
-            for aircraft in pending:
-                aid = str(aircraft["aircraft_id"])
-                reg = _norm_reg(aircraft["registration"])
-                ac_schedules = schedules_by_aircraft.get(aid, [])
-                recent_count = 0
-                has_timestamps = False
-                for s in ac_schedules:
-                    if _schedule_status_int(s) != 11:
-                        continue
-                    dt = _parse_utc_dt(
-                        _get(s, "actual_arrival_utc")
-                        or _get(s, "actualArrivalUtc")
-                        or _get(s, "arrival_utc")
-                        or _get(s, "scheduled_arrival_utc")
-                    )
-                    if dt is not None:
-                        has_timestamps = True
-                        if dt >= cutoff:
-                            recent_count += 1
-
-                if not has_timestamps:
-                    demand_label = "Demand unknown"
-                else:
-                    demand_level = _demand_level(recent_count)
-                    flight_word = "flight" if recent_count == 1 else "flights"
-                    count_label = (
-                        f"{MAX_DEMAND_COUNT_BEFORE_CAPPING}+"
-                        if recent_count >= MAX_DEMAND_COUNT_BEFORE_CAPPING
-                        else str(recent_count)
-                    )
-                    demand_label = f"{demand_level} Demand · {count_label} {flight_word} in {DEMAND_HISTORY_DAYS} days"
-
-                msg = (
-                    f"{role_prefix}**Scheduled routes finished "
-                    f"for {reg} · ({demand_label}).** "
-                    "Please add more routes."
-                )
-
-                try:
-                    await channel.send(
-                        msg,
-                        allowed_mentions=discord.AllowedMentions(
-                            roles=bool(ROUTE_EXHAUSTION_ROLE_ID)
-                        ),
-                    )
-                    await model.mark_route_exhaustion_alert_sent(aid)
-                except (discord.Forbidden, discord.HTTPException):
-                    log.exception("Could not post route exhaustion alert for aircraft %s", aid)
+            if RECOVERY_CHANNEL_ID:
+                await self._sync_stopped_monitors(oryxgate)
+            if STATUS_LOG_CHANNEL_ID or ROUTE_EXHAUSTION_CHANNEL_ID:
+                await self._sync_aircraft_alerts(oryxgate)
         except Exception:
-            log.exception("Route exhaustion check failed.")
+            log.exception("Unexpected error in StoppedFlightMonitor.monitor_loop")
 
-    async def _sync_fleet_status_logs(
-        self,
-        model: Any,
-        fleet_by_id: dict[str, Any],
-        schedules_by_aircraft: dict[str, list[Any]],
-    ) -> None:
-        """Post changed fleet aircraft statuses to STATUS_LOG_CHANNEL_ID (callsign only, no mentions)."""
-        if not await model.has_aircraft_status_table():
+    @monitor_loop.before_loop
+    async def before_monitor_loop(self):
+        await self.bot.wait_until_ready()
+
+    async def _sync_stopped_monitors(self, oryxgate: Any) -> None:
+        channel = await self._resolve_channel(RECOVERY_CHANNEL_ID)
+        if channel is None:
             return
 
-        channel = self.bot.get_channel(STATUS_LOG_CHANNEL_ID)
-        if channel is None:
+        # 1. Post alerts for newly detected unannounced stopped flights
+        try:
+            due_resp = await oryxgate.get_monitors(
+                monitor_type="stopped",
+                needs_notification=True,
+                limit=50,
+            )
+            due_monitors = (due_resp.get("data") or {}).get("monitors") or []
+        except OryxGateError as exc:
+            log.warning("Could not fetch due stopped monitors from OryxGate: %s", exc)
+            due_monitors = []
+
+        for monitor in due_monitors:
+            schedule_id = str(monitor.get("schedule_id") or "").strip()
+            reg = _norm_reg(monitor.get("registration") or "")
+            if not schedule_id or not reg:
+                continue
+            if monitor.get("alert_message_id") or schedule_id in self._announced_schedules:
+                continue
+
+            snapshot = monitor.get("snapshot") or {}
+            embed = _build_stopped_embed(
+                reg,
+                callsign=snapshot.get("callsign"),
+                origin=snapshot.get("origin_icao"),
+                destination=snapshot.get("destination_icao"),
+                timestamp=_parse_utc_dt(monitor.get("timer_started_at")),
+            )
+            view = StoppedFlightClaimView(reg, schedule_id=schedule_id)
             try:
-                channel = await self.bot.fetch_channel(STATUS_LOG_CHANNEL_ID)
+                msg = await channel.send(embed=embed, view=view)
             except (discord.Forbidden, discord.HTTPException):
-                log.warning("Could not access fleet status log channel %s", STATUS_LOG_CHANNEL_ID)
-                return
-
-        prev_by_id = await model.get_aircraft_statuses()
-        prev_by_reg = await model.get_aircraft_statuses_by_reg()
-        pilots_model = getattr(self.bot, "pilots_model", None)
-        pilot_cache: dict[str, Optional[str]] = {}
-        changed_lines: list[str] = []
-
-        for aid, ac in fleet_by_id.items():
-            reg = _norm_reg(_get(ac, "registration") or "")
-            if not reg:
-                continue
-            ac_scheds = schedules_by_aircraft.get(aid, [])
-            status_text = _derive_fleet_status_text(ac, ac_scheds)
-            norm_key = reg.replace("-", "")
-            old_status = prev_by_id.get(aid) or prev_by_reg.get(norm_key)
-
-            if old_status == status_text:
+                log.exception("Could not post stopped-flight alert for %s (%s)", reg, schedule_id)
                 continue
 
-            await model.set_aircraft_status(aid, reg, status_text)
-            if old_status is None:
-                # Seed initial baseline without spamming the channel on first run
-                continue
-
-            active_sched = _get(ac, "active_schedule")
-            if not isinstance(active_sched, dict):
-                active_sched = next(
-                    (s for s in ac_scheds if _schedule_status_int(s) not in (9, 11, None)),
-                    None,
+            self._announced_schedules.add(schedule_id)
+            try:
+                await oryxgate.ack_monitor(
+                    schedule_id,
+                    alert_channel_id=str(channel.id),
+                    alert_message_id=str(msg.id),
+                )
+            except OryxGateError as exc:
+                log.warning(
+                    "Posted stopped alert for %s (%s) but ack_monitor failed: %s",
+                    reg,
+                    schedule_id,
+                    exc,
                 )
 
-            callsign: Optional[str] = None
-            crew = (_get(active_sched, "crew") or []) if active_sched else []
-            if crew and pilots_model is not None:
-                uid = _crew_user_id(crew[0])
-                if uid:
-                    if uid not in pilot_cache:
-                        try:
-                            pilot_row = await pilots_model.get_pilot_by_ifuserid(uid)
-                            pilot_cache[uid] = (
-                                str(pilot_row.get("callsign") or "").strip()
-                                if pilot_row
-                                else None
-                            )
-                        except Exception:
-                            pilot_cache[uid] = None
-                    callsign = pilot_cache.get(uid)
-
-            changed_lines.append(_format_fleet_log_line(reg, status_text, active_sched, callsign))
-
-        if not changed_lines:
+        # 2. Close embeds for stopped flights that have been claimed or resolved
+        try:
+            all_resp = await oryxgate.get_monitors(monitor_type="stopped", limit=100)
+            all_monitors = (all_resp.get("data") or {}).get("monitors") or []
+        except OryxGateError as exc:
+            log.warning("Could not fetch stopped monitors for close sync: %s", exc)
             return
 
-        chunk = ""
-        for line in changed_lines:
-            candidate = f"{chunk}\n{line}" if chunk else line
-            if len(candidate) > 1900:
-                await channel.send(chunk, allowed_mentions=discord.AllowedMentions.none())
-                chunk = line
-            else:
-                chunk = candidate
-        if chunk:
-            await channel.send(chunk, allowed_mentions=discord.AllowedMentions.none())
+        for monitor in all_monitors:
+            schedule_id = str(monitor.get("schedule_id") or "").strip()
+            reg = _norm_reg(monitor.get("registration") or "")
+            lifecycle = str(monitor.get("lifecycle") or "").strip().lower()
+            alert_channel_id = str(monitor.get("alert_channel_id") or "").strip()
+            alert_message_id = str(monitor.get("alert_message_id") or "").strip()
+            if not schedule_id or not reg or lifecycle not in _CLOSED_STOPPED_LIFECYCLES:
+                continue
+            if not alert_channel_id.isdigit() or not alert_message_id.isdigit():
+                continue
 
-    @route_exhaustion_loop.before_loop
-    async def before_route_exhaustion_loop(self):
-        await self.bot.wait_until_ready()
+            close_key = (schedule_id, lifecycle)
+            if close_key in self._closed_alerts:
+                continue
+
+            alert_channel = await self._resolve_channel(int(alert_channel_id))
+            if alert_channel is None:
+                continue
+
+            try:
+                message = await alert_channel.fetch_message(int(alert_message_id))
+            except discord.NotFound:
+                self._closed_alerts.add(close_key)
+                continue
+            except (discord.Forbidden, discord.HTTPException):
+                log.debug("Could not fetch stopped alert message %s", alert_message_id, exc_info=True)
+                continue
+
+            if _message_already_closed(message):
+                self._closed_alerts.add(close_key)
+                continue
+
+            if lifecycle == "claimed":
+                pilot_label = await self._pilot_label_for_if_user(monitor.get("claim_user_id"))
+                await self._mark_message_closed(
+                    message,
+                    reg,
+                    schedule_id=schedule_id,
+                    title_suffix=f"Claimed by {pilot_label}",
+                    note=f"Claimed for recovery by **{pilot_label}**.",
+                    button_label=f"Claimed by {pilot_label}"[:80],
+                )
+            else:
+                await self._mark_message_closed(
+                    message,
+                    reg,
+                    schedule_id=schedule_id,
+                    title_suffix="Resolved / No Longer Stopped",
+                    note="Original crew resumed/landed or no active stopped flight remains.",
+                    button_label="Resolved / Landed",
+                )
+            self._closed_alerts.add(close_key)
+
+    async def _sync_aircraft_alerts(self, oryxgate: Any) -> None:
+        try:
+            alerts_resp = await oryxgate.get_alerts()
+            alerts = (alerts_resp.get("data") or {}).get("alerts") or []
+        except OryxGateError as exc:
+            log.warning("Could not fetch aircraft alerts from OryxGate: %s", exc)
+            return
+
+        if not alerts:
+            return
+
+        # 1. Status change feed (seeded silently on first poll)
+        if STATUS_LOG_CHANNEL_ID:
+            changed_lines: list[str] = []
+            for alert in alerts:
+                aid = str(alert.get("aircraft_id") or "").strip()
+                reg = _norm_reg(alert.get("registration") or "")
+                status_text = str(alert.get("status_text") or "").strip()
+                if not aid or not reg or not status_text:
+                    continue
+                prev = self._last_status_by_id.get(aid)
+                self._last_status_by_id[aid] = status_text
+                if self._status_seeded and prev is not None and prev != status_text:
+                    changed_lines.append(_format_fleet_log_line(reg, status_text))
+            self._status_seeded = True
+
+            if changed_lines:
+                status_channel = await self._resolve_channel(STATUS_LOG_CHANNEL_ID)
+                if status_channel is not None:
+                    chunk = ""
+                    for line in changed_lines:
+                        candidate = f"{chunk}\n{line}" if chunk else line
+                        if len(candidate) > 1900:
+                            await status_channel.send(chunk, allowed_mentions=discord.AllowedMentions.none())
+                            chunk = line
+                        else:
+                            chunk = candidate
+                    if chunk:
+                        await status_channel.send(chunk, allowed_mentions=discord.AllowedMentions.none())
+
+        # 2. Route exhaustion alerts
+        if not ROUTE_EXHAUSTION_CHANNEL_ID:
+            return
+
+        pending = [
+            alert for alert in alerts
+            if not alert.get("has_active_routes") and not alert.get("route_alert_sent")
+        ]
+        if not pending:
+            return
+
+        channel = await self._resolve_channel(ROUTE_EXHAUSTION_CHANNEL_ID)
+        if channel is None:
+            return
+
+        cutoff = datetime.now(timezone.utc) - timedelta(days=DEMAND_HISTORY_DAYS)
+        role_prefix = f"<@&{ROUTE_EXHAUSTION_ROLE_ID}> " if ROUTE_EXHAUSTION_ROLE_ID else ""
+
+        for alert in pending:
+            aid = str(alert.get("aircraft_id") or "").strip()
+            reg = _norm_reg(alert.get("registration") or "")
+            if not aid or not reg:
+                continue
+
+            demand_label = await self._compute_demand_label(oryxgate, aid, cutoff)
+            msg = (
+                f"{role_prefix}**Scheduled routes finished "
+                f"for {reg} · ({demand_label}).** "
+                "Please add more routes."
+            )
+            try:
+                await channel.send(
+                    msg,
+                    allowed_mentions=discord.AllowedMentions(
+                        roles=bool(ROUTE_EXHAUSTION_ROLE_ID)
+                    ),
+                )
+                await oryxgate.ack_alert(aid)
+            except (discord.Forbidden, discord.HTTPException, OryxGateError):
+                log.exception("Could not post/ack route exhaustion alert for aircraft %s", aid)
+
+    async def _compute_demand_label(
+        self,
+        oryxgate: Any,
+        aircraft_id: str,
+        cutoff: datetime,
+    ) -> str:
+        try:
+            sched_resp = await oryxgate.get_aircraft_schedules(aircraft_id, include_inactive=True)
+            ac_schedules = (sched_resp.get("data") or {}).get("schedules") or []
+        except OryxGateError:
+            return "Demand unknown"
+
+        recent_count = 0
+        has_timestamps = False
+        for s in ac_schedules:
+            if _schedule_status_int(s) != 11:
+                continue
+            dt = _parse_utc_dt(
+                _get(s, "actual_arrival_utc")
+                or _get(s, "actualArrivalUtc")
+                or _get(s, "arrival_utc")
+                or _get(s, "scheduled_arrival_utc")
+            )
+            if dt is not None:
+                has_timestamps = True
+                if dt >= cutoff:
+                    recent_count += 1
+
+        if not has_timestamps:
+            return "Demand unknown"
+        demand_level = _demand_level(recent_count)
+        flight_word = "flight" if recent_count == 1 else "flights"
+        count_label = (
+            f"{MAX_DEMAND_COUNT_BEFORE_CAPPING}+"
+            if recent_count >= MAX_DEMAND_COUNT_BEFORE_CAPPING
+            else str(recent_count)
+        )
+        return f"{demand_level} Demand · {count_label} {flight_word} in {DEMAND_HISTORY_DAYS} days"
 
     @app_commands.command(
         name="announce-stopped-flight",
-        description="Post an anonymous system-style stopped-flight recovery alert (0 API calls).",
+        description="Manual fallback: post a stopped-flight recovery alert (0 API calls).",
     )
     @app_commands.default_permissions(manage_messages=True)
     @app_commands.describe(
@@ -504,45 +531,19 @@ class StoppedFlightMonitor(commands.Cog):
             await interaction.followup.send("❌ Please provide a valid aircraft registration.", ephemeral=True)
             return
 
-        target_channel = channel
-        if target_channel is None and RECOVERY_CHANNEL_ID:
-            target_channel = self.bot.get_channel(RECOVERY_CHANNEL_ID)
-            if target_channel is None:
-                try:
-                    target_channel = await self.bot.fetch_channel(RECOVERY_CHANNEL_ID)
-                except Exception:
-                    target_channel = None
-        if target_channel is None:
-            target_channel = interaction.channel
-
+        target_channel = channel or await self._resolve_channel(RECOVERY_CHANNEL_ID) or interaction.channel
         if target_channel is None:
             await interaction.followup.send("❌ Could not resolve a target channel.", ephemeral=True)
             return
 
-        route_str = (
-            f"`{origin.strip().upper()} → {destination.strip().upper()}`"
-            if origin and destination
-            else "See active IF Live schedule"
+        embed = _build_stopped_embed(
+            reg,
+            callsign=callsign,
+            origin=origin,
+            destination=destination,
+            notes=notes,
         )
-        embed = discord.Embed(
-            title=f"🛑 Stopped Flight Recovery · {reg}",
-            description=(
-                "An aircraft has been detected **stopped in air** and is available for recovery.\n"
-                "Click **✈️ Claim & Recover** below to take over the flight."
-            ),
-            color=discord.Color.red(),
-            timestamp=datetime.now(timezone.utc),
-        )
-        embed.add_field(name="Aircraft", value=f"**{reg}**", inline=True)
-        embed.add_field(name="Callsign", value=f"`{callsign.strip().upper()}`" if callsign else "Active leg", inline=True)
-        embed.add_field(name="Route", value=route_str, inline=True)
-        if notes:
-            embed.add_field(name="Notes", value=notes[:500], inline=False)
-        embed.set_footer(text="Qatari Virtual · Flight Operations")
-
-        view = StoppedFlightClaimView(reg)
-        await target_channel.send(embed=embed, view=view)
-
+        await target_channel.send(embed=embed, view=StoppedFlightClaimView(reg))
         await interaction.followup.send(
             f"✅ Posted stopped-flight alert for **{reg}** in {target_channel.mention}.",
             ephemeral=True,
@@ -557,14 +558,16 @@ class StoppedFlightMonitor(commands.Cog):
         if not custom_id.startswith("stopped_claim:"):
             return
 
-        reg = _norm_reg(custom_id.split(":", 1)[1])
+        parts = custom_id.split(":", 2)
+        reg = _norm_reg(parts[1] if len(parts) > 1 else "")
+        schedule_id = parts[2].strip() if len(parts) > 2 and parts[2].strip() else None
         await interaction.response.defer(ephemeral=True, thinking=True)
 
         pilots_model = getattr(self.bot, "pilots_model", None)
-        manager = getattr(self.bot, "if_live_manager", None)
-        if pilots_model is None or manager is None or not ORG_ID:
+        oryxgate = self._get_oryxgate()
+        if pilots_model is None or oryxgate is None:
             await interaction.followup.send(
-                "❌ Live API or pilot database is unavailable right now.",
+                "❌ OryxGate or pilot database is unavailable right now.",
                 ephemeral=True,
             )
             return
@@ -578,74 +581,80 @@ class StoppedFlightMonitor(commands.Cog):
             )
             return
 
-        try:
-            async with await manager.get_client(TOKEN_OWNER_ID) as client:
-                fleet = await client.list_organization_aircraft(ORG_ID)
-                aircraft = next(
-                    (ac for ac in (fleet or []) if _norm_reg(_get(ac, "registration", "")) == reg),
-                    None,
+        if not schedule_id:
+            try:
+                monitors_resp = await oryxgate.get_monitors(
+                    monitor_type="stopped",
+                    registration_or_id=reg,
+                    limit=10,
                 )
-                if aircraft is None:
-                    await interaction.followup.send(
-                        f"❌ Aircraft **{reg}** was not found in the organization fleet.",
-                        ephemeral=True,
-                    )
-                    return
-
-                aircraft_id = str(_get(aircraft, "id") or "")
-                position = await client.get_aircraft_position(aircraft_id)
-                schedules = await client.list_aircraft_schedules(aircraft_id)
-
-                pos_state = int(_get(position, "state", 0) or 0)
-                is_on_ground = bool(_get(position, "is_on_ground", False))
-                in_flight_sched = next(
+                candidates = (monitors_resp.get("data") or {}).get("monitors") or []
+                open_monitor = next(
                     (
-                        s for s in (schedules or [])
-                        if int(_get(s, "status", 0) or 0) == IN_FLIGHT_SCHEDULE_STATUS
+                        m for m in candidates
+                        if str(m.get("lifecycle") or "").lower() in _OPEN_STOPPED_LIFECYCLES
                     ),
                     None,
                 )
+                schedule_id = str(open_monitor.get("schedule_id") or "").strip() if open_monitor else None
+            except OryxGateError as exc:
+                log.warning("Could not look up stopped monitor for %s: %s", reg, exc)
+                await interaction.followup.send(
+                    f"❌ Could not reach OryxGate to check **{reg}**: {exc}",
+                    ephemeral=True,
+                )
+                return
 
-                # Stale / Already-Landed Guard
-                if is_on_ground or pos_state in (1, 2) or in_flight_sched is None:
-                    await self._mark_message_closed(
-                        interaction.message,
-                        reg,
-                        title_suffix="Resolved / No Longer Stopped",
-                        note="Original crew resumed/landed or no active in-flight schedule remains.",
-                        button_label="Resolved / Landed",
-                    )
-                    await interaction.followup.send(
-                        f"ℹ️ **{reg}** is no longer stopped in air (already landed, flying, or schedule closed).",
-                        ephemeral=True,
-                    )
-                    return
+        if not schedule_id:
+            await self._mark_message_closed(
+                interaction.message,
+                reg,
+                title_suffix="Resolved / No Longer Stopped",
+                note="No open stopped-flight monitor remains for this aircraft.",
+                button_label="Resolved / Landed",
+            )
+            await interaction.followup.send(
+                f"ℹ️ **{reg}** is no longer stopped in air (already landed, flying, or schedule closed).",
+                ephemeral=True,
+            )
+            return
 
-                schedule_id = str(_get(in_flight_sched, "id") or "")
-                existing_crew = list(_get(in_flight_sched, "crew", []) or [])
-                for member in existing_crew:
-                    uid = _crew_user_id(member)
-                    if uid and uid != pilot_if_id:
-                        try:
-                            await client.remove_crew(schedule_id, uid)
-                        except Exception:
-                            log.warning("Could not remove crew %s from schedule %s", uid, schedule_id)
-
-                if not any(_crew_user_id(m) == pilot_if_id for m in existing_crew):
-                    await client.assign_crew(schedule_id, pilot_if_id, 0)
-
-        except Exception as exc:
-            log.exception("Failed claiming stopped flight %s", reg)
+        try:
+            await oryxgate.claim_monitor(schedule_id, pilot_if_id)
+        except OryxGateConflictError:
+            await self._mark_message_closed(
+                interaction.message,
+                reg,
+                schedule_id=schedule_id,
+                title_suffix="Resolved / Already Claimed",
+                note="This stopped flight is already claimed or no longer stopped.",
+                button_label="Closed / Claimed",
+            )
+            await interaction.followup.send(
+                f"ℹ️ **{reg}** is already claimed or no longer stopped in air.",
+                ephemeral=True,
+            )
+            return
+        except OryxGateNotFoundError:
+            await interaction.followup.send(
+                f"❌ No stopped-flight monitor found for **{reg}** (`{schedule_id}`).",
+                ephemeral=True,
+            )
+            return
+        except OryxGateError as exc:
+            log.warning("Failed claiming stopped monitor %s (%s): %s", reg, schedule_id, exc)
             await interaction.followup.send(
                 f"❌ Could not claim **{reg}** right now: {exc}",
                 ephemeral=True,
             )
             return
 
-        pilot_label = (pilot.get("callsign") or interaction.user.display_name)
+        pilot_label = pilot.get("callsign") or interaction.user.display_name
+        self._closed_alerts.add((schedule_id, "claimed"))
         await self._mark_message_closed(
             interaction.message,
             reg,
+            schedule_id=schedule_id,
             title_suffix=f"Claimed by {pilot_label}",
             note=f"Claimed for recovery by {interaction.user.mention} (**{pilot_label}**).",
             button_label=f"Claimed by {pilot_label}"[:80],
@@ -660,6 +669,7 @@ class StoppedFlightMonitor(commands.Cog):
         message: Optional[discord.Message],
         reg: str,
         *,
+        schedule_id: Optional[str] = None,
         title_suffix: str,
         note: str,
         button_label: str,
@@ -667,11 +677,23 @@ class StoppedFlightMonitor(commands.Cog):
         if message is None:
             return
         try:
-            embed = message.embeds[0].copy() if message.embeds else discord.Embed(title=f"🛑 Stopped Flight · {reg}")
+            embed = (
+                message.embeds[0].copy()
+                if message.embeds
+                else discord.Embed(title=f"🛑 Stopped Flight · {reg}")
+            )
             embed.title = f"🛑 {reg} · {title_suffix}"[:256]
             embed.color = discord.Color.green() if "Claimed" in title_suffix else discord.Color.light_grey()
             embed.add_field(name="Status", value=note[:1024], inline=False)
-            await message.edit(embed=embed, view=StoppedFlightClaimView(reg, disabled=True, label=button_label))
+            await message.edit(
+                embed=embed,
+                view=StoppedFlightClaimView(
+                    reg,
+                    schedule_id=schedule_id,
+                    disabled=True,
+                    label=button_label,
+                ),
+            )
         except Exception:
             log.debug("Could not update stopped-flight message %s", getattr(message, "id", "?"), exc_info=True)
 
