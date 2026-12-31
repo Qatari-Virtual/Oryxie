@@ -36,6 +36,60 @@ def _get(obj, key, default=None):
     return getattr(obj, key, default)
 
 
+def _normalize_icao(raw_icao: Any, model_name: str = "") -> str:
+    """Return a valid ICAO code, deriving common codes when aircraft.icao is 'XXXX'."""
+    icao = str(raw_icao or "").strip().upper()
+    if icao and icao not in ("XXXX", "UNKNOWN", "N/A"):
+        return icao
+    name = str(model_name or "").upper()
+    for token, code in (
+        ("787-9", "B789"),
+        ("787-8", "B788"),
+        ("787-10", "B78X"),
+        ("777-300ER", "B77W"),
+        ("777-200LR", "B77L"),
+        ("777-200ER", "B772"),
+        ("777F", "B77F"),
+        ("737-800", "B738"),
+        ("747-8", "B748"),
+        ("A350-1000", "A35K"),
+        ("A35K", "A35K"),
+        ("A350-900", "A359"),
+        ("A380", "A388"),
+        ("A330-300", "A333"),
+        ("A330-200", "A332"),
+        ("A321 NEO", "A21N"),
+        ("A321", "A321"),
+    ):
+        if token in name:
+            return code
+    return "Unknown"
+
+
+def _extract_oryxgate_org_ids(payload: Any) -> set[str]:
+    """Extract lowercased organization aircraft UUIDs from an OryxGate /fleet/live payload."""
+    if isinstance(payload, dict):
+        data = payload.get("data", payload)
+        if isinstance(data, dict):
+            items = data.get("aircraft")
+            if not isinstance(items, list):
+                items = next((v for v in data.values() if isinstance(v, list)), [])
+        elif isinstance(data, list):
+            items = data
+        else:
+            items = []
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        items = []
+
+    return {
+        str(item.get("aircraft_id") or "").strip().casefold()
+        for item in items
+        if isinstance(item, dict) and str(item.get("aircraft_id") or "").strip()
+    }
+
+
 def _format_fleet_multiplier_summary(result: dict) -> str:
     """Summarize the awarded fleet multipliers for single or dual-pilot submissions."""
     p1 = result.get("pilot1_result") or {}
@@ -1019,7 +1073,12 @@ class FleetPirepCog(commands.Cog):
         return self._pirep_service
 
     async def _get_live_fleet_frames(self) -> Dict[str, dict]:
-        """Fetch active fleet registrations from IF Live and enrich with DB aircraft/livery data."""
+        """Load fleet frames from MySQL (live_aircraft JOIN aircraft) as single source of truth.
+
+        When OryxGate is configured and reachable, only frames whose
+        ``if_organization_aircraft_id`` is currently present in OryxGate are
+        included so removed/retired frames stay hidden automatically.
+        """
         now = time.monotonic()
         if self.fleet_frames and (now - self._fleet_at < FLEET_CACHE_SECONDS):
             return self.fleet_frames
@@ -1028,6 +1087,50 @@ class FleetPirepCog(commands.Cog):
             now = time.monotonic()
             if self.fleet_frames and (now - self._fleet_at < FLEET_CACHE_SECONDS):
                 return self.fleet_frames
+
+            live_aircraft_model = getattr(self.bot, "live_aircraft_model", None)
+            if live_aircraft_model is not None:
+                try:
+                    db_rows = await live_aircraft_model.get_all_fleet_frames(only_with_org_id=True)
+                    active_org_ids: Optional[set[str]] = None
+                    oryxgate = getattr(self.bot, "oryxgate_manager", None)
+                    if oryxgate is not None and getattr(oryxgate, "is_configured", False):
+                        try:
+                            payload = await oryxgate.get_live_fleet()
+                            parsed_ids = _extract_oryxgate_org_ids(payload)
+                            if parsed_ids:
+                                active_org_ids = parsed_ids
+                        except Exception as og_exc:
+                            logger.warning(
+                                "OryxGate fleet check failed; returning all live_aircraft rows with org UUIDs: %s",
+                                og_exc,
+                            )
+
+                    mysql_frames: Dict[str, dict] = {}
+                    for row in db_rows or []:
+                        reg = str(row.get("registration") or "").strip()
+                        org_id = str(row.get("if_organization_aircraft_id") or "").strip()
+                        if not reg or not org_id:
+                            continue
+                        if active_org_ids is not None and org_id.casefold() not in active_org_ids:
+                            continue
+                        model_name = str(row.get("catalog_name") or "").strip()
+                        icao = _normalize_icao(row.get("catalog_icao"), model_name)
+                        livery = str(row.get("catalog_livery") or "VA Fleet").strip()
+                        mysql_frames[reg] = {
+                            "icao": icao,
+                            "model": model_name or icao,
+                            "livery": livery,
+                            "aircraft_id": row.get("aircraft_type_id"),
+                            "if_org_aircraft_id": org_id,
+                        }
+
+                    if mysql_frames:
+                        self.fleet_frames = mysql_frames
+                        self._fleet_at = time.monotonic()
+                        return self.fleet_frames
+                except Exception as exc:
+                    logger.error("Error loading fleet frames from live_aircraft: %s", exc)
 
             org_id = os.getenv("IF_ORGANIZATION_ID", "").strip() or ORG_ID
             manager = getattr(self.bot, "if_live_manager", None)
@@ -1061,19 +1164,16 @@ class FleetPirepCog(commands.Cog):
                         continue
                     if_id = str(_get(ac, "content_aircraft_id", "") or _get(ac, "aircraft_id", "") or "").strip()
                     db_row = fleet_db_map.get(if_id) or {}
-
-                    icao = (
-                        db_row.get("icao")
-                        or db_row.get("name")
-                        or "Unknown"
-                    )
+                    model_name = str(db_row.get("name") or "").strip()
+                    icao = _normalize_icao(db_row.get("icao"), model_name)
                     livery = (
                         db_row.get("liveryname")
                         or db_row.get("livery")
                         or "VA Fleet"
                     )
                     live_frames[reg] = {
-                        "icao": str(icao).strip(),
+                        "icao": icao,
+                        "model": model_name or icao,
                         "livery": str(livery).strip(),
                         "aircraft_id": db_row.get("id"),
                         "if_org_aircraft_id": str(_get(ac, "id", "") or "").strip(),
@@ -1145,6 +1245,7 @@ class FleetPirepCog(commands.Cog):
                 f for f in frames
                 if query in f.upper()
                 or query in frames_map[f].get('icao', '').upper()
+                or query in frames_map[f].get('model', '').upper()
                 or query in frames_map[f].get('livery', '').upper()
             ]
 

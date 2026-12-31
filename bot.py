@@ -19,6 +19,7 @@ from database.shop_model import ShopModel
 from database.flight_board_model import FlightBoardModel
 from database.mission_module import MissionDB
 from database.va_data_model import RankModel, AircraftModel, MultiplierModel
+from database.live_aircraft_model import LiveAircraftModel
 from api.manager import InfiniteFlightAPIManager
 from api.crewcenter_manager import CrewCenterAPIManager
 from api.if_live_manager import IFLiveManager
@@ -89,6 +90,7 @@ class MyBot(commands.Bot):
         # VA Data Models
         self.rank_model: RankModel = None
         self.aircraft_model: AircraftModel = None
+        self.live_aircraft_model: LiveAircraftModel = None
         self.multiplier_model: MultiplierModel = None
         self.if_api_manager: InfiniteFlightAPIManager = None
         self.cc_api_manager: CrewCenterAPIManager = None
@@ -147,6 +149,7 @@ class MyBot(commands.Bot):
         # Initialize VA Data Models
         self.rank_model = RankModel(self.db_manager)
         self.aircraft_model = AircraftModel(self.db_manager)
+        self.live_aircraft_model = LiveAircraftModel(self.db_manager)
         self.multiplier_model = MultiplierModel(self.db_manager)
         
         # --- Initialize Flight Data ---
@@ -274,6 +277,7 @@ class MyBot(commands.Bot):
             "cogs.flight_board_cog",
             "cogs.monthly_stats",
             "cogs.fleet_pirep_cog",
+            "cogs.fleet_registry_monitor",
             "cogs.ascaris_cog",
             "cogs.leaderboard",
             "cogs.notification_cog",
