@@ -17,6 +17,7 @@ class CrewCenterAPIManager:
             raise ValueError("CC_API_KEY or CC_API_BASE_URL not found in environment variables.")
         
         self._session: Optional[aiohttp.ClientSession] = None
+        self.last_error: Optional[str] = None
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -35,12 +36,14 @@ class CrewCenterAPIManager:
 
     async def _request(self, method: str, endpoint: str, **kwargs) -> Any:
         session = await self._get_session()
+        self.last_error = None
         
         params = kwargs.pop('params', {})
         params['apikey'] = self.api_key
         
         url = f"{self.base_url.rstrip('/')}/{endpoint.lstrip('/')}"
         data_payload = kwargs.get('data')
+        response_text = ""
         
         try:
             async with session.request(method, url, params=params, **kwargs) as response:
@@ -54,9 +57,17 @@ class CrewCenterAPIManager:
                 return response_text
                 
         except aiohttp.ClientResponseError as e:
-            print(f"[CC API] Request Error to {url}: {e.status}, message='{e.message}'")
+            body = (response_text or "").strip()
+            snippet = body[:500] + ("..." if len(body) > 500 else "")
+            if snippet:
+                self.last_error = f"HTTP {e.status} ({e.message}): {snippet}"
+                print(f"[CC API] Request Error to {url}: {e.status}, message='{e.message}', body='{snippet}'")
+            else:
+                self.last_error = f"HTTP {e.status} ({e.message}): empty response body"
+                print(f"[CC API] Request Error to {url}: {e.status}, message='{e.message}', body='<empty>'")
             return None
         except Exception as e:
+            self.last_error = f"Connection error: {e}"
             print(f"[CC API] Connection Error to {url}: {e}")
             await self.close()
             return None
