@@ -10,13 +10,13 @@ logger = logging.getLogger(__name__)
 
 
 class DatabaseManager:
-    def __init__(self, bot, database_name=None):
+    def __init__(self, bot, database_name=None, user=None, password=None):
         self.bot = bot
         self._pool = None 
         self._db_config = {
             "host": os.getenv("DB_HOST"),
-            "user": os.getenv("DB_USER"),
-            "password": os.getenv("DB_PASSWORD"),
+            "user": user or os.getenv("DB_USER"),
+            "password": password or os.getenv("DB_PASSWORD"),
             "db": database_name or os.getenv("DB_NAME"),
             "autocommit": True,
             "charset": "utf8mb4",
