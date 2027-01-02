@@ -69,13 +69,14 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
 ## 🛰️ Domain 2: Flight Tracking & Safety Monitoring
 
 ### `stopped_flight_monitor.py` (`StoppedFlightMonitor`)
-- **Primary Responsibility**: Autonomous monitoring of airborne aircraft to detect stalled flights, holding at Top of Descent (TOD), or abandoned flights.
+- **Primary Responsibility**: Thin Discord notifier backed by OryxGate for airborne stopped-flight recovery alerts, fleet status logs, and route-exhaustion alerts.
 - **Key Logic**:
-  - Tracks true flight route breadcrumbs from Infinite Flight API.
-  - Sends 30-minute arrival warnings via DM to the assigned pilot.
-  - Dispatches recovery wave notifications to eligible Fleet-role members if an incident persists.
-  - Posts incident alerts to `STOPPED_FLIGHT_STAFF_CHANNEL_ID`.
-- **Dependencies**: `LiveFleetService`, `StoppedFlightModel`, `dm_logging.py`, `airline_hubs.py`.
+  - Polls OryxGate `GET /api/v1/monitors?monitor_type=stopped&needs_notification=true` every 60 seconds.
+  - Waits **6 hours** from `timer_started_at` before posting `🛑 Stopped Flight Recovery · {REG}` with the `✈️ Claim & Recover` button *(temporary Option 2 gate in Oryxie until `OryxGate#117` enforces `monitor_stopped_hours=6` centrally; cleanup tracked in `Oryxie#335`)*.
+  - Calls `POST /api/v1/monitors/{schedule_id}/claim` on button click and auto-closes embeds once claimed or resolved.
+  - Posts fleet status changes and route-exhaustion alerts from `GET /api/v1/alerts`.
+  - Keeps `/announce-stopped-flight` as a manual staff fallback (0 API calls).
+- **Dependencies**: `OryxGateManager`, `PilotsModel`.
 
 ### `takeoff_window_monitor.py` (`TakeoffWindowMonitor`)
 - **Primary Responsibility**: Enforces takeoff deadline rules after a flight is reserved:

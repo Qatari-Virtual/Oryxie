@@ -128,3 +128,8 @@
     - **Test files:** Zero test files touched or created per user instruction.
   - **2026-12-25 — Doc Alignment Note:**
     - Flagged the `if_stopped_flight_incidents` legacy column names (`one_hour_sent`..`four_hour_sent`) vs. the active **6h / 7h / 8h / 9h** runtime thresholds, and linked [`docs/live-db-cleanup-proposal.md`](./live-db-cleanup-proposal.md).
+  - **2027-01-02 — 6-Hour Stopped-Flight Gate Restored (Option 2 + Tracking Issues):**
+    - The 7h/8h/9h wave escalation remains retired; stopped flights post **one** `🛑 Stopped Flight Recovery · {REG}` alert with `✈️ Claim & Recover` after **6 hours** stopped.
+    - Added temporary `STOPPED_FLIGHT_MIN_HOURS = 6` check against `timer_started_at` in `cogs/stopped_flight_monitor.py` because OryxGate's `_NEEDS_NOTIFICATION` currently omits a time check for `stopped` monitors.
+    - Removed obsolete 7h/9h wave lines from `FLIGHT_RULES` in `cogs/request_flight_cog.py`.
+    - Tracking issues: [`Qatari-Virtual/OryxGate#117`](https://github.com/Qatari-Virtual/OryxGate/issues/117) (enforce `monitor_stopped_hours=6` in OryxGate) and [`Qatari-Virtual/Oryxie#335`](https://github.com/Qatari-Virtual/Oryxie/issues/335) (remove temporary Oryxie gate once `#117` ships).
