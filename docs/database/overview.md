@@ -73,7 +73,7 @@ Models in `database/` inherit or receive `DatabaseManager` and encapsulate all t
    - Per [`AGENTS.md`](../../AGENTS.md), Oryxie does **not** run `CREATE`, `ALTER`, or `DELETE` DDL statements, and no new SQL database or `.sql` schema files should be added inside the repository.
    - All schema changes (including the proposed Live table cleanup in [`docs/live-db-cleanup-proposal.md`](../live-db-cleanup-proposal.md)) are reviewed and executed manually by the CEO on the single shared MySQL database.
 4. **Live Operations Table Notes**:
-   - `if_stopped_flight_incidents` still has legacy column names `one_hour_sent`, `two_hour_sent`, `three_hour_sent`, and `four_hour_sent` even though runtime thresholds moved to **6h / 7h / 8h / 9h**. See [`docs/live-db-cleanup-proposal.md`](../live-db-cleanup-proposal.md) for the full cleanup proposal.
+   - `if_stopped_flight_incidents` is a legacy table whose columns (`one_hour_sent`, `two_hour_sent`, `three_hour_sent`, `four_hour_sent`) reflect the retired 1h–4h / 6h–9h wave flow. Current stopped-flight tracking lives in OryxGate-owned `if_schedule_monitor_state` (`timer_started_at`, `limit_hours`) and posts a single recovery alert after **6 hours** stopped (no 7h/8h/9h waves; see `Qatari-Virtual/OryxGate#117` and `Qatari-Virtual/Oryxie#335`). See [`docs/live-db-cleanup-proposal.md`](../live-db-cleanup-proposal.md) for the full cleanup proposal.
    - `live_if_oauth_tokens` and all other `live_*` tables belong to the shared OryxGate / web platform (`OryxOps` / `CrewCenter`). Do not remove or repurpose them as part of Oryxie monitor cleanups.
 
 ### Feature Routes table

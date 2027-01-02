@@ -208,13 +208,13 @@ These examples show **exactly** what happens step-by-step in real life — **Bef
 - **Today:**
   - `if_stopped_flight_incidents` still has confusing old columns `one_hour_sent`..`four_hour_sent`, while current `cogs/stopped_flight_monitor.py` actually just uses a **manual** `/announce-stopped-flight` command to post a `🛑 Stopped Flight Recovery · A7-APC` embed with **`✈️ Claim & Recover`**.
 - **After cleanup (exact same simple flow, just automatic!):**
-  - `OryxGate` detects `STOPPED` / `STOPPED_TOD` and creates **1 row in `if_schedule_monitor_state`**:
+  - `OryxGate` detects `STOPPED` / `STOPPED_TOD` and creates **1 row in `if_schedule_monitor_state`** (persisting `timer_started_at = aircraft.stopped_since or now` and `limit_hours = 6` once `OryxGate#117` ships):
 
 | schedule_id | monitor_type | registration | lifecycle | timer_started_at | claim_user_id | alert_message_id |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `sch-200` | `stopped` | `A7-APC` | `monitoring` | `2026-12-25 02:00` | `NULL` | `158999888777666` |
 
-  - `Oryxie` sees `alert_message_id IS NULL` and **automatically posts the exact same `🛑 Stopped Flight Recovery · A7-APC` embed + `✈️ Claim & Recover` button** (no staff `/announce-stopped-flight` needed!), then calls `OryxGate` `/ack` to save `alert_message_id = '158999888777666'`.
+  - Once **6 hours** have elapsed since `timer_started_at` (and `alert_message_id IS NULL`), `Oryxie` **automatically posts the `🛑 Stopped Flight Recovery · A7-APC` embed + `✈️ Claim & Recover` button** (no staff `/announce-stopped-flight` needed, and no 7h/8h/9h waves), then calls `OryxGate` `/ack` to save `alert_message_id = '158999888777666'`. *(Temporary 6h gate is enforced in `Oryxie` until [`OryxGate#117`](https://github.com/Qatari-Virtual/OryxGate/issues/117) ships; tracked in [`Oryxie#335`](https://github.com/Qatari-Virtual/Oryxie/issues/335).)*
   - **If Pilot Omar clicks `✈️ Claim & Recover`:** `Oryxie` calls `OryxGate` `/claim` → swaps crew + sets `lifecycle = 'claimed'`, `claim_user_id = 'omar-uuid'` → edits Discord message `158999888777666` to `Claimed by QRV...` and disables the button.
   - **If Ahmed resumes or lands first:** `OryxGate` sets `lifecycle = 'resolved'` → `Oryxie` edits Discord message `158999888777666` to `Resolved / No Longer Stopped` and disables the button.
 
@@ -367,7 +367,7 @@ Only **4 quick approvals** are needed to start:
   - `Oryxie` owns & updates **`if_dm_events`** only (Discord DMs, delivery status, retries, alert `message_id`s).
   - `OryxOps` touches **zero `if_*` tables** (calls `OryxGate` REST API only).
   - Retire **`if_route_ready_schedule_state`** (2,295 rows) once `/fleet/events` is live.
-- [x] **Stopped-Flight Flow Confirmed:** Same `🛑 Stopped Flight Recovery · {REG}` + **`✈️ Claim & Recover`** flow as current `cogs/stopped_flight_monitor.py`, posted **automatically** when `OryxGate` detects `STOPPED` / `STOPPED_TOD` (no Wave 1/2/3 DMs, no 7h/8h/9h escalation).
+- [x] **Stopped-Flight Flow Confirmed:** Same `🛑 Stopped Flight Recovery · {REG}` + **`✈️ Claim & Recover`** flow as current `cogs/stopped_flight_monitor.py`, posted **automatically after 6 hours stopped** when `OryxGate` detects `STOPPED` / `STOPPED_TOD` (no Wave 1/2/3 DMs, no 7h/8h/9h escalation; tracked in [`OryxGate#117`](https://github.com/Qatari-Virtual/OryxGate/issues/117) & [`Oryxie#335`](https://github.com/Qatari-Virtual/Oryxie/issues/335)).
 - [x] **Skip Backfilling Old `if_live_flight_dm_trackers` (681 rows):** Confirmed — future live-tracker DMs use `if_dm_events` (`event_type='live_tracker'`).
 - [ ] **Confirm `airport_coords` wiring in `OryxGate` `fleet.py`:** *(Recommended yes so `nearest_airport_icao` is computed centrally once.)*
 
