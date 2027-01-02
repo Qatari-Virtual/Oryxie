@@ -217,6 +217,12 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
 - **Permissions**: Needs View Channel in the events channel and Create Events in the server.
 - **Dependencies**: `DiscordEventService`, `EventsModel`, `EventsConfig`, `FlightData`, `assets/live_dispatch_center_config.json` (`events`).
 
+### `events_messenger.py` (`EventsMessenger`)
+- **Primary Responsibility**: Posts the Discord messages of Events v2, which staff manage on the Oryxspace website: schedule, claims, reminders, announcements, Discord events and the weekly report. It has no commands. Off until `EVENTS_V2_DB_NAME` is set.
+- **Background Task**: Every 15 seconds, sends the jobs that are due in `events_v2_discord_outbox`. A failed job is tried up to 5 times.
+- **Details**: [`docs/events-v2-progress.md`](../events-v2-progress.md).
+- **Dependencies**: `EventsV2Model`, `services/events_v2_messages.py`.
+
 ### `potw_lotw_voting.py` (`PotwLotwVotingCog`)
 - **Primary Responsibility**: Collects POTW/LOTW entries from the submissions forum, runs staff voting for the Top 3, then runs public voting and announces the winner. `PotwLotwTopicsCog` starts each weekly round.
 - **Buttons**: Members choose POTW or LOTW on their own forum post. If they already have an entry in that category, they can delete the earlier post and enter this one instead, or delete this one. They can also remove their own entry, which deletes the post. Together this is possible once per competition per week. After the cutoff, all entries first go to a thread in the review channel, which pings only the CMO and Marketing Manager. Both of them, and Manager and above, can remove an entry and press **Approve All**, which starts the next step. They are reminded once after 2 hours. With more than 3 entries, the staff role is then pinged and staff vote for up to 3 of them in a thread in the staff channel of the category. With 3 or fewer, the public vote starts right away. Manager and above also pick the finalists if there is still a tie after 2 hours. In the public channel, each member has one vote per category and can move it or take it back. A single entry wins without voting.

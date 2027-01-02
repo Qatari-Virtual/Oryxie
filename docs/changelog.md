@@ -4,6 +4,13 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2027-01-02 — Events v2 Messenger
+
+- New cog `cogs/events_messenger.py` posts the event messages that the Oryxspace website asks for, with `database/events_v2_model.py` and `services/events_v2_messages.py`. It is off until `EVENTS_V2_DB_NAME` is set, and the current events cogs keep working.
+- How it works, the test steps and the cutover checklist are in [`events-v2-progress.md`](./events-v2-progress.md). No database changes from the bot.
+
+---
+
 ## 2027-01-02 — Automatic Discord Events Instead of Scheduled Announcements
 
 - Removed `/schedule-event-announcement`, and the bot no longer posts event announcements. Hosts announce their events themselves.

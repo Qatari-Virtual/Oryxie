@@ -31,6 +31,7 @@ from database.reengagement_model import ReengagementModel
 from database.checkride_model import CheckrideModel
 from database.christmas_model import ChristmasModel
 from database.events_model import EventsModel
+from database.events_v2_model import EventsV2Model
 from database.featured_routes_model import FeaturedRoutesModel
 from database.riddles_model import RiddlesModel
 from database.potw_lotw_model import PotwLotwModel
@@ -82,6 +83,8 @@ class MyBot(commands.Bot):
         self.checkride_model: CheckrideModel = None
         self.christmas_model: ChristmasModel = None
         self.events_model: EventsModel = None
+        self.events_v2_db_manager: DatabaseManager = None
+        self.events_v2_model: EventsV2Model = None
         self.events_service: EventsService = None
         self.featured_routes_model: FeaturedRoutesModel = None
         self.riddles_model: RiddlesModel = None
@@ -143,6 +146,16 @@ class MyBot(commands.Bot):
         self.christmas_model = ChristmasModel(self.db_manager)
         self.events_model = EventsModel(self.db_manager)
         self.events_service = EventsService(self, self.events_model)
+        # Events v2 stays off until its database is configured.
+        events_v2_db_name = os.getenv("EVENTS_V2_DB_NAME", "").strip()
+        if events_v2_db_name:
+            self.events_v2_db_manager = DatabaseManager(
+                self,
+                events_v2_db_name,
+                user=os.getenv("EVENTS_V2_DB_USER"),
+                password=os.getenv("EVENTS_V2_DB_PASSWORD"),
+            )
+            self.events_v2_model = EventsV2Model(self.events_v2_db_manager)
         self.riddles_model = RiddlesModel(self.db_manager)
         self.potw_lotw_model = PotwLotwModel(self.db_manager)
         
@@ -308,6 +321,7 @@ class MyBot(commands.Bot):
             "cogs.event_hosts",
             "cogs.event_extra_requests",
             "cogs.event_discord_events",
+            "cogs.events_messenger",
             "cogs.featured_routes",
             "cogs.oryxgate_test_cog",
             "cogs.talk_cog",
@@ -387,6 +401,8 @@ class MyBot(commands.Bot):
         if self.db_manager:
             await self.db_manager.close()
 
+        if self.events_v2_db_manager:
+            await self.events_v2_db_manager.close()
 
         if self.events_service:
             await self.events_service.close()
