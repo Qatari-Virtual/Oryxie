@@ -1212,25 +1212,27 @@ class PirepFilingService:
 
     async def _has_owd_rank(self, pilot_rank: dict) -> bool:
         """
-        Check if pilot has OneWorld rank or higher.
+        Check if pilot has OneWorld rank (3,000+ hours) or higher.
         
         Args:
             pilot_rank: Dictionary containing rank info from get_pilot_rank
             
         Returns:
-            True if pilot has OWD rank, False otherwise
+            True if pilot has OWD rank (3,000+ hours), False otherwise
         """
         if not pilot_rank:
             return False
         
-        rank_name = pilot_rank.get('name', '').lower()
-        # Check for OneWorld or higher ranks
-        owd_ranks = ['oneworld', 'one world', 'discover']
+        timereq = pilot_rank.get('timereq')
+        if timereq is not None:
+            return int(timereq) >= 3000 * 3600
         
-        # Also check rank level/id - assuming higher IDs = higher ranks
-        rank_id = pilot_rank.get('id', 0)
+        min_hours = pilot_rank.get('min_hours')
+        if min_hours is not None:
+            return float(min_hours) >= 3000
         
-        return rank_name in owd_ranks or rank_id >= 5  # Adjust threshold as needed
+        rank_name = str(pilot_rank.get('name') or '').strip().lower()
+        return rank_name in ('oneworld', 'one world', 'oryx')
 
     async def process_flight_by_type(
         self, 
