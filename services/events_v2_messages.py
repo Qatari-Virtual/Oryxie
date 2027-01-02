@@ -1,21 +1,21 @@
 """The Discord messages of Events v2. `cogs/events_messenger.py` sends them."""
 
-import re
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Optional, Sequence
 
 import discord
 
-from database.events_v2_model import Event, EventLeader
+from database.events_v2_model import Event, EventLeader, ExtraRequest
+from services.events.parser import HOSTING_NOTE
+from services.events_v2_rules import Answer
 
 COLOUR = 0x6A0C2C
 WEBSITE = "Oryxspace"
-DEFAULT_FLIGHT_TIME = timedelta(hours=4)
 MAX_LISTED_EVENTS = 8
 MAX_LISTED_AIRCRAFT = 3
 MAX_AIRCRAFT_NAME = 80
+MAX_REQUEST = 1700  # leaves room for a role mention and the outcome
 # Limits set by Discord
-MAX_MESSAGE = 2000
 MAX_DESCRIPTION = 4096
 MAX_EVENT_NAME = 100
 MAX_EVENT_DESCRIPTION = 1000
@@ -48,6 +48,7 @@ def leader_from_payload(payload: Dict[str, Any]) -> EventLeader:
         callsign=payload["callsign"],
         discord_id=int(payload["discord_id"]) if payload["discord_id"] else None,
         gate=payload.get("gate"),
+        pilot_id=payload["pilot_id"],
     )
 
 
@@ -60,6 +61,7 @@ def build_week_embed(
     monday = week_start_of(week_id)
     footer = "\n\nClaim an event on " + WEBSITE
     footer += f", and talk about it in <#{thread_id}>." if thread_id else "."
+    footer += f"\n\n{HOSTING_NOTE}"
     for show_aircraft in (True, False):
         text = _schedule_text(monday, events, show_aircraft)
         if len(text) + len(footer) <= MAX_DESCRIPTION:
@@ -180,23 +182,84 @@ def claim_cancelled_text(
     return "\n".join(lines)
 
 
-def extra_event_text(
-    event: Event, leader: EventLeader, role_ids: Iterable[int], weekly_claims: int
-) -> str:
+def leader_limit_text(event: Event) -> str:
+    spots = (
+        "1 spot is open"
+        if event.open_spots == 1
+        else f"{event.open_spots} spots are open"
+    )
     return (
-        f"{mention_roles(role_ids)} ℹ️ {leader_text(leader)} now leads "
-        f"**{weekly_claims} events** in the week of "
-        f"{_week_text(week_start_of(event.week_id))}.\n"
-        f"Newest: **{event_name(event)}**, {departure_text(event)}"
-    ).strip()
+        f"**{event_name(event)}** can have {event.max_leaders} leaders now, and {spots}. "
+        f"Claim it on {WEBSITE}."
+    )
 
 
-def time_updated_text(event: Event) -> str:
+# ==================== EXTRA EVENTS ====================
+
+
+def extra_request_text(request: ExtraRequest, event: Event) -> str:
+    """What the CMO gets, with the buttons below it."""
+    leader = leader_from_payload(request.payload["leader"])
+    led_events = ", ".join(
+        _plain(title[:MAX_EVENT_NAME])
+        for title in request.payload["led_events"][:MAX_LISTED_EVENTS]
+    )
+    lines = [
+        f"{leader_text(leader)} asks to lead one more event this week: "
+        f"**{event_name(event)}** ({_route(event)}), {departure_text(event)}.",
+        f"They already lead: {led_events}.",
+    ]
+    if request.payload["reason"]:
+        lines.append(f"Reason: {_plain(request.payload['reason'])}")
+    return "\n".join(lines)[:MAX_REQUEST]
+
+
+def extra_outcome_text(answer: Dict[str, Any]) -> str:
+    """How a request ended, for below the request."""
+    kind = Answer(answer["answer"])
+    if kind in (Answer.APPROVED, Answer.DENIED, Answer.WITHDRAWN):
+        label = {
+            Answer.APPROVED: "Approved",
+            Answer.DENIED: "Declined",
+            Answer.WITHDRAWN: "Request cancelled",
+        }[kind]
+        by = f" by <@{answer['answered_by']}>" if answer["answered_by"] else ""
+        when = discord.utils.format_dt(datetime.fromisoformat(answer["answered_at"]), "F")
+        return f"**{label}**{by} on {when}"
+    return {
+        Answer.FULL: "**Closed:** someone else took the last spot.",
+        Answer.DEPARTED: "**Closed:** the event has departed.",
+        Answer.REMOVED: "**Closed:** the event was removed from the schedule.",
+        Answer.CLAIMED: "**Closed:** they claimed the event without needing approval.",
+    }[kind]
+
+
+def extra_answer_text(answer: Dict[str, Any], event: Event) -> Optional[str]:
+    """The answer for the person who asked, or None if they don't need it."""
+    name = f"**{event_name(event)}**"
+    return {
+        Answer.APPROVED: f"✅ Your request was approved. You now lead {name}.",
+        Answer.DENIED: f"❌ Your request to lead {name} was declined.",
+        Answer.FULL: (
+            f"Someone else took the last spot of {name}, so your request is closed."
+        ),
+        Answer.REMOVED: (
+            f"{name} was removed from the schedule, so your request is closed."
+        ),
+    }.get(Answer(answer["answer"]))
+
+
+def time_updated_text(event: Event, event_url: Optional[str]) -> str:
     leaders = mention_leaders(event.leaders)
     if event.start is None:
         change = f"**{event_name(event)}** has no departure time anymore."
     else:
         change = f"**{event_name(event)}** now departs {departure_text(event)}."
+    if event_url:
+        change += (
+            " I'm updating the Discord event. If you already announced it, please tell "
+            f"everyone about the new time.\n{event_url}"
+        )
     return f"{leaders} 🕐 {change}".strip()
 
 
@@ -216,8 +279,8 @@ def unclaimed_text(event: Event, role_ids: Iterable[int]) -> str:
 def announce_reminder_text(event: Event) -> str:
     return (
         f"{mention_leaders(event.leaders)} 📢 **Announcement time!**\n"
-        f"**{event_name(event)}** departs {departure_text(event)}, and no announcement "
-        f"is scheduled. Please write one on {WEBSITE}."
+        f"**{event_name(event)}** departs {departure_text(event)}. Please announce it now. "
+        f"The text to copy is on {WEBSITE}: open the event and choose Announcement."
     )
 
 
@@ -269,49 +332,58 @@ def build_report_embed(
     return embed
 
 
-# ==================== ANNOUNCEMENT ====================
-
-
-def build_announcement(
-    text: str, mention_ids: Iterable[int], event_url: Optional[str]
-) -> Tuple[List[str], bool]:
-    """The messages to send, and whether the author pings everyone."""
-    text = re.sub(r"@ ?(everyone|here)\b", r"@\1", text.strip())
-    extra = " ".join(f"<@{member_id}>" for member_id in mention_ids)
-    full = "\n\n".join(filter(None, (text, extra, event_url)))
-    return split_message(full), bool(re.search(r"@(everyone|here)\b", text))
-
-
-def split_message(text: str, limit: int = MAX_MESSAGE) -> List[str]:
-    """Split a text that is too long for one message, at a line or word if possible."""
-    parts = []
-    while len(text) > limit:
-        cut = max(text.rfind("\n", 1, limit + 1), 0) or max(
-            text.rfind(" ", 1, limit + 1), 0
-        )
-        cut = cut or limit
-        parts.append(text[:cut].rstrip())
-        text = text[cut:].lstrip()
-    return [part for part in (*parts, text) if part]
-
-
 # ==================== DISCORD EVENT ====================
 
 
-def discord_event_details(event: Event) -> Dict[str, Any]:
+def discord_event_details(event: Event, flight_time: timedelta) -> Dict[str, Any]:
     """What the card in the Discord Events tab shows. Needs a departure time."""
-    lines = [f"**Route:** {_route(event)}"]
-    if event.aircraft:
-        lines.append(f"**Aircraft:** {_aircraft(event)}")
-    if event.ifc_link:
-        lines.append(f"**More information:** {event.ifc_link}")
+    details = event.card_details
+    lines = [
+        f"**{label}:** {' '.join(value.split())}"
+        for label, value in (
+            ("Route", _route(event)),
+            ("Aircraft", details.aircraft or ", ".join(event.aircraft)),
+            ("Server", details.server),
+        )
+        if value.strip()
+    ]
     return {
         "name": " ".join(event.title.split())[:MAX_EVENT_NAME],
-        "description": "\n".join(lines)[:MAX_EVENT_DESCRIPTION],
+        "description": "\n\n".join(filter(None, ("\n".join(lines), details.notes)))[
+            :MAX_EVENT_DESCRIPTION
+        ].strip(),
         "start_time": event.start,
-        "end_time": event.end or event.start + DEFAULT_FLIGHT_TIME,
+        "end_time": event.end or event.start + flight_time,
         "location": _route(event),
     }
+
+
+def event_link_text(event: Event, event_url: str) -> str:
+    return (
+        f"📅 The Discord event for **{event_name(event)}** is ready:\n{event_url}\n\n"
+        "**Please announce your event.** I don't post the announcement for you. The text "
+        f"to copy is on {WEBSITE} and has this link in it: open the event and choose "
+        f"Announcement.\nDeparture: {departure_text(event)}\n\n"
+        "You can also add or change details there, like the aircraft. They're shown in "
+        "the description of the Discord event."
+    )
+
+
+def discord_event_cancelled_text(event: Event) -> str:
+    return (
+        f"I cancelled the Discord event of **{event_name(event)}**, because nobody leads "
+        "it anymore. If someone claims it again, I'll create a new one."
+    )
+
+
+def discord_event_problem_text(
+    event: Event, role_ids: Iterable[int], problem: str
+) -> str:
+    return (
+        f"{mention_leaders(event.leaders)} {mention_roles(role_ids)} I can't make the "
+        f"Discord event of **{event_name(event)}** yet. {problem}\n"
+        "I'll try again every 15 minutes until departure."
+    ).strip()
 
 
 # ==================== HELPERS ====================
