@@ -47,6 +47,7 @@
     "submissions_close_utc": { "weekday": "saturday", "time": "06:00" },
     "public_voting_close_utc": { "weekday": "sunday", "time": "10:00" },
     "finalist_count": 3,
+    "review_reminder_minutes": 120,
     "first_check_minutes": 30,
     "recheck_minutes": 15,
     "manual_pick_after_minutes": 120,

@@ -280,15 +280,35 @@ def is_unclaimed_event_ping(content: str, event: Dict) -> bool:
     return all(line in lines for line in _unclaimed_event_lines(event))
 
 
-def build_schedule_tip(host_ids: Iterable[int], *, is_late: bool) -> str:
-    """Tell the lead how to schedule the announcement, after the time was set."""
-    when = "right after that" if is_late else "24 hours before departure"
-    return (
-        f"{' '.join(f'<@{host_id}>' for host_id in host_ids)} You can schedule your "
-        "announcement with `/schedule-event-announcement`.\n"
-        "The bot will then create the Discord event for you and automatically post "
-        f"the announcement {when}."
+def build_discord_event_tip(
+    host_ids: Iterable[int], event_name: str, create_at: datetime, *, is_late: bool
+) -> str:
+    """Tell the lead when the Discord event is made. Sent with `event_details_view`."""
+    when = (
+        "in a minute"
+        if is_late
+        else f"<t:{int(create_at.timestamp())}:F>, 30 hours before departure"
     )
+    return (
+        f"{' '.join(f'<@{host_id}>' for host_id in host_ids)} I'll create the Discord "
+        f"event for **{event_name}** {when}, and send you its link in a DM. Please put "
+        "that link in your event announcement, because I don't post one for you.\n"
+        "Press the button to add details, like the aircraft. They're only shown in the "
+        "description of the Discord event."
+    )
+
+
+def event_details_view(week_id: str, event_id: str) -> discord.ui.View:
+    """The button that opens the form. `EventDiscordEventsCog` handles the click."""
+    view = discord.ui.View(timeout=None)
+    view.add_item(
+        discord.ui.Button(
+            label="Add Event Details",
+            style=discord.ButtonStyle.primary,
+            custom_id=f"event_details:{week_id}:{event_id}",
+        )
+    )
+    return view
 
 
 def is_announcement_reminder(content: str, claim: Dict) -> bool:
