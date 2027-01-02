@@ -1194,7 +1194,7 @@ class PirepFilingService:
         # 2. Check for One World Route
         self.logger.info("[ASCARIS-AUTO] -> CC Route check failed. Checking for OWD Route...")
         pilot_rank = await self.bot.rank_model.get_pilot_rank(pilot_id)
-        if self._has_owd_rank(pilot_rank):
+        if await self._has_owd_rank(pilot_rank):
             self.logger.info("[ASCARIS-AUTO] -> Pilot has OWD rank. Searching OWD routes.")
             if hasattr(self.bot, 'owd_route_model'):
                 owd_route = await self.bot.owd_route_model.find_route_by_icao(dep, arr)
@@ -1279,7 +1279,7 @@ class PirepFilingService:
             
             # 1. Check pilot rank for OWD access
             pilot_rank = await self.bot.rank_model.get_pilot_rank(pilot_id)
-            if not self._has_owd_rank(pilot_rank):
+            if not await self._has_owd_rank(pilot_rank):
                 self.logger.warning(f"[ASCARIS] Pilot does not have OneWorld rank")
                 result['error'] = "You need OneWorld rank or higher to file OWD flights."
                 return result
@@ -1531,15 +1531,23 @@ class PirepFilingService:
             
             success = response and response.get('status') == 0
             
+            last_error = getattr(self.bot.cc_api_manager, 'last_error', None)
+
             if success:
                 self.logger.info(f"[ASCARIS] PIREP submitted successfully!")
+                error_msg = None
             else:
-                self.logger.warning(f"[ASCARIS] PIREP submission failed: status={response.get('status') if response else 'None'}, message={response.get('message') if response else 'None'}")
+                if response:
+                    error_msg = response.get('message', 'API error')
+                    self.logger.warning(f"[ASCARIS] PIREP submission failed: status={response.get('status')}, message={error_msg}")
+                else:
+                    error_msg = last_error or 'Crew Center returned empty response (400 Bad Request)'
+                    self.logger.warning(f"[ASCARIS] PIREP submission failed: status=None, message={error_msg}")
             
             return {
                 'success': success,
                 'response': response,
-                'error': None if success else (response.get('message', 'API error') if response else 'Crew Center returned empty response (400 Bad Request)')
+                'error': error_msg
             }
             
         except Exception as e:
