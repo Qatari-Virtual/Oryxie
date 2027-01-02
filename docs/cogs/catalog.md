@@ -218,10 +218,11 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
 - **Dependencies**: `DiscordEventService`, `EventsModel`, `EventsConfig`, `FlightData`, `assets/live_dispatch_center_config.json` (`events`).
 
 ### `events_messenger.py` (`EventsMessenger`)
-- **Primary Responsibility**: Posts the Discord messages of Events v2, which staff manage on the Oryxspace website: schedule, claims, reminders, announcements, Discord events and the weekly report. It has no commands. Off until `EVENTS_V2_DB_NAME` is set.
-- **Background Task**: Every 15 seconds, sends the jobs that are due in `events_v2_discord_outbox`. A failed job is tried up to 5 times.
+- **Primary Responsibility**: Posts the Discord messages of Events v2, which staff manage on the Oryxspace website: schedule, claims, reminders, Discord events and the weekly report. It doesn't post announcements. It has no commands. Off until `EVENTS_V2_DB_NAME` is set.
+- **Background Task**: Every 15 seconds, sends the jobs that are due in `events_v2_discord_outbox`. A failed job is tried up to 5 times. Every minute, creates, updates or cancels Discord events and closes requests that can't be approved anymore.
+- **Buttons**: The CMO gets a DM with **Approve** and **Decline** when someone asks to lead more than 2 events in a week.
 - **Details**: [`docs/events-v2-progress.md`](../events-v2-progress.md).
-- **Dependencies**: `EventsV2Model`, `services/events_v2_messages.py`.
+- **Dependencies**: `EventsV2Model`, `services/events_v2_messages.py`, `services/events_v2_rules.py`, `FlightData`.
 
 ### `potw_lotw_voting.py` (`PotwLotwVotingCog`)
 - **Primary Responsibility**: Collects POTW/LOTW entries from the submissions forum, runs staff voting for the Top 3, then runs public voting and announces the winner. `PotwLotwTopicsCog` starts each weekly round.

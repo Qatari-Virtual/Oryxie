@@ -4,6 +4,15 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2027-01-02 — Events v2 Follows the Current Event Rules
+
+- `cogs/events_messenger.py` no longer posts announcements. Leaders copy the text from the website.
+- Leading more than 2 events in a week needs the CMO. They ask on the website, and the CMO gets a DM with Approve and Decline buttons.
+- Discord events are created 30 hours before departure, only for events with a leader, and the leaders get the link in a DM.
+- The weekly schedule has the hosting note. New file `services/events_v2_rules.py`. No database changes. Still off until `EVENTS_V2_DB_NAME` is set.
+
+---
+
 ## 2027-01-02 — Events v2 Messenger
 
 - New cog `cogs/events_messenger.py` posts the event messages that the Oryxspace website asks for, with `database/events_v2_model.py` and `services/events_v2_messages.py`. It is off until `EVENTS_V2_DB_NAME` is set, and the current events cogs keep working.

@@ -1,16 +1,24 @@
 """Database model for Events v2, which staff manage on the Oryxspace website.
 
 The website writes one row in `events_v2_discord_outbox` for every Discord message. The
-bot claims a row, sends the message and saves the result. The tables are created
-manually by the CEO; this module never runs DDL. All times in them are naive UTC.
+bot claims a row, sends the message and saves the result. The bot adds rows itself too,
+for example to send the link of a Discord event once.
+
+Two things have no column of their own. They are rows with the status `sent`, which the
+bot reads but never posts: `event_leader_limit` and `event_card_details`.
+
+The tables are created manually by the CEO; this module never runs DDL. All times in them
+are naive UTC.
 """
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import aiomysql
 
 from .manager import DatabaseManager
 
@@ -19,6 +27,10 @@ RETRY_DELAYS_SECONDS = (60, 120, 240, 480, 900)
 # If the bot stops while it sends a message, the job is free again after this time.
 LEASE = timedelta(minutes=2)
 MAX_ERROR_LENGTH = 1000
+DEFAULT_LEADERS = 1
+WEEKLY_LIMIT = 2  # claim_slot 1-2. Events that the CMO approved get slot 3 or higher.
+# Requests are always closed when the event departs, so older ones don't matter.
+REQUEST_AGE = timedelta(days=60)
 
 
 @dataclass(frozen=True)
@@ -36,6 +48,18 @@ class EventLeader:
     callsign: str
     discord_id: Optional[int]
     gate: Optional[str] = None
+    pilot_id: Optional[int] = None
+    claim_id: Optional[int] = None
+    spot: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class CardDetails:
+    """What a leader filled in on the website for the Discord event."""
+
+    aircraft: str = ""
+    server: str = ""
+    notes: str = ""
 
 
 @dataclass(frozen=True)
@@ -49,15 +73,19 @@ class Event:
     status: str
     start: Optional[datetime]
     end: Optional[datetime]
-    ifc_link: Optional[str]
     discord_event_id: Optional[int]
-    image_id: Optional[int]
     aircraft: Tuple[str, ...]
     leaders: Tuple[EventLeader, ...]
+    max_leaders: int = DEFAULT_LEADERS
+    card_details: CardDetails = CardDetails()
 
     @property
     def is_published(self) -> bool:
         return self.status == "published"
+
+    @property
+    def open_spots(self) -> int:
+        return max(0, self.max_leaders - len(self.leaders))
 
     @property
     def closes_at(self) -> datetime:
@@ -75,13 +103,24 @@ class EventWeek:
 
 
 @dataclass(frozen=True)
-class Announcement:
-    text: str
-    mention_ids: Tuple[int, ...]
-    is_scheduled: bool
-    is_posted: bool
-    image_name: Optional[str]
-    image: Optional[bytes]
+class ExtraRequest:
+    """A pilot who asks the CMO to lead more events than the weekly limit."""
+
+    id: int
+    payload: Dict[str, Any] = field(repr=False)
+
+    @property
+    def event_id(self) -> int:
+        return self.payload["event"]["event_id"]
+
+    @property
+    def pilot_id(self) -> int:
+        return self.payload["leader"]["pilot_id"]
+
+    @property
+    def messages(self) -> List[Dict[str, int]]:
+        """The messages with the buttons, as `channel_id` and `message_id`."""
+        return self.payload.get("messages", [])
 
 
 class EventsV2Model:
@@ -134,6 +173,14 @@ class EventsV2Model:
                     _from_json(row["payload"]) or {},
                     row["attempts"] + 1,
                 )
+
+    async def add_job(self, kind: str, key: str, payload: Dict[str, Any]) -> bool:
+        """Add a job for the bot itself. Returns False if it was added before."""
+        return bool(
+            await self.db.execute_or_raise(
+                f"INSERT IGNORE {_NEW_JOB}", _new_job(kind, key, payload)
+            )
+        )
 
     async def finish_job(self, job: OutboxJob, skipped: Optional[str] = None) -> None:
         """Mark a job as sent, or as cancelled with the reason why it was skipped."""
@@ -210,18 +257,31 @@ class EventsV2Model:
         """The published events of a week, in the order they depart."""
         return await self._load_events("status = 'published' AND week_id = %s", week_id)
 
-    async def _load_events(self, condition: str, value: Any) -> List[Event]:
+    async def get_discord_events(self, now: datetime, ahead: timedelta) -> List[Event]:
+        """Events that have a Discord event, or depart soon enough to get one."""
+        return await self._load_events(
+            """
+            event_date >= %s AND (
+                discord_event_id IS NOT NULL
+                OR (status = 'published' AND start_time_utc IS NOT NULL
+                    AND event_date <= %s)
+            )
+            """,
+            now.date(),
+            (now + ahead).date(),
+        )
+
+    async def _load_events(self, condition: str, *values: Any) -> List[Event]:
         # `condition` is always one of the fixed texts above, never input.
         rows = await self.db.fetch_all_or_raise(
             f"""
             SELECT id, week_id, event_date, title, dep_icao, arr_icao, status,
-                   start_time_utc, end_datetime_utc, ifc_link, discord_event_id,
-                   image_id
+                   start_time_utc, end_datetime_utc, discord_event_id
             FROM events_v2_events
             WHERE {condition}
             ORDER BY event_date, start_time_utc IS NULL, start_time_utc, id
             """,
-            (value,),
+            values,
         )
         if not rows:
             return []
@@ -241,7 +301,8 @@ class EventsV2Model:
         leaders = _by_event(
             await self.db.fetch_all_or_raise(
                 f"""
-                SELECT l.event_id, l.gate, p.name, p.callsign, p.discordid
+                SELECT l.id, l.event_id, l.pilot_id, l.spot_number, l.gate,
+                       p.name, p.callsign, p.discordid
                 FROM events_v2_event_leaders AS l
                 JOIN pilots AS p ON p.id = l.pilot_id
                 WHERE l.event_id IN ({placeholders}) AND l.status = 'active'
@@ -250,6 +311,8 @@ class EventsV2Model:
                 event_ids,
             )
         )
+        limits = await self._saved_items("event_leader_limit", event_ids)
+        details = await self._saved_items("event_card_details", event_ids)
         return [
             Event(
                 id=row["id"],
@@ -261,9 +324,7 @@ class EventsV2Model:
                 status=row["status"],
                 start=_departure(row["event_date"], row["start_time_utc"]),
                 end=_as_utc(row["end_datetime_utc"]),
-                ifc_link=row["ifc_link"] or None,
                 discord_event_id=_discord_id(row["discord_event_id"]),
-                image_id=row["image_id"],
                 aircraft=tuple(
                     " ".join(filter(None, (item["aircraft_name"], item["livery_name"])))
                     for item in aircraft.get(row["id"], ())
@@ -274,18 +335,51 @@ class EventsV2Model:
                         callsign=leader["callsign"],
                         discord_id=_discord_id(leader["discordid"]),
                         gate=leader["gate"] or None,
+                        pilot_id=leader["pilot_id"],
+                        claim_id=leader["id"],
+                        spot=leader["spot_number"],
                     )
                     for leader in leaders.get(row["id"], ())
                 ),
+                max_leaders=limits.get(row["id"], {}).get(
+                    "max_leaders", DEFAULT_LEADERS
+                ),
+                card_details=CardDetails(**details.get(row["id"], {})),
             )
             for row in rows
         ]
 
+    async def _saved_items(
+        self, kind: str, event_ids: Iterable[int]
+    ) -> Dict[int, Dict[str, Any]]:
+        keys = {f"{kind}:{event_id}": event_id for event_id in event_ids}
+        rows = await self._find_jobs(keys)
+        return {keys[row["event_key"]]: _from_json(row["payload"]) for row in rows}
+
+    async def _find_jobs(self, keys: Iterable[str]) -> List[Dict[str, Any]]:
+        keys = tuple(keys)
+        if not keys:
+            return []
+        placeholders = ", ".join(["%s"] * len(keys))
+        return await self.db.fetch_all_or_raise(
+            f"""
+            SELECT event_key, payload
+            FROM events_v2_discord_outbox
+            WHERE event_key IN ({placeholders})
+            """,
+            keys,
+        )
+
     async def save_discord_event(
         self, event_id: int, discord_event_id: Optional[int]
     ) -> None:
+        # Without `updated_at`, MySQL would show this as an edit by staff.
         await self.db.execute_or_raise(
-            "UPDATE events_v2_events SET discord_event_id = %s WHERE id = %s",
+            """
+            UPDATE events_v2_events
+            SET discord_event_id = %s, updated_at = updated_at
+            WHERE id = %s
+            """,
             (_as_text(discord_event_id), event_id),
         )
 
@@ -320,69 +414,160 @@ class EventsV2Model:
             (_as_text(message_id), _as_text(thread_id), week_id),
         )
 
-    # ==================== ANNOUNCEMENTS ====================
+    # ==================== EXTRA EVENTS ====================
 
-    async def get_announcement(self, event_id: int) -> Optional[Announcement]:
-        """The announcement of an event, with its image."""
+    async def get_request(self, request_id: int) -> Optional[ExtraRequest]:
         row = await self.db.fetch_one_or_raise(
             """
-            SELECT a.body_markdown, a.mention_discord_ids, a.post_at_utc, a.posted_at,
-                   i.filename, i.data
-            FROM events_v2_announcements AS a
-            JOIN events_v2_events AS e ON e.id = a.event_id
-            LEFT JOIN events_v2_announcement_images AS i ON i.id = e.image_id
-            WHERE a.event_id = %s
+            SELECT id, payload FROM events_v2_discord_outbox
+            WHERE id = %s AND kind = 'extra_event_request'
             """,
-            (event_id,),
+            (request_id,),
         )
-        if row is None:
-            return None
-        return Announcement(
-            text=row["body_markdown"],
-            mention_ids=tuple(
-                int(value) for value in _from_json(row["mention_discord_ids"]) or ()
-            ),
-            is_scheduled=row["post_at_utc"] is not None,
-            is_posted=row["posted_at"] is not None,
-            image_name=row["filename"],
-            image=row["data"],
+        return ExtraRequest(row["id"], _from_json(row["payload"])) if row else None
+
+    async def open_requests(self) -> List[ExtraRequest]:
+        rows = await self.db.fetch_all_or_raise(
+            """
+            SELECT id, payload FROM events_v2_discord_outbox
+            WHERE kind = 'extra_event_request' AND run_after_utc >= %s
+            ORDER BY id
+            """,
+            (_now() - REQUEST_AGE,),
+        )
+        answers = {
+            row["event_key"]
+            for row in await self._find_jobs(_answer_key(row["id"]) for row in rows)
+        }
+        return [
+            ExtraRequest(row["id"], _from_json(row["payload"]))
+            for row in rows
+            if _answer_key(row["id"]) not in answers
+        ]
+
+    async def get_answer(self, request: ExtraRequest) -> Optional[Dict[str, Any]]:
+        """How the request ended, or None while it is open."""
+        rows = await self._find_jobs([_answer_key(request.id)])
+        return _from_json(rows[0]["payload"]) if rows else None
+
+    async def save_request_messages(
+        self, request: ExtraRequest, messages: List[Dict[str, int]]
+    ) -> None:
+        # Only the bot changes a request, so nothing else can be overwritten.
+        await self.db.execute_or_raise(
+            "UPDATE events_v2_discord_outbox SET payload = %s WHERE id = %s",
+            (json.dumps({**request.payload, "messages": messages}), request.id),
         )
 
-    async def finish_announcement(self, event: Event, message_id: int) -> None:
-        """Save what was posted, and delete the image because Discord has it now."""
-        await self.db.execute_transaction_or_raise(
-            [
-                (
-                    """
-                    UPDATE events_v2_announcements
-                    SET discord_message_id = %s, posted_at = %s
-                    WHERE event_id = %s
-                    """,
-                    (_as_text(message_id), _now(), event.id),
-                ),
-                *_delete_image_statements(event),
-            ]
+    async def answer_request(
+        self, request: ExtraRequest, answer: str, answered_by: Optional[int] = None
+    ) -> bool:
+        """Close a request without a claim. Returns False if it was answered before."""
+        return await self.add_job(
+            "extra_event_answer",
+            _answer_key(request.id),
+            _answer_payload(request, answer, answered_by),
         )
 
-    async def delete_announcement_image(self, event: Event) -> None:
-        """Delete the image of an event that was cancelled."""
-        if event.image_id is not None:
-            await self.db.execute_transaction_or_raise(_delete_image_statements(event))
+    async def approve_request(
+        self, request: ExtraRequest, event: Event, approved_by: int
+    ) -> bool:
+        """Save the answer, the claim and its message together, or nothing at all.
+
+        Returns False if someone answered the request or took the spot at the same moment.
+        """
+        taken_spots = {leader.spot for leader in event.leaders}
+        spot = next(
+            number
+            for number in range(1, event.max_leaders + 1)
+            if number not in taken_spots
+        )
+        slots = await self.db.fetch_all_or_raise(
+            """
+            SELECT claim_slot FROM events_v2_event_leaders
+            WHERE week_id = %s AND pilot_id = %s AND claim_slot IS NOT NULL
+            """,
+            (event.week_id, request.pilot_id),
+        )
+        slot = max([WEEKLY_LIMIT, *(row["claim_slot"] for row in slots)]) + 1
+        approver = await self.db.fetch_one_or_raise(
+            "SELECT id FROM pilots WHERE discordid = %s ORDER BY id LIMIT 1",
+            (str(approved_by),),
+        )
+        leader = request.payload["leader"]
+        try:
+            await self.db.execute_transaction_or_raise(
+                [
+                    (
+                        f"INSERT {_NEW_JOB}",
+                        _new_job(
+                            "extra_event_answer",
+                            _answer_key(request.id),
+                            _answer_payload(request, "approved", approved_by),
+                        ),
+                    ),
+                    (
+                        """
+                        INSERT INTO events_v2_event_leaders (
+                            event_id, week_id, pilot_id, spot_number, claim_slot,
+                            original_spot_number, original_claim_slot, gate, status,
+                            claimed_at, claimed_by_pilot_id, claim_reason
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'active', %s, %s, %s)
+                        """,
+                        (
+                            event.id,
+                            event.week_id,
+                            request.pilot_id,
+                            spot,
+                            slot,
+                            spot,
+                            slot,
+                            leader["gate"],
+                            _now(),
+                            approver["id"] if approver else request.pilot_id,
+                            request.payload["reason"],
+                        ),
+                    ),
+                    (
+                        f"INSERT {_NEW_JOB}",
+                        _new_job(
+                            "claim_posted",
+                            f"claim_posted:request:{request.id}",
+                            {"event": {"event_id": event.id}, "leader": leader},
+                        ),
+                    ),
+                ]
+            )
+        except aiomysql.IntegrityError:
+            return False
+        return True
 
 
-def _delete_image_statements(event: Event) -> List[Tuple[str, Tuple[int, ...]]]:
-    if event.image_id is None:
-        return []
-    return [
-        (
-            "UPDATE events_v2_events SET image_id = NULL WHERE id = %s AND image_id = %s",
-            (event.id, event.image_id),
-        ),
-        (
-            "DELETE FROM events_v2_announcement_images WHERE id = %s",
-            (event.image_id,),
-        ),
-    ]
+_NEW_JOB = """
+    INTO events_v2_discord_outbox
+        (event_key, kind, payload, status, attempts, run_after_utc)
+    VALUES (%s, %s, %s, 'pending', 0, %s)
+"""
+
+
+def _new_job(kind: str, key: str, payload: Dict[str, Any]) -> Tuple[Any, ...]:
+    return key, kind, json.dumps(payload), _now()
+
+
+def _answer_key(request_id: int) -> str:
+    return f"extra_event_answer:{request_id}"
+
+
+def _answer_payload(
+    request: ExtraRequest, answer: str, answered_by: Optional[int]
+) -> Dict[str, Any]:
+    return {
+        "request_id": request.id,
+        "answer": answer,
+        "answered_by": _as_text(answered_by),
+        "answered_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 def _now() -> datetime:
