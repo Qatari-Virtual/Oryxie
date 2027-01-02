@@ -15,6 +15,7 @@ from services.events.parser import (
 )
 from services.events.extra_events import ClaimProblem, ExtraEventService
 from services.events.hosts import EventHosts
+from services.events.formatting import event_details_view
 from services.events.event_service import (
     ClaimNotificationResult,
     reminder_time_for,
@@ -647,7 +648,16 @@ class EventClaimsCog(commands.Cog):
                 " The Sheets/announcement schedule could not be updated; "
                 "please notify a manager."
             )
-        await interaction.followup.send(confirmation, ephemeral=True)
+        confirmation += (
+            "\n\n**Discord event:** I'll create it 30 hours before departure and DM you "
+            "its link for your announcement. Press the button to add details, like the "
+            "aircraft. They're only shown in the Discord event."
+        )
+        await interaction.followup.send(
+            confirmation,
+            view=event_details_view(week_id, str(event["event_id"])),
+            ephemeral=True,
+        )
 
     async def _explain_refused_claim(
         self,

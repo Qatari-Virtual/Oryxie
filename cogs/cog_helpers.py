@@ -20,8 +20,8 @@ def timestamp(value: datetime, style: str = "F") -> str:
     return discord.utils.format_dt(value, style)
 
 
-def count(number: int, noun: str) -> str:
-    return f"{number:,} {noun}" if number == 1 else f"{number:,} {noun}s"
+def count(number: int, noun: str, plural: Optional[str] = None) -> str:
+    return f"{number:,} {noun if number == 1 else plural or noun + 's'}"
 
 
 async def get_channel(bot: commands.Bot, channel_id: int) -> discord.abc.Messageable:

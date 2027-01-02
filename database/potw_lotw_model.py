@@ -16,6 +16,7 @@ class PotwLotwModel:
     """Queries for weekly photo rounds, their entries, and staff and public votes."""
 
     ROUND_COLLECTING = "collecting"
+    ROUND_REVIEW = "review"
     ROUND_STAFF_VOTING = "staff_voting"
     ROUND_PUBLIC_VOTING = "public_voting"
     ROUND_CLOSED = "closed"
@@ -104,10 +105,13 @@ class PotwLotwModel:
             (category, self.ROUND_CLOSED),
         )
 
-    async def start_staff_voting(
-        self, round_id: int, started_at: datetime, next_check_at: datetime
+    async def start_review(
+        self, round_id: int, started_at: datetime, remind_at: datetime
     ) -> bool:
-        """Stop taking entries. Returns False if the round was not collecting."""
+        """Stop taking entries. Returns False if the round was not collecting.
+
+        `staff_voting_started_at` and `next_check_at` are also used for the review.
+        """
         changed = await self.db.execute_or_raise(
             """
             UPDATE potw_lotw_rounds
@@ -115,11 +119,32 @@ class PotwLotwModel:
             WHERE id = %s AND status = %s
             """,
             (
+                self.ROUND_REVIEW,
+                started_at,
+                remind_at,
+                round_id,
+                self.ROUND_COLLECTING,
+            ),
+        )
+        return changed > 0
+
+    async def start_staff_voting(
+        self, round_id: int, started_at: datetime, next_check_at: datetime
+    ) -> bool:
+        """Go on after the review, in a new thread. False if it wasn't in review."""
+        changed = await self.db.execute_or_raise(
+            """
+            UPDATE potw_lotw_rounds
+            SET status = %s, staff_voting_started_at = %s, next_check_at = %s,
+                staff_thread_id = NULL
+            WHERE id = %s AND status = %s
+            """,
+            (
                 self.ROUND_STAFF_VOTING,
                 started_at,
                 next_check_at,
                 round_id,
-                self.ROUND_COLLECTING,
+                self.ROUND_REVIEW,
             ),
         )
         return changed > 0
@@ -127,13 +152,16 @@ class PotwLotwModel:
     async def set_next_check(
         self, round_id: int, next_check_at: Optional[datetime]
     ) -> None:
-        """Set the next staff voting check. None means staff must pick by hand."""
+        """Set the next check of the review or the staff voting.
+
+        None means that staff were reminded of the review, or must pick by hand.
+        """
         await self.db.execute_or_raise(
             """
             UPDATE potw_lotw_rounds SET next_check_at = %s
-            WHERE id = %s AND status = %s
+            WHERE id = %s AND status IN (%s, %s)
             """,
-            (next_check_at, round_id, self.ROUND_STAFF_VOTING),
+            (next_check_at, round_id, self.ROUND_REVIEW, self.ROUND_STAFF_VOTING),
         )
 
     async def set_staff_thread(self, round_id: int, thread_id: int) -> None:
@@ -168,7 +196,7 @@ class PotwLotwModel:
     ) -> bool:
         """Save the finalists and open public voting together, or neither.
 
-        Returns False if the round was not in staff voting.
+        Returns False if the round was not in review or staff voting.
         """
         placeholders = ", ".join(["%s"] * len(finalist_ids))
         row_counts = await self.db.execute_transaction_or_raise(
@@ -177,12 +205,13 @@ class PotwLotwModel:
                     """
                     UPDATE potw_lotw_rounds
                     SET status = %s, next_check_at = NULL, public_close_at = %s
-                    WHERE id = %s AND status = %s
+                    WHERE id = %s AND status IN (%s, %s)
                     """,
                     (
                         self.ROUND_PUBLIC_VOTING,
                         public_close_at,
                         round_id,
+                        self.ROUND_REVIEW,
                         self.ROUND_STAFF_VOTING,
                     ),
                 ),

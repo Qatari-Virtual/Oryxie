@@ -1,8 +1,8 @@
 """POTW/LOTW entries, staff voting, public voting and winners.
 
-Members enter by choosing a category on their own forum post. After the cutoff,
-staff vote in a thread until the Top 3 is clear. With too few entries for a vote, only
-the CMO and Marketing Manager check them, in the review channel. Members then vote on
+Members enter by choosing a category on their own forum post. After the cutoff, the
+CMO or Marketing Manager approves the entries in the review channel. If there are more
+than three, staff then vote in a thread until the Top 3 is clear. Members then vote on
 the finalists in the public channel. The rules live in
 `services/potw_lotw_service.py`.
 
@@ -47,7 +47,7 @@ PUBLIC_HISTORY_LIMIT = 200
 SELECT_LIMIT = 25
 CONFIRM_TIMEOUT_SECONDS = 180
 THREAD_ARCHIVE_MINUTES = 4320
-# They check the entries if there are too few for a staff vote.
+# They approve the entries before anyone votes.
 REVIEWER_ROLE_IDS = (CMO_ROLE_ID, MARKETING_MANAGER_ROLE_ID)
 STAFF_INTRO = "📋 **Staff check**"
 PUBLIC_INTRO = "Time To Vote!"
@@ -99,10 +99,9 @@ def thread_name(photo_round: Dict[str, Any]) -> str:
     )
 
 
-def staff_thread_name(photo_round: Dict[str, Any], needs_vote: bool) -> str:
+def review_thread_name(photo_round: Dict[str, Any]) -> str:
     """POTW and LOTW share the review channel, so there the name says which it is."""
-    name = thread_name(photo_round)
-    return name if needs_vote else f"{photo_round['category'].upper()} {name}"
+    return f"{photo_round['category'].upper()} {thread_name(photo_round)}"
 
 
 def photo_word(category: str) -> str:
@@ -200,7 +199,7 @@ class EntryView(discord.ui.View):
 
 class StaffButton(
     discord.ui.DynamicItem[discord.ui.Button],
-    template=r"photo_staff:(?P<action>vote|remove|pick):(?P<id>[0-9]+)",
+    template=r"photo_staff:(?P<action>vote|remove|pick|approve):(?P<id>[0-9]+)",
 ):
     """The entry or round ID is in the button, so it survives restarts."""
 
@@ -208,6 +207,7 @@ class StaffButton(
         "vote": ("Vote", discord.ButtonStyle.success),
         "remove": ("Remove Entry", discord.ButtonStyle.danger),
         "pick": ("Pick Finalists", discord.ButtonStyle.primary),
+        "approve": ("Approve All", discord.ButtonStyle.success),
     }
 
     def __init__(self, action: str, item_id: int, label: Optional[str] = None):
@@ -240,6 +240,7 @@ class StaffButton(
             "vote": cog.vote,
             "remove": cog.ask_to_remove,
             "pick": cog.show_pick_menu,
+            "approve": cog.approve_all,
         }[self.action]
         await handler(interaction, self.item_id)
 
@@ -435,7 +436,7 @@ class PotwLotwVotingCog(commands.Cog):
         self._catch_up_at: Optional[datetime] = None
         self._prompted: Set[int] = set()
         # Rounds whose staff thread is known to be complete, and in which state.
-        self._synced: Dict[int, bool] = {}
+        self._synced: Dict[int, Tuple[str, bool]] = {}
         # Rounds whose finalists are known to be posted.
         self._published: Set[int] = set()
         # Categories whose last closed round may still need its winner post.
@@ -524,6 +525,9 @@ class PotwLotwVotingCog(commands.Cog):
             if await self.service.close_public_voting(round_id, now):
                 self._unfinished.add(photo_round["category"])
             return
+        if photo_round["status"] == self.model.ROUND_REVIEW:
+            await self._run_review(photo_round, now)
+            return
         if photo_round["status"] != self.model.ROUND_STAFF_VOTING:
             return
         photo_round = await self._sync_staff_thread(photo_round, now)
@@ -544,6 +548,23 @@ class PotwLotwVotingCog(commands.Cog):
             await self._sync_staff_thread(await self.model.get_round(round_id), now)
         elif result.status is StaffStatus.FINALISTS_CHOSEN:
             await self._announce_finalists(photo_round, result)
+
+    async def _run_review(self, photo_round: Dict[str, Any], now: datetime) -> None:
+        """Post the entries for the CMO and Marketing Manager, and remind them once."""
+        photo_round = await self._sync_staff_thread(photo_round, now)
+        if self.service.due_step(photo_round, now) is not RoundStep.CHECK_REVIEW:
+            return
+        result = await self.service.check_review(photo_round["id"], now)
+        if result.status is StaffStatus.NO_ENTRIES:
+            await self._report_no_entries(photo_round)
+        elif result.status is StaffStatus.WAITING:
+            thread = await get_channel(self.bot, photo_round["staff_thread_id"])
+            await thread.send(
+                f"⏰ {self._mentions(REVIEWER_ROLE_IDS)} These "
+                f"{photo_round['category'].upper()} entries still need to be checked. "
+                "Voting starts after you press **Approve All**.",
+                allowed_mentions=self._ping(REVIEWER_ROLE_IDS),
+            )
 
     # ==================== ENTRIES ====================
 
@@ -929,10 +950,14 @@ class PotwLotwVotingCog(commands.Cog):
                     photo_round["id"],
                 )
 
-        entry_count = await self._count_existing_entries(photo_round["id"], now)
-        needs_vote = entry_count > self.config.finalist_count
-        parent = await self._get_staff_channel(photo_round["category"], needs_vote)
-        name = staff_thread_name(photo_round, needs_vote)
+        if photo_round["status"] == self.model.ROUND_REVIEW:
+            parent = await self._get_staff_channel(self.config.staff_review_channel_id)
+            name = review_thread_name(photo_round)
+        else:
+            parent = await self._get_staff_channel(
+                getattr(self.config, f"staff_{photo_round['category']}_channel_id")
+            )
+            name = thread_name(photo_round)
         started_at = _aware(photo_round["staff_voting_started_at"])
         # Created before a crash, but not saved.
         thread = next(
@@ -962,21 +987,15 @@ class PotwLotwVotingCog(commands.Cog):
         await self.model.set_staff_thread(photo_round["id"], thread.id)
         return thread
 
-    async def _count_existing_entries(self, round_id: int, now: datetime) -> int:
-        """Remove entries whose post was deleted, and count the others."""
+    async def _remove_deleted_posts(self, round_id: int, now: datetime) -> None:
+        """Remove entries whose post was deleted."""
         for entry in await self.service.get_staff_entries(round_id):
             if await self._fetch_source(entry) is None:
                 await self.service.remove_entry(entry["id"], now)
-        return len(await self.service.get_staff_entries(round_id))
 
     async def _get_staff_channel(
-        self, category: str, needs_vote: bool = True
+        self, channel_id: int
     ) -> discord.TextChannel | discord.ForumChannel:
-        channel_id = (
-            getattr(self.config, f"staff_{category}_channel_id")
-            if needs_vote
-            else self.config.staff_review_channel_id
-        )
         channel = self.bot.get_channel(channel_id)
         if channel is None:
             channel = await self.bot.fetch_channel(channel_id)
@@ -1005,15 +1024,16 @@ class PotwLotwVotingCog(commands.Cog):
         """Post whatever is still missing in the staff thread. Returns the round."""
         round_id = photo_round["id"]
         manual = self.service.needs_manual_pick(photo_round)
-        if self._synced.get(round_id) is manual:
+        state = (photo_round["status"], manual)
+        if self._synced.get(round_id) == state:
             return photo_round
         thread = await self._get_staff_thread(photo_round, now)
         button_ids, has_intro = await self._read_staff_thread(thread)
 
         if not has_intro:
-            await self._post_entries(thread, round_id, button_ids, now)
+            await self._post_entries(thread, photo_round, button_ids, now)
             entries = await self.service.get_staff_entries(round_id)
-            if not manual:
+            if entries and not manual:
                 # The bot may have been offline; staff still get the full wait.
                 photo_round = await self.service.postpone_check(photo_round, now)
             if entries:
@@ -1022,16 +1042,17 @@ class PotwLotwVotingCog(commands.Cog):
             await self._post_pick_request(thread, round_id)
 
         photo_round = await self.model.get_round(round_id)
-        self._synced[round_id] = manual
+        self._synced[round_id] = state
         return photo_round
 
     async def _post_entries(
         self,
         thread: discord.Thread,
-        round_id: int,
+        photo_round: Dict[str, Any],
         button_ids: Set[str],
         now: datetime,
     ) -> None:
+        round_id = photo_round["id"]
         entries = await self.service.get_staff_entries(round_id)
         missing = []
         for entry in entries:
@@ -1050,7 +1071,10 @@ class PotwLotwVotingCog(commands.Cog):
         )
         for number, (entry, source) in enumerate(missing, start=number + 1):
             buttons = [StaffButton("remove", entry["id"])]
-            if remaining > self.config.finalist_count:
+            if (
+                photo_round["status"] == self.model.ROUND_STAFF_VOTING
+                and remaining > self.config.finalist_count
+            ):
                 buttons.insert(
                     0, StaffButton("vote", entry["id"], f"Vote for Entry {number}")
                 )
@@ -1074,14 +1098,28 @@ class PotwLotwVotingCog(commands.Cog):
     ) -> None:
         kind = photo_round["category"].upper()
         limit = self.config.finalist_count
-        # All staff are only needed to choose between the entries.
-        role_ids = (
-            (self.config.staff_ping_role_id,)
-            if entry_count > limit
-            else REVIEWER_ROLE_IDS
+        if photo_round["status"] == self.model.ROUND_REVIEW:
+            if entry_count == 1:
+                after = "This is the only entry, so it then wins without any voting."
+            elif entry_count > limit:
+                after = f"Staff then vote for the Top {limit}."
+            else:
+                after = "The public vote then starts."
+            await thread.send(
+                f"{STAFF_INTRO} {self._mentions(REVIEWER_ROLE_IDS)}\n"
+                f"Topic: **{photo_round['topic']}**\n"
+                f"{kind} entries: {entry_count}. Please press **Remove Entry** on any "
+                "that break the rules, then press **Approve All** for the others.\n"
+                f"{after}",
+                view=staff_view(StaffButton("approve", photo_round["id"])),
+                allowed_mentions=self._ping(REVIEWER_ROLE_IDS),
+            )
+            return
+        role_ids = (self.config.staff_ping_role_id,)
+        text = (
+            f"{STAFF_INTRO} {self._mentions(role_ids)}\n"
+            f"Topic: **{photo_round['topic']}**\n"
         )
-        mentions = " ".join(f"<@&{role_id}>" for role_id in role_ids)
-        text = f"{STAFF_INTRO} {mentions}\nTopic: **{photo_round['topic']}**\n"
         if entry_count > limit:
             text += (
                 f"Please vote for {limit} of these {entry_count} {kind} entries. Choose "
@@ -1089,20 +1127,16 @@ class PotwLotwVotingCog(commands.Cog):
                 f"{self.config.minimum_staff_role}s and above can remove entries that "
                 "break the rules."
             )
-        elif entry_count == 1:
-            text += (
-                f"This is the only {kind} entry, so it wins without any voting.\n"
-                "Please check it and press **Remove Entry** if it breaks the rules."
-            )
         else:
-            text += (
-                f"{kind} entries: {entry_count}. The Top {limit} go to the public vote, "
-                "so all of them go through and no staff vote is needed.\n"
-                "Please check them and press **Remove Entry** on any that break the rules."
-            )
+            # Entries were removed right after the review.
+            text += f"{kind} entries: {entry_count}, so no staff vote is needed."
         if photo_round["next_check_at"]:
             text += f" I'll check {timestamp(photo_round['next_check_at'], 'R')}."
         await thread.send(text, allowed_mentions=self._ping(role_ids))
+
+    @staticmethod
+    def _mentions(role_ids: Sequence[int]) -> str:
+        return " ".join(f"<@&{role_id}>" for role_id in role_ids)
 
     @staticmethod
     def _ping(role_ids: Sequence[int]) -> discord.AllowedMentions:
@@ -1147,16 +1181,71 @@ class PotwLotwVotingCog(commands.Cog):
         channel = (
             await get_channel(self.bot, photo_round["staff_thread_id"])
             if photo_round["staff_thread_id"]
-            else await self._get_staff_channel(photo_round["category"])
+            else await self._get_staff_channel(self.config.staff_review_channel_id)
         )
         text = (
             f"There are no {kind} entries for the {thread_name(photo_round)}, so there "
             "is no voting this week."
         )
         if isinstance(channel, discord.ForumChannel):
-            await channel.create_thread(name=thread_name(photo_round), content=text)
+            await channel.create_thread(
+                name=review_thread_name(photo_round), content=text
+            )
         else:
             await channel.send(text, allowed_mentions=NO_PINGS)
+
+    # ==================== REVIEW ====================
+
+    async def approve_all(self, interaction: discord.Interaction, round_id: int) -> None:
+        """End the review. The schedule starts the next step within a minute."""
+        if not self._is_reviewer(interaction.user) and not await self._require_staff(
+            interaction
+        ):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        now = utc_now()
+        try:
+            await self._remove_deleted_posts(round_id, now)
+            result = await self.service.approve_entries(round_id, now)
+            photo_round = await self.model.get_round(round_id)
+        except Exception:
+            logger.exception("Could not approve the entries of round %s", round_id)
+            await interaction.followup.send(UNAVAILABLE_MESSAGE, ephemeral=True)
+            return
+        if result.status is StaffStatus.NOT_DUE:
+            await interaction.followup.send(
+                "These entries were already approved.", ephemeral=True
+            )
+            return
+        if result.status is StaffStatus.NO_ENTRIES:
+            await interaction.followup.send(
+                "There are no entries left to approve.", ephemeral=True
+            )
+            return
+        category = photo_round["category"]
+        if result.status is StaffStatus.WAITING:
+            channel_id = getattr(self.config, f"staff_{category}_channel_id")
+            next_step = f"The staff vote starts in <#{channel_id}>."
+        else:
+            channel_id = getattr(self.config, f"public_{category}_channel_id")
+            next_step = (
+                f"<@{result.entries[0]['discord_id']}> wins with the only entry. I'll "
+                f"announce it in <#{channel_id}>."
+                if len(result.entries) == 1
+                else f"The public vote starts in <#{channel_id}>."
+            )
+        try:
+            await interaction.message.edit(
+                content=(
+                    f"✅ {count(len(result.entries), 'entry', 'entries')} approved by "
+                    f"{interaction.user.mention}. {next_step}"
+                ),
+                view=None,
+                allowed_mentions=NO_PINGS,
+            )
+        except discord.HTTPException:
+            logger.exception("Could not show that round %s was approved", round_id)
+        await interaction.followup.send(f"Approved. {next_step}", ephemeral=True)
 
     # ==================== STAFF VOTING ====================
 

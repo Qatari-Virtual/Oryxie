@@ -197,13 +197,6 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
   - `/event-flight`: Event briefing, slot booking, and route distribution.
 - **Dependencies**: `EventTransactionModel`, `RoutesModel`.
 
-### `event_schedule_announcement.py` (`EventScheduleAnnouncementCog`)
-- **Primary Responsibility**: Lets the lead of a claimed event write its announcement and schedule it for 24 hours before departure.
-- **Commands**:
-  - `/schedule-event-announcement`: Shows a dropdown if the lead has several events, then a form for the text and an optional image, a private preview with a member list for each unclear @name, and a public confirmation that pings only the lead. For a saved announcement it offers Edit and Cancel.
-- **Boundaries**: Only a member with an active claim can schedule, edit or cancel. The posting time always follows the departure time of the claim. The hosts of an event share one announcement, which stays as long as one of them leads the event. If someone else takes over completely, they write their own.
-- **Dependencies**: `ScheduledAnnouncementService`, `EventsModel`, `assets/live_dispatch_center_config.json` (`events`).
-
 ### `event_hosts.py` (`EventHostsCog`)
 - **Primary Responsibility**: Lets the CMO choose how many people can host an event of the published week.
 - **Commands**: `/set-event-hosts` (CMO only): choose an event, then 1 to 5 hosts. It can't go below the number of people who already claimed the event.
@@ -217,16 +210,23 @@ This catalog specifies the exact responsibilities, trigger commands, and boundar
 - **Behavior**: The request and its answer are posted in the weekly event thread. The claim and the approval are saved together, so one approval gives one event. The loop finishes what a crash stopped and closes requests that can't be approved anymore.
 - **Dependencies**: `ExtraEventService`, `EventsService`, `EventsModel`.
 
-### `event_announcement_poster.py` (`EventAnnouncementPosterCog`)
-- **Primary Responsibility**: Creates the Discord event as soon as an announcement is saved with `/schedule-event-announcement`, and posts the announcement 24 hours before departure with a link to that event. Both are always made in the main server.
-- **Background Task**: Checks every minute what is due. Each step is saved, and the bot looks for what it already made, so a crash doesn't cause a second post or event. A failed announcement is tried again every 15 minutes until departure.
-- **Changes**: Edits also update the Discord event. If the departure moves, the posting time and the Discord event move along and the lead is told in the weekly thread. If the lead cancels, or the event leaves the sheet for 15 minutes, an unposted announcement and its Discord event are cancelled. After posting, the post and event stay, and the Event Coordinator and CMO are told in the staff channel.
-- **Permissions**: Needs View Channel, Send Messages, Read Message History and Mention @everyone in the events channel, and Create Events in the server.
-- **Dependencies**: `ScheduledAnnouncementService`, `EventsModel`, `EventsConfig`, `FlightData`, `assets/live_dispatch_center_config.json` (`events`).
+### `event_discord_events.py` (`EventDiscordEventsCog`)
+- **Primary Responsibility**: Creates the Discord event of every claimed event in the main server, 30 hours before departure, and sends its link to the hosts in a DM (or in the weekly thread if their DMs are closed). The hosts post the announcement themselves.
+- **Buttons**: **Add Event Details** in the private reply of `/claim_event`, in the weekly thread and in the DM. It opens a form for the aircraft, server and other details, which are only shown in the description of the Discord event. Only hosts can use it, and it keeps working after a restart.
+- **Background Task**: Checks every minute what is due. The bot looks for what it already made, so a crash doesn't cause a second event. A failed event is tried again every 15 minutes until departure.
+- **Changes**: A new departure time, name or route also updates the Discord event, and the hosts are told about a new time. If nobody hosts the event for 15 minutes, or it left the sheet that long, its Discord event is cancelled. A later host gets a new one.
+- **Permissions**: Needs View Channel in the events channel and Create Events in the server.
+- **Dependencies**: `DiscordEventService`, `EventsModel`, `EventsConfig`, `FlightData`, `assets/live_dispatch_center_config.json` (`events`).
+
+### `events_messenger.py` (`EventsMessenger`)
+- **Primary Responsibility**: Posts the Discord messages of Events v2, which staff manage on the Oryxspace website: schedule, claims, reminders, announcements, Discord events and the weekly report. It has no commands. Off until `EVENTS_V2_DB_NAME` is set.
+- **Background Task**: Every 15 seconds, sends the jobs that are due in `events_v2_discord_outbox`. A failed job is tried up to 5 times.
+- **Details**: [`docs/events-v2-progress.md`](../events-v2-progress.md).
+- **Dependencies**: `EventsV2Model`, `services/events_v2_messages.py`.
 
 ### `potw_lotw_voting.py` (`PotwLotwVotingCog`)
 - **Primary Responsibility**: Collects POTW/LOTW entries from the submissions forum, runs staff voting for the Top 3, then runs public voting and announces the winner. `PotwLotwTopicsCog` starts each weekly round.
-- **Buttons**: Members choose POTW or LOTW on their own forum post. If they already have an entry in that category, they can delete the earlier post and enter this one instead, or delete this one. They can also remove their own entry, which deletes the post. Together this is possible once per competition per week. With more than 3 entries, the staff role is pinged and staff vote for up to 3 of them in a thread in the staff channel of the category. With 3 or fewer, no vote is needed, so the thread goes to the review channel and pings only the CMO and Marketing Manager. Both of them, and Manager and above, can remove an entry. Manager and above also pick the finalists if there is still a tie after 2 hours. In the public channel, each member has one vote per category and can move it or take it back. A single entry wins without voting.
+- **Buttons**: Members choose POTW or LOTW on their own forum post. If they already have an entry in that category, they can delete the earlier post and enter this one instead, or delete this one. They can also remove their own entry, which deletes the post. Together this is possible once per competition per week. After the cutoff, all entries first go to a thread in the review channel, which pings only the CMO and Marketing Manager. Both of them, and Manager and above, can remove an entry and press **Approve All**, which starts the next step. They are reminded once after 2 hours. With more than 3 entries, the staff role is then pinged and staff vote for up to 3 of them in a thread in the staff channel of the category. With 3 or fewer, the public vote starts right away. Manager and above also pick the finalists if there is still a tie after 2 hours. In the public channel, each member has one vote per category and can move it or take it back. A single entry wins without voting.
 - **No Entries**: If nobody entered, the bot tells staff, and posts a short message without pings in the public channel. Members aren't told if entries were removed.
 - **Winner**: The post gives the x3 code and the time of the next topic. The bot moves the Champion Spotter (POTW) or Smooth Operator (LOTW) role from the previous holders to the winner. It also adds 5 hours to the winner's transfer hours (`pilots.transhours`). If the winner isn't linked to exactly one active pilot, it sends them a DM to open a ticket for the CMO, and asks staff in the thread to add them by hand.
 - **Background Task**: Checks every minute what is due, based on the saved rounds. Every 30 minutes, and at startup, it looks for forum posts it missed.
