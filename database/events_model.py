@@ -16,7 +16,7 @@ class EventsSchemaValidationError(RuntimeError):
 
 # The kinds of saved items. Each is the first letter of its key in week_id, while the
 # keys of the empty-sheet reminders start with a year.
-SCHEDULED_ANNOUNCEMENT = "A"
+DISCORD_EVENT = "A"
 HOST_LIMIT = "H"
 EXTRA_EVENT_REQUEST = "L"
 COORDINATOR_REMINDER = "R"
@@ -31,7 +31,7 @@ MAX_OWN_EVENTS = 2
 _DUPLICATE_ENTRY = 1062
 _DEADLOCK = 1213
 _SAVED_ITEM_KINDS = (
-    SCHEDULED_ANNOUNCEMENT,
+    DISCORD_EVENT,
     HOST_LIMIT,
     EXTRA_EVENT_REQUEST,
     COORDINATOR_REMINDER,
@@ -2150,7 +2150,7 @@ class EventsModel:
         return await self.db.fetch_all_or_raise(
             """
             SELECT c.week_id, c.event_id, c.event_name, c.event_date,
-                   c.selected_time, c.claimed_by, e.route
+                   c.selected_time, c.claimed_by, e.route, e.aircraft
             FROM events_weekly_claims c
             JOIN events_weekly_events e
               ON e.week_id = c.week_id AND e.event_id = c.event_id
