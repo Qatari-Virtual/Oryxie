@@ -296,15 +296,15 @@ class EventManagementCog(commands.Cog):
         # Setting the same time again isn't news for the lead.
         if existing_time != (normalized_time,):
             try:
-                if await self.service.send_schedule_tip(claim_id):
-                    tip_status = " The lead was told how to schedule the announcement."
+                if await self.service.send_discord_event_tip(claim_id):
+                    tip_status = " The lead was told when I'll create the Discord event."
             except Exception:
                 logger.exception(
-                    "Could not send the schedule tip for claim %s.", claim_id
+                    "Could not send the Discord event tip for claim %s.", claim_id
                 )
                 tip_status = (
-                    " I couldn't post the scheduling tip in the weekly thread, so "
-                    "please tell the lead about `/schedule-event-announcement`."
+                    " I couldn't tell the lead in the weekly thread that I'll create "
+                    "the Discord event 30 hours before departure."
                 )
         reminder_status = (
             "The one-hour reminder is scheduled."

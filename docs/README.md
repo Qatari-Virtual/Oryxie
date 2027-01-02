@@ -18,6 +18,7 @@ This documentation provides architectural blueprints, repository navigation, lay
 | **[Infinite Flight API](./api/infinite-flight.md)** | Infinite Flight Public API v2 & v3 (OAuth2, Live Tracker, Caching rules) |
 | **[CrewCenter API](./api/crew-center.md)** | CrewCenter REST API integration & automated PIREP filing |
 | **[AI Manager](./api/openrouter-ai.md)** | OpenRouter / OpenAI LLM integration |
+| **[Google Sheets API](./Google_Sheet_api.md)** | Every Sheets endpoint: what the bot uses, what it could use, limits and examples |
 | **[Services Layer](./services/overview.md)** | Business logic, calculations, SimBrief, and PDF generation services |
 | **[Database & Models](./database/overview.md)** | MySQL connection pool, data access models, and SQL migrations |
 | **[Live DB Cleanup Proposal](./live-db-cleanup-proposal.md)** | Plain-English team pitch & examples for simplifying the 9 `if_*` Live monitoring tables to 3 |

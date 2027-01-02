@@ -4,6 +4,43 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2027-01-02 — Events v2 Messenger
+
+- New cog `cogs/events_messenger.py` posts the event messages that the Oryxspace website asks for, with `database/events_v2_model.py` and `services/events_v2_messages.py`. It is off until `EVENTS_V2_DB_NAME` is set, and the current events cogs keep working.
+- How it works, the test steps and the cutover checklist are in [`events-v2-progress.md`](./events-v2-progress.md). No database changes from the bot.
+
+---
+
+## 2027-01-02 — Automatic Discord Events Instead of Scheduled Announcements
+
+- Removed `/schedule-event-announcement`, and the bot no longer posts event announcements. Hosts announce their events themselves.
+- The bot creates the Discord event of every claimed event 30 hours before departure and sends its link to the hosts in a DM, to put in their announcement. Hosts can add the aircraft, server and other details with a button; these are only shown in the description of the Discord event.
+- Announcements that were already scheduled aren't posted anymore. Their Discord events stay, and the hosts get the link.
+- `cogs/event_discord_events.py` and `services/events/discord_events.py` replace `event_schedule_announcement.py`, `event_announcement_poster.py`, `event_announcement_image.py` and `scheduled_announcements.py`. No database changes.
+
+---
+
+## 2027-01-02 — POTW/LOTW Review Before Every Vote
+
+- All POTW and LOTW entries first go to the review channel, also with more than 3. Only the CMO and Marketing Manager are pinged there. After **Approve All**, the staff vote (more than 3 entries) or the public vote starts. Nothing starts without an approval; there is one reminder after 2 hours (`review_reminder_minutes`).
+- The note for staff about a week without entries also goes to the review channel.
+- New round status `review` in `potw_lotw_rounds.status`, which is a text column, so no database change was needed.
+
+---
+
+## 2026-12-31 — Hosting Note in the Weekly Event Announcement
+
+- The weekly event announcement now ends with how to lead a vacant event or host one on an empty day (`HOSTING_NOTE` in `services/events/parser.py`). The Event Coordinator and Event Leader pings stay below it.
+- Announcements that are already posted only get it if they are republished.
+
+---
+
+## 2026-12-31 — Google Sheets API Guide
+
+- Added [`Google_Sheet_api.md`](./Google_Sheet_api.md): all 17 endpoints and 74 `batchUpdate` actions of the Google Sheets API, which ones Oryxie uses, limits, errors, feature ideas and examples. No code changed.
+
+---
+
 ## 2026-12-30 — POTW/LOTW Weeks Count Mondays
 
 - The first Monday of a month now starts its "1st Week" in announcements, staff threads and notes, so 4-10 January 2027 is the 1st Week of January. Before, it was the 2nd, because week 1 was the week with the 1st.

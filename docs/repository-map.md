@@ -146,6 +146,7 @@ Async MySQL database communication via `aiomysql`.
   - `mission_module.py`: Mission objectives, completions, and claims.
   - `event_transaction_model.py`: Event registrations and bonus payouts.
   - `events_model.py`: Weekly Google Sheets Events tables.
+  - `events_v2_model.py`: Events v2 tables that are shared with the Oryxspace website.
   - `va_data_model.py`: Ranks, aircraft rank-locks, and bonus multipliers.
   - `if_live_tokens_model.py`: Persisted OAuth2 tokens for Infinite Flight API (`live_if_oauth_tokens`).
   - `checkride_model.py`: Flight training checkride records.

@@ -45,6 +45,7 @@ Key configuration items:
 - `DISCORD_TOKEN`: Bot token from Discord Developer Portal.
 - `GUILD_ID`: Discord Server ID of your development/testing server.
 - `DB_HOST`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`: MySQL connection parameters.
+- `EVENTS_V2_DB_NAME`: Database of the Events v2 messenger. Leave it empty to keep the messenger off.
 - `IF_API_KEY`: Infinite Flight Live API key.
 
 ---

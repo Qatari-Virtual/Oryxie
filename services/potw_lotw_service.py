@@ -2,11 +2,11 @@
 
 A round moves through these stages, and every stage is saved in the database:
 
-    collecting -> staff_voting -> public_voting -> closed
+    collecting -> review -> staff_voting -> public_voting -> closed
 
-With 3 or fewer entries there is nothing to vote on, so the staff stage is only a
-short wait in which staff can remove an entry that breaks the rules. A single entry
-then wins without public voting.
+In the review, the CMO or Marketing Manager removes entries that break the rules and
+approves the others. With 3 or fewer entries there is nothing for staff to vote on, so
+that stage is skipped. A single entry then wins without public voting.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ class PotwLotwConfig:
     submissions_channel_id: int
     staff_potw_channel_id: int
     staff_lotw_channel_id: int
-    # Used instead of the two above if there are too few entries for a staff vote.
+    # Where the entries are approved first
     staff_review_channel_id: int
     public_potw_channel_id: int
     public_lotw_channel_id: int
@@ -53,6 +53,7 @@ class PotwLotwConfig:
     submissions_close_utc: Dict[str, str]
     public_voting_close_utc: Dict[str, str]
     finalist_count: int
+    review_reminder_minutes: int
     first_check_minutes: int
     recheck_minutes: int
     manual_pick_after_minutes: int
@@ -74,6 +75,7 @@ class RoundStep(Enum):
     """What a round is due for."""
 
     CLOSE_SUBMISSIONS = "close_submissions"
+    CHECK_REVIEW = "check_review"
     CHECK_STAFF_VOTING = "check_staff_voting"
     CLOSE_PUBLIC_VOTING = "close_public_voting"
 
@@ -273,6 +275,10 @@ class PotwLotwService:
                 RoundStep.CLOSE_SUBMISSIONS,
                 photo_round["submissions_close_at"],
             ),
+            self.model.ROUND_REVIEW: (
+                RoundStep.CHECK_REVIEW,
+                photo_round["next_check_at"],
+            ),
             self.model.ROUND_STAFF_VOTING: (
                 RoundStep.CHECK_STAFF_VOTING,
                 photo_round["next_check_at"],
@@ -423,25 +429,26 @@ class PotwLotwService:
             photo_round = entry and await self.model.get_round(entry["round_id"])
             if not photo_round or photo_round["status"] not in (
                 self.model.ROUND_COLLECTING,
+                self.model.ROUND_REVIEW,
                 self.model.ROUND_STAFF_VOTING,
             ):
                 return False
             removed = await self.model.change_entry_status(
                 entry_id, self.model.ENTRY_ACTIVE, self.model.ENTRY_REMOVED
             )
-            if (
-                removed
-                and photo_round["status"] == self.model.ROUND_STAFF_VOTING
-                and photo_round["next_check_at"] is None
-            ):
-                # Staff were asked to pick by hand; this may have settled the tie.
+            # Staff were asked to pick by hand; this may have settled the tie.
+            check_now = self.needs_manual_pick(photo_round)
+            if photo_round["status"] == self.model.ROUND_REVIEW:
+                # Without entries there is nothing left to approve.
+                check_now = not await self.get_staff_entries(photo_round["id"])
+            if removed and check_now:
                 await self.model.set_next_check(photo_round["id"], utc_naive(now))
             return removed
 
-    # ==================== STAFF VOTING ====================
+    # ==================== REVIEW ====================
 
     async def close_submissions(self, round_id: int, now: datetime) -> StaffResult:
-        """Stop taking entries and start the staff stage."""
+        """Stop taking entries and start the review."""
         now = utc_naive(now)
         async with self._lock:
             photo_round = await self.model.get_round(round_id)
@@ -451,9 +458,46 @@ class PotwLotwService:
             if not entries:
                 await self.model.close_round(round_id, now)
                 return StaffResult(StaffStatus.NO_ENTRIES)
+            remind_at = now + timedelta(minutes=self.config.review_reminder_minutes)
+            await self.model.start_review(round_id, now, remind_at)
+            return StaffResult(StaffStatus.WAITING, entries, remind_at)
+
+    async def check_review(self, round_id: int, now: datetime) -> StaffResult:
+        """Close the round if no entries are left. WAITING means: remind staff once."""
+        now = utc_naive(now)
+        async with self._lock:
+            photo_round = await self.model.get_round(round_id)
+            if self.due_step(photo_round, now) is not RoundStep.CHECK_REVIEW:
+                return StaffResult(StaffStatus.NOT_DUE)
+            entries = await self.get_staff_entries(round_id)
+            if not entries:
+                await self.model.close_round(round_id, now)
+                return StaffResult(StaffStatus.NO_ENTRIES)
+            await self.model.set_next_check(round_id, None)
+            return StaffResult(StaffStatus.WAITING, entries)
+
+    async def approve_entries(self, round_id: int, now: datetime) -> StaffResult:
+        """End the review. Whether the person may do this is checked by the caller.
+
+        WAITING means that staff vote next, because there are too many entries.
+        NO_ENTRIES means that the next check closes the round.
+        """
+        now = utc_naive(now)
+        async with self._lock:
+            photo_round = await self.model.get_round(round_id)
+            if photo_round["status"] != self.model.ROUND_REVIEW:
+                return StaffResult(StaffStatus.NOT_DUE)
+            entries = await self.get_staff_entries(round_id)
+            if not entries:
+                await self.model.set_next_check(round_id, now)
+                return StaffResult(StaffStatus.NO_ENTRIES)
+            if len(entries) <= self.config.finalist_count:
+                return await self._open_public_voting(photo_round, entries, now)
             next_check_at = now + timedelta(minutes=self.config.first_check_minutes)
             await self.model.start_staff_voting(round_id, now, next_check_at)
             return StaffResult(StaffStatus.WAITING, entries, next_check_at)
+
+    # ==================== STAFF VOTING ====================
 
     async def check_staff_voting(self, round_id: int, now: datetime) -> StaffResult:
         """Open public voting if the top entries are clear, or set what happens next."""
@@ -488,7 +532,11 @@ class PotwLotwService:
     ) -> Dict[str, Any]:
         """Give staff the full first wait if their thread was only posted now."""
         next_check_at = utc_naive(now) + timedelta(
-            minutes=self.config.first_check_minutes
+            minutes=(
+                self.config.review_reminder_minutes
+                if photo_round["status"] == self.model.ROUND_REVIEW
+                else self.config.first_check_minutes
+            )
         )
         await self.model.set_next_check(photo_round["id"], next_check_at)
         return await self.model.get_round(photo_round["id"])

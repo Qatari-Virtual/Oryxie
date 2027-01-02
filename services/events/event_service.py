@@ -9,18 +9,19 @@ from typing import Dict, Iterable, List, Optional
 import discord
 
 from api.google_sheets_events import GoogleSheetsEventsClient
-from database.events_model import SCHEDULED_ANNOUNCEMENT
+from database.events_model import DISCORD_EVENT
 from services.events.config import EventsConfig
 from services.events.formatting import (
     build_announcement_reminder,
     build_claim_cancellation_parts,
     build_claim_notification_embed,
     build_claim_notification_mentions,
+    build_discord_event_tip,
     build_missing_time_request_parts,
     build_reminder_content,
-    build_schedule_tip,
     build_unclaimed_event_ping,
     clean_claimant_name as _clean_claimant_name,
+    event_details_view,
     event_from_record as _event_from_record,
     event_record_date as _event_record_date,
     hidden_message_marker as _hidden_message_marker,
@@ -49,12 +50,8 @@ from services.events.parser import (
     utc_now,
     week_identifier,
 )
+from services.events.discord_events import CREATE_BEFORE
 from services.events.hosts import EventHosts
-from services.events.scheduled_announcements import (
-    CANCELLED,
-    CANCELLING,
-    SCHEDULED,
-)
 
 logger = logging.getLogger(__name__)
 _DELETED_REPLACEMENT_IN_PROGRESS = (
@@ -68,7 +65,6 @@ _UNCLAIMED_PING_BEFORE = timedelta(hours=30)
 _ASSUMED_DEPARTURE = time(18, 0)
 # The weekly announcement pings the same roles, so give people time to claim first.
 _UNCLAIMED_PING_AFTER_PUBLISHING = timedelta(hours=1)
-_ANNOUNCE_BEFORE = timedelta(hours=24)
 
 
 class SavedAnnouncementLookupError(RuntimeError):
@@ -2070,8 +2066,6 @@ class EventsService:
     async def _send_announcement_reminder(
         self, claim: Dict, departure: datetime
     ) -> bool:
-        if await self._has_scheduled_announcement(claim):
-            return False
         thread, thread_result = await self._current_claim_thread(claim)
         if thread_result is not None:
             return False
@@ -2187,18 +2181,21 @@ class EventsService:
         )
 
     async def _send_tip_after_claim(self, claim_id: int) -> None:
-        """If the event has a time already, its new host can schedule right away."""
+        """If the event has a time already, its new host can be told right away."""
         try:
-            await self.send_schedule_tip(claim_id, only_this_host=True)
+            await self.send_discord_event_tip(claim_id, only_this_host=True)
         except Exception:
-            logger.exception("Could not send the schedule tip for claim %s.", claim_id)
+            logger.exception(
+                "Could not send the Discord event tip for claim %s.", claim_id
+            )
 
-    async def send_schedule_tip(
+    async def send_discord_event_tip(
         self, claim_id: int, *, only_this_host: bool = False
     ) -> bool:
-        """Tell the hosts of an event with a time how to schedule the announcement.
+        """Tell the hosts of an event with a time when its Discord event is made.
 
-        Returns False if there is nothing left to schedule. Raises if it can't be sent.
+        Returns False if it exists already, because its link comes by DM. Raises if the
+        tip can't be sent.
         """
         claim = await self.model.get_claim_by_id(claim_id)
         if not self._claim_is_active(claim):
@@ -2216,9 +2213,11 @@ class EventsService:
             )
             if self._claim_is_active(host)
         ]
-        for host in hosts:
-            if await self._has_scheduled_announcement(host):
-                return False
+        saved = await self.model.get_saved_item(
+            DISCORD_EVENT, claim["week_id"], str(claim["event_id"])
+        )
+        if saved is not None and saved.data.get("discord_event_id"):
+            return False
         thread, problem = await self._current_claim_thread(claim)
         if problem is not None:
             raise RuntimeError(f"The weekly event thread is unavailable: {problem}.")
@@ -2227,7 +2226,13 @@ class EventsService:
             for host in ([claim] if only_this_host else hosts)
         ]
         await thread.send(
-            build_schedule_tip(host_ids, is_late=departure - now < _ANNOUNCE_BEFORE),
+            build_discord_event_tip(
+                host_ids,
+                claim["event_name"],
+                departure - CREATE_BEFORE,
+                is_late=departure - now <= CREATE_BEFORE,
+            ),
+            view=event_details_view(claim["week_id"], str(claim["event_id"])),
             allowed_mentions=discord.AllowedMentions(
                 users=[discord.Object(id=host_id) for host_id in host_ids],
                 roles=False,
@@ -2236,18 +2241,6 @@ class EventsService:
             ),
         )
         return True
-
-    async def _has_scheduled_announcement(self, claim: Dict) -> bool:
-        """Whether the bot posts the announcement itself, or already did."""
-        saved = await self.model.get_saved_item(
-            SCHEDULED_ANNOUNCEMENT, claim["week_id"], claim["event_id"]
-        )
-        if saved is None or saved.status in (CANCELLING, CANCELLED):
-            return False
-        return (
-            saved.status != SCHEDULED
-            or int(claim["claimed_by"]) in saved.data["hosts"]
-        )
 
     async def event_hosts(self, week_id: str) -> Dict[str, EventHosts]:
         """The hosts of each claimed event, and of each event with a chosen limit."""
