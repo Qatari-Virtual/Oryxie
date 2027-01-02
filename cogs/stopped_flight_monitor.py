@@ -31,6 +31,9 @@ from api.oryxgate_manager import (
 log = logging.getLogger("oryxie.stopped_flight_monitor")
 
 POLL_INTERVAL_SECONDS = 60
+# Temporary client-side guard (Option 2) until OryxGate enforces monitor_stopped_hours
+# centrally (Qatari-Virtual/OryxGate#117). Remove once deployed (Qatari-Virtual/Oryxie#335).
+STOPPED_FLIGHT_MIN_HOURS = 6
 RECOVERY_CHANNEL_ID = int(
     os.getenv("STOPPED_FLIGHT_RECOVERY_CHANNEL_ID")
     or os.getenv("STOPPED_FLIGHT_STAFF_CHANNEL_ID")
@@ -288,6 +291,14 @@ class StoppedFlightMonitor(commands.Cog):
             if not schedule_id or not reg:
                 continue
             if monitor.get("alert_message_id") or schedule_id in self._announced_schedules:
+                continue
+
+            # Temporary Option 2 gate: wait 6h from timer_started_at until OryxGate#117 ships.
+            started_at = _parse_utc_dt(monitor.get("timer_started_at"))
+            if (
+                started_at is None
+                or (datetime.now(timezone.utc) - started_at) < timedelta(hours=STOPPED_FLIGHT_MIN_HOURS)
+            ):
                 continue
 
             snapshot = monitor.get("snapshot") or {}

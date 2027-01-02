@@ -97,39 +97,26 @@ sequenceDiagram
 
 ### 2. Live Telemetry & Stopped Flight Monitoring
 
-How Oryxie detects stationary flights and triggers recovery waves without exceeding Infinite Flight API rate limits:
+How Oryxie tracks stopped flights via OryxGate and posts recovery alerts after the **6-hour** wait rule (with no 7h/8h/9h wave escalation):
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Task as StoppedFlightMonitor (@tasks.loop)
-    participant Cache as LiveFleetState (TTL Engine)
-    participant IFAPI as IFLiveClient / API Manager
-    participant DB as StoppedFlightModel
-    participant Discord as Discord Channels / DMs
+    participant Gate as OryxGate (/api/v1/monitors)
+    participant Discord as Discord Recovery Channel
 
     loop Every 60 Seconds
-        Task->>Cache: get_live_fleet_snapshot()
-        alt Cache Valid (< TTL)
-            Cache-->>Task: Return in-memory cached state
-        else Cache Expired
-            Cache->>IFAPI: fetch_sessions_and_flights()
-            IFAPI-->>Cache: Raw live JSON
-            Cache->>Cache: Update TTLs (Sessions: 10m, Flights: 20s)
-            Cache-->>Task: Consolidated LiveFleetSnapshot
+        Task->>Gate: GET /monitors?monitor_type=stopped&needs_notification=true
+        Gate-->>Task: Unannounced stopped monitors (timer_started_at)
+        Note over Task,Gate: Temporary 6h gate in Oryxie until OryxGate#117 ships (tracked by Oryxie#335)
+        opt Stopped >= 6 hours and alert_message_id is null
+            Task->>Discord: Post Stopped Flight Recovery embed + Claim & Recover button
+            Task->>Gate: POST /monitors/{schedule_id}/ack
         end
-        
-        Task->>Task: Check ground speed, altitude & breadcrumbs
-        
-        opt Aircraft airborne but stationary (Speed < 50kts)
-            Task->>DB: get_or_create_incident(aircraft_id)
-            alt In holding/stopped > threshold
-                Task->>Discord: Send 30-min ETA warning DM to pilot
-                Task->>DB: record_warning_sent()
-            else Incident abandoned (> 6 hours)
-                Task->>Discord: Post staff alert in STOPPED_FLIGHT_STAFF_CHANNEL_ID
-                Task->>Discord: Trigger recovery wave DMs to eligible Fleet role
-            end
+        Task->>Gate: GET /monitors?monitor_type=stopped
+        opt Lifecycle is claimed or resolved
+            Task->>Discord: Edit alert message closed & disable button
         end
     end
 ```

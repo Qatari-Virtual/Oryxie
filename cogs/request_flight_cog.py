@@ -114,9 +114,7 @@ AIRLINE_HUBS = {
 
 FLIGHT_RULES = (
     "• Take off within 6 hours at a hub or 12 hours elsewhere\n"
-    "• Stopped in air for 6 hours: assignment removed and public recovery claim posted\n"
-    "• If unclaimed, recovery DMs start at 7 hours\n"
-    "• Staff alerted if unresolved for 9 hours"
+    "• Stopped in air for 6 hours: public recovery claim posted so another pilot can take over"
 )
 
 

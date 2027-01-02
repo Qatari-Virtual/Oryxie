@@ -13,6 +13,19 @@ Tracks documentation syncs, cleanup proposals, and notable doc-vs-code/DB findin
 
 ---
 
+## 2027-01-02 — Restored 6-Hour Stopped-Flight Wait (Option 2) & Cross-Repo Issues
+
+- **Root cause:** `OryxGate`'s `_NEEDS_NOTIFICATION` query (`app/repositories/monitors.py`) only checked `(monitor_type = 'stopped' AND alert_message_id IS NULL)` with no elapsed-time filter, so `StoppedFlightMonitor` posted recovery embeds immediately upon stop instead of waiting 6 hours.
+- **Temporary fix in `Oryxie` (Option 2):** Added `STOPPED_FLIGHT_MIN_HOURS = 6` check against `timer_started_at` in `cogs/stopped_flight_monitor.py` before posting recovery alerts.
+- **Copy & doc alignment:**
+  - Updated `FLIGHT_RULES` in `cogs/request_flight_cog.py` to remove retired 7h/9h wave text and state the 6-hour single recovery claim rule.
+  - Updated `docs/architecture.md`, `docs/cogs/catalog.md`, `docs/database/overview.md`, `docs/live-operations-updates-plan.md`, `docs/live-revamp-github-issues.md`, `docs/live-db-cleanup-proposal.md`, and `docs/oryxgate-integration-plan.md` to reflect the 6-hour wait and link tracking issues.
+- **Tracking issues:**
+  - [`Qatari-Virtual/OryxGate#117`](https://github.com/Qatari-Virtual/OryxGate/issues/117) — Enforce 6-hour wait centrally via `monitor_stopped_hours=6` (zero DB DDL).
+  - [`Qatari-Virtual/Oryxie#335`](https://github.com/Qatari-Virtual/Oryxie/issues/335) — Remove temporary Oryxie client-side 6-hour guard once `OryxGate#117` is deployed.
+
+---
+
 ## 2027-01-02 — Events v2 Messenger
 
 - New cog `cogs/events_messenger.py` posts the event messages that the Oryxspace website asks for, with `database/events_v2_model.py` and `services/events_v2_messages.py`. It is off until `EVENTS_V2_DB_NAME` is set, and the current events cogs keep working.
